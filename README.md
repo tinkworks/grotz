@@ -3,7 +3,7 @@
 [Buildfarm](https://github.com/buildfarm/buildfarm), a remote cache and remote execution for Bazel,
 on one [Fly.io](https://fly.io) machine that sleeps when nobody builds. For one person's projects.
 
-One image holds Valkey (Buildfarm's Redis), the Buildfarm server, one worker (Ubuntu 24.04, GCC 13, git, curl) and a small proxy.
+One image holds Valkey (Buildfarm's Redis), the Buildfarm server, one worker (Ubuntu 24.04, GCC 13, git, curl, zip, unzip) and a small proxy.
 Buildfarm can't check who is connecting, so the proxy does: every call needs a key. The machine stops
 after 10 minutes without a call that has it, and the next call starts it again. The cache is on a
 volume and stays.
@@ -94,6 +94,7 @@ key for each tenant, so no tenant shares a cache with another.
 ./tenant.sh rotate-key acme       # a new key, which restarts the machine; prints the lines
 ./tenant.sh destroy acme --yes    # removes the app and its volume, and its executors
 ./tenant.sh executors acme 2      # two executor machines that wake when actions queue
+./tenant.sh deploy acme           # redeploys the tenant, then its executors, with the count kept
 ```
 
 `create` makes `grotz-<12 random hex digits>`, allocates the shared IPv4, stages `GROTZ_KEY` and runs
@@ -109,7 +110,11 @@ named `grotz-exec-<12 hex digits>` with a 40 GB volume, a private flycast addres
 "A second machine"). It creates or destroys apps to reach the count, deploys each on the image the
 tenant's machine runs, and sets that machine's `PRIVATE_PORTS`, `PRIVATE_ALLOW` and `EXECUTORS` as
 secrets, which outlive its deploys. An executor refuses to run on another image than the tenant's
-machine, so run it again after every deploy of the tenant. It reads the image id over `fly ssh`, so it
+machine, so a tenant with executors must be redeployed with `deploy TENANT`, not `fly deploy`: it deploys
+the tenant from this copy of the repository, then runs `executors` with the count kept in the tenant's
+file. Running it again changes nothing more (it restarts the tenant's machine once for the secrets). If
+the deploy fails, the executors are left alone; if the executors step fails, it exits with an error
+that says the tenant is deployed but its executors are not, and to run `executors TENANT COUNT`. It reads the image id over `fly ssh`, so it
 wakes the tenant's machine, and it needs `jq`. Executor names are kept in the tenant's file.
 
 ### Who writes results

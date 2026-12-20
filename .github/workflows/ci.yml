@@ -23,6 +23,7 @@ jobs:
       - run: pip install --user --no-deps actionlint-py==1.7.12.25 zizmor==1.33.1
       - run: shellcheck start.sh start-executor.sh tenant.sh phase2-trial.sh test/*.sh
       - run: actionlint
+      - run: test/tenant.sh
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
 
   # The image, as it runs on Fly: linux x86_64.
