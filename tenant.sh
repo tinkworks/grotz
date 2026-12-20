@@ -35,6 +35,7 @@ dir=${GROTZ_TENANT_DIR:-$HOME/.config/grotz/tenants}
 dry=
 secret_words=()
 executors=()
+unfinished=
 
 die() {
   echo "tenant.sh: $*" >&2
@@ -290,7 +291,8 @@ redeploy() {
   local count=${#executors[@]}
   # Without executors on the new image, the tenant has none: they refuse to start on another image.
   # So a failure from here on is said out loud, with the way to finish.
-  trap 'status=$?; ((status == 0)) || echo "tenant.sh: $tenant was deployed, but its $count executor(s) are not on the new image; they will not start until you run: $0 executors $tenant $count" >&2' EXIT
+  unfinished="$tenant was deployed, but its $count executor(s) are not on the new image; they will not start until you run: $0 executors $tenant $count"
+  trap 'status=$?; ((status == 0)) || echo "tenant.sh: $unfinished" >&2' EXIT
   if ((count > 0)); then
     set_executors "$tenant" "$count"
   fi
