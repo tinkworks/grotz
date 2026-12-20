@@ -23,7 +23,7 @@ cc_test(
 genrule(
     name = "tools",
     outs = ["tools_versions"],
-    cmd = "git --version > $@ && curl --version >> $@",
+    cmd = "git --version > $@ && curl --version >> $@ && unzip -v >> $@ && zip -v >> $@",
 )
 
 # A path that climbs above its top-level directory stays in the action's directory (#44), as

@@ -7,6 +7,7 @@
 #   tenant.sh [--dry-run] rotate-key TENANT
 #   tenant.sh [--dry-run] destroy TENANT --yes
 #   tenant.sh [--dry-run] executors TENANT COUNT
+#   tenant.sh [--dry-run] deploy TENANT
 #   tenant.sh show TENANT
 #
 # `executors` gives the tenant COUNT executor machines (0 to $GROTZ_MAX_EXECUTORS, default 2), each
@@ -15,6 +16,11 @@
 # tenant's machine runs, and opens that machine's private link to them. Run it again after each deploy
 # of the tenant's machine: an executor on another image refuses to start. It needs the tenant's
 # machine awake for a moment, to read its image id over ssh, and `jq`.
+#
+# `deploy` redeploys the tenant's machine from this copy of the repository, then runs `executors`
+# with the count kept in the tenant's file, so the executors follow the new image. Use it instead
+# of `fly deploy`. It is safe to run again. If the deploy fails, the executors are left alone; if
+# the executors step fails, it says so and how to finish, and exits with an error.
 #
 # The app's name is half of the address, so it is a secret: it and the key go to stdout only (create,
 # rotate-key, show), and what fly prints is kept out of the logs, shown only if a step fails, with the
@@ -120,6 +126,11 @@ report() {
   bazelrc
 }
 
+# deploy_main: the tenant's machine, from this copy of the repository.
+deploy_main() {
+  fly_do deploy --local-only --ha=false --app "$app" --config "$root/fly.toml" --yes "$root"
+}
+
 create() {
   local tenant=$1 org=()
   [[ ! -e $dir/$tenant ]] || die "tenant $tenant exists; destroy it first or choose another name"
@@ -132,7 +143,7 @@ create() {
   if ! { fly_do apps create "$app" ${org[@]+"${org[@]}"} \
     && fly_do ips allocate-v4 --shared --app "$app" \
     && stage_key "$key" --stage --app "$app" \
-    && fly_do deploy --local-only --ha=false --app "$app" --config "$root/fly.toml" --yes "$root"; }; then
+    && deploy_main; }; then
     echo "tenant.sh: creating $tenant failed part way; run '$0 destroy $tenant --yes' to clean up, then try again" >&2
     return 1
   fi
@@ -271,6 +282,20 @@ set_executors() {
   fi
 }
 
+# redeploy TENANT: see the usage above.
+redeploy() {
+  local tenant=$1
+  load_or_dry "$tenant"
+  deploy_main
+  local count=${#executors[@]}
+  # Without executors on the new image, the tenant has none: they refuse to start on another image.
+  # So a failure from here on is said out loud, with the way to finish.
+  trap 'status=$?; ((status == 0)) || echo "tenant.sh: $tenant was deployed, but its $count executor(s) are not on the new image; they will not start until you run: $0 executors $tenant $count" >&2' EXIT
+  if ((count > 0)); then
+    set_executors "$tenant" "$count"
+  fi
+}
+
 show() {
   load "$1"
   report
@@ -296,6 +321,7 @@ case $cmd in
   rotate-key) rotate_key "$tenant" ;;
   destroy) destroy "$tenant" "${3:-}" ;;
   executors) set_executors "$tenant" "${3:-}" ;;
+  deploy) redeploy "$tenant" ;;
   show) show "$tenant" ;;
   *) usage ;;
 esac
