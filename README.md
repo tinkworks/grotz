@@ -391,7 +391,12 @@ in it is in use, a write waits for room with no limit, until `reportResultDeadli
 action back in the queue. That fails, because its inputs are gone by then, so Bazel uploads them and runs
 the action again: a loop with no end. With it, the write waits at most `spaceWaitDeadline` (30 s, a
 setting of each storage) and the action fails with RESOURCE_EXHAUSTED, which Bazel retries 5 times and
-then reports. 30 s is below both stage deadlines (60 s), whose interrupt would start the loop again.
+then reports. A directory fetch that fails this way gives back the room it reserved and removes the
+directory it made, so the next fetch of it can succeed. 30 s is below both stage deadlines (60 s), whose
+interrupt would start the loop again, so the limit usually comes first. Not always: those deadlines count
+from the start of the stage, not of the wait, so a wait that starts more than 30 s into a stage (after a
+slow upload, say), or a second wait in the same stage, can still lose to the 60 s interrupt and loop as
+before.
 
 `buildfarm/build.sh` downloads the source by its tag and checksum and Bazel 9.3.0 by its checksum,
 applies the patches, builds the jar and checks it against `buildfarm/worker-amd64.sha256` or

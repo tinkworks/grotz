@@ -33,7 +33,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 # The worker image's JVM settings are for the worker, not for Bazel.
 unset JAVA_TOOL_OPTIONS
 
-# The source by its tag, and the checksum of GitHub's archive of it.
+# The source by its tag, and the checksum of GitHub's archive of it. GitHub makes that archive on
+# request; if it ever changes its bytes (it did once, in 2023, and went back), the check below fails
+# the build and nothing else: compare the archive with the tag's commit, 42e81b7, and pin it again.
 version=2.18.1
 source_sha256=036c3af2c84053dc9672286c220d37fc0ca803fd95ba4093ade2c3c0ac397fc8
 # The Bazel of 2.18.1's .bazelversion, for this machine.

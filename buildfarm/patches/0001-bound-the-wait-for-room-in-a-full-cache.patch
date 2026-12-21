@@ -1,17 +1,17 @@
 diff --git a/_site/docs/configuration/configuration.md b/_site/docs/configuration/configuration.md
-index de887bfb..b7c09354 100644
+index de887bfb..30aab1b9 100644
 --- a/_site/docs/configuration/configuration.md
 +++ b/_site/docs/configuration/configuration.md
 @@ -440,6 +440,7 @@ Unless specified, options are only relevant for FILESYSTEM type
  | maxSizePercent               | Integer (1-100), _unset_      | Limit in percent of the _root_/_path_ underlying filesystem space for contents of files retained from CAS in the cache. Mutually exclusive with maxSizeBytes. If neither size is set, 90% is used. |
  | fileDirectoriesIndexInMemory | boolean, _false_              | Determines if the file directories bidirectional mapping should be stored in memory or in sqlite                                                  |
  | skipLoad                     | boolean, _false_              | Determines if transient data on the worker should be loaded into CAS on worker startup (affects startup time)                                |
-+| spaceWaitDeadline            | Integer, _30_                 | Limit on time (seconds) a write waits for room when the cache is full and every entry in it is in use. Then the write fails, and the execution that needed it fails with RESOURCE_EXHAUSTED, which a client may retry. Keep it below inputFetchDeadline and reportResultDeadline, whose interrupt returns the execution to the queue instead. Zero fails at once; negative waits without a limit. |
++| spaceWaitDeadline            | Integer, _30_                 | Limit on time (seconds) a write waits for room when the cache is full and every entry in it is in use. Then the write fails, and the execution that needed it fails with RESOURCE_EXHAUSTED, which a client may retry. Keep it below inputFetchDeadline and reportResultDeadline, whose interrupt returns the execution to the queue instead; they count from the start of the stage, so a wait that starts late in it can still be interrupted first. Zero fails at once; negative waits without a limit. |
  | target                       | String, _null_                | For GRPC CAS type, target for external CAS endpoint                                                                                                |
  
  Example:
 diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
-index a41c6bdf..f3efd492 100644
+index a41c6bdf..2796c59b 100644
 --- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
 +++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
 @@ -38,6 +38,7 @@ import static java.nio.file.StandardOpenOption.CREATE;
@@ -56,6 +56,15 @@ index a41c6bdf..f3efd492 100644
    private record FileEntryKey(String key, long size, boolean isExecutable, Digest digest) {}
  
    public void initializeRootDirectory() throws IOException {
+@@ -1730,7 +1744,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return fileEntryKey == null ? null : fileEntryKey.digest();
+   }
+ 
+-  private synchronized void dischargeAndNotify(String key, long size) {
++  protected synchronized void dischargeAndNotify(String key, long size) {
+     discharge(key, size);
+     notify();
+   }
 @@ -1765,7 +1779,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
    @VisibleForTesting
    @GuardedBy("this")
@@ -128,6 +137,38 @@ index a41c6bdf..f3efd492 100644
      return true;
    }
  
+diff --git a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
+index accfa800..9f57d7c0 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
++++ b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
+@@ -295,10 +295,26 @@ public class DirectoryEntryCFC extends CASFileCache {
+           // partial charge back
+           // ... or we just compute early and charge then, though we run the risk of evicting useful
+           // blobs for this fetch
++          AtomicBoolean requiresDischarge = new AtomicBoolean(false);
++          boolean charged = false;
+           try {
+-            checkState(charge(key, blobSizeInBytes, new AtomicBoolean()), true);
++            checkState(charge(key, blobSizeInBytes, requiresDischarge), true);
++            charged = true;
+           } catch (IOException e) {
+             return immediateFailedFuture(e);
++          } finally {
++            // charge reserved the size and then failed (a full cache, an interrupt): the directory
++            // is at its final path with no entry. Remove it, so that a later fetch can move its own
++            // there, and give the reservation back.
++            if (!charged && requiresDischarge.get()) {
++              try {
++                Directories.remove(path, fileStore);
++              } catch (IOException removeException) {
++                log.log(
++                    Level.WARNING, "error removing uncharged directory " + path, removeException);
++              }
++              dischargeAndNotify(key, blobSizeInBytes);
++            }
+           }
+           Entry e = new Entry(key, blobSizeInBytes, Deadline.after(10, HOURS));
+           safeStorageInsertion(key, e);
 diff --git a/src/main/java/build/buildfarm/common/CacheFullException.java b/src/main/java/build/buildfarm/common/CacheFullException.java
 new file mode 100644
 index 00000000..3883f955
@@ -174,17 +215,18 @@ index 00000000..3883f955
 +  }
 +}
 diff --git a/src/main/java/build/buildfarm/common/config/Cas.java b/src/main/java/build/buildfarm/common/config/Cas.java
-index 71c4976a..1a2d6fe6 100644
+index 71c4976a..c9c0f17c 100644
 --- a/src/main/java/build/buildfarm/common/config/Cas.java
 +++ b/src/main/java/build/buildfarm/common/config/Cas.java
-@@ -41,6 +41,12 @@ public class Cas {
+@@ -41,6 +41,13 @@ public class Cas {
    // if creating a hardlink fails, copy the file instead
    private boolean execRootCopyFallback = false;
  
 +  // FILESYSTEM: seconds a write waits for room when the cache is full and every entry is in use,
 +  // before it fails with RESOURCE_EXHAUSTED. Below inputFetchDeadline and reportResultDeadline (60
-+  // s), whose interrupt returns the execution to the queue to wait again. Zero fails at once;
-+  // negative waits without a limit, as before.
++  // s), whose interrupt returns the execution to the queue to wait again. Those count from the
++  // start of the stage, so a wait that starts late in it, or a second wait, can still be
++  // interrupted first. Zero fails at once; negative waits without a limit, as before.
 +  private int spaceWaitDeadline = 30;
 +
    // GRPC
@@ -476,6 +518,80 @@ index 8b42b88c..9c8f2a6f 100644
    /** Captures JUL log records for a target logger at a configured level. */
    private static final class LogCapture implements AutoCloseable {
      private final Logger logger;
+diff --git a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+index f4ba7ee7..49b1109c 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+@@ -39,6 +39,7 @@ import build.bazel.remote.execution.v2.SymlinkNode;
+ import build.buildfarm.cas.ContentAddressableStorage;
+ import build.buildfarm.cas.cfc.CASFileCache.Entry;
+ import build.buildfarm.cas.cfc.CASFileCache.PathResult;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.HashFunction;
+ import build.buildfarm.common.Write.NullWrite;
+@@ -58,6 +59,7 @@ import java.nio.file.FileStore;
+ import java.nio.file.Files;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
++import java.time.Duration;
+ import java.util.ArrayDeque;
+ import java.util.Map;
+ import java.util.UUID;
+@@ -157,6 +159,53 @@ class DirectoryEntryCFCTest {
+     Directories.remove(root, fileStore);
+   }
+ 
++  @Test
++  public void directoryFetchIntoFullCacheIsDischargedAndCanBeRetried() throws Exception {
++    fileCache.setSpaceWaitDeadline(Duration.ZERO);
++    // One referenced entry fills the cache but for one block.
++    ByteString held = ByteString.copyFrom(new byte[1024 * 1024 - 4096]);
++    Digest heldDigest = DIGEST_UTIL.compute(held);
++    blobs.put(heldDigest, held);
++    fileCache.put(heldDigest, /* isExecutable= */ false);
++    long heldSize = fileCache.size();
++    ByteString content = ByteString.copyFrom(new byte[4000]);
++    Digest fileDigest = DIGEST_UTIL.compute(content);
++    blobs.put(fileDigest, content);
++    Directory directory =
++        Directory.newBuilder()
++            .addFiles(
++                FileNode.newBuilder().setName("file").setDigest(DigestUtil.toDigest(fileDigest)))
++            .build();
++    Digest digest = DIGEST_UTIL.compute(directory);
++    Map<build.bazel.remote.execution.v2.Digest, Directory> index =
++        ImmutableMap.of(DigestUtil.toDigest(digest), directory);
++    ExecutorService synchronous = newDirectExecutorService();
++    try {
++      IOException thrown =
++          assertThrows(
++              IOException.class,
++              () ->
++                  getInterruptiblyOrIOException(
++                      fileCache.putDirectory(digest, index, synchronous)));
++      assertThat(CacheFullException.find(thrown)).isNotNull();
++      assertThat(fileCache.size()).isEqualTo(heldSize);
++      assertThat(Files.exists(fileCache.getDirectoryPath(digest))).isFalse();
++      assertThat(storage).doesNotContainKey(fileCache.getDirectoryKey(digest));
++
++      // Release the held entry, so that there is room, and fetch the directory again.
++      fileCache.decrementReferences(
++          ImmutableList.of(CASFileCache.getKey(heldDigest, /* isExecutable= */ false)),
++          ImmutableList.of(),
++          DIGEST_UTIL.getDigestFunction());
++      Path path =
++          getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
++      assertThat(Files.readAllBytes(path.resolve("file"))).isEqualTo(content.toByteArray());
++      assertThat(storage).containsKey(fileCache.getDirectoryKey(digest));
++    } finally {
++      synchronous.shutdown();
++    }
++  }
++
+   @Test
+   public void completedDirectoryFetchCanBeRepeatedAfterRemoval() throws Exception {
+     ByteString content = ByteString.copyFromUtf8("cached input");
 diff --git a/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java b/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
 index e0426cec..117d7789 100644
 --- a/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
