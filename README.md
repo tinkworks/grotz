@@ -398,6 +398,10 @@ from the start of the stage, not of the wait, so a wait that starts more than 30
 slow upload, say), or a second wait in the same stage, can still lose to the 60 s interrupt and loop as
 before.
 
+grotz carries this patch itself, and it isn't offered to Buildfarm (owner, 2026-12-21). A move to a later
+Buildfarm release means applying it there and pinning the jars again. Upstream main (87d7c03, 2026-12-17)
+still has the wait with no limit, and the patch applies to it with offsets only.
+
 `buildfarm/build.sh` downloads the source by its tag and checksum and Bazel 9.3.0 by its checksum,
 applies the patches, builds the jar and checks it against `buildfarm/worker-amd64.sha256` or
 `worker-arm64.sha256`. The jar holds one native library, so there is one for each architecture; it
