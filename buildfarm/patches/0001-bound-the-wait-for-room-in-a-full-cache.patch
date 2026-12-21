@@ -1,0 +1,743 @@
+diff --git a/_site/docs/configuration/configuration.md b/_site/docs/configuration/configuration.md
+index de887bfb..30aab1b9 100644
+--- a/_site/docs/configuration/configuration.md
++++ b/_site/docs/configuration/configuration.md
+@@ -440,6 +440,7 @@ Unless specified, options are only relevant for FILESYSTEM type
+ | maxSizePercent               | Integer (1-100), _unset_      | Limit in percent of the _root_/_path_ underlying filesystem space for contents of files retained from CAS in the cache. Mutually exclusive with maxSizeBytes. If neither size is set, 90% is used. |
+ | fileDirectoriesIndexInMemory | boolean, _false_              | Determines if the file directories bidirectional mapping should be stored in memory or in sqlite                                                  |
+ | skipLoad                     | boolean, _false_              | Determines if transient data on the worker should be loaded into CAS on worker startup (affects startup time)                                |
++| spaceWaitDeadline            | Integer, _30_                 | Limit on time (seconds) a write waits for room when the cache is full and every entry in it is in use. Then the write fails, and the execution that needed it fails with RESOURCE_EXHAUSTED, which a client may retry. Keep it below inputFetchDeadline and reportResultDeadline, whose interrupt returns the execution to the queue instead; they count from the start of the stage, so a wait that starts late in it can still be interrupted first. Zero fails at once; negative waits without a limit. |
+ | target                       | String, _null_                | For GRPC CAS type, target for external CAS endpoint                                                                                                |
+ 
+ Example:
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index a41c6bdf..2796c59b 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -38,6 +38,7 @@ import static java.nio.file.StandardOpenOption.CREATE;
+ import static java.util.concurrent.TimeUnit.HOURS;
+ import static java.util.concurrent.TimeUnit.MILLISECONDS;
+ import static java.util.concurrent.TimeUnit.MINUTES;
++import static java.util.concurrent.TimeUnit.NANOSECONDS;
+ import static java.util.concurrent.TimeUnit.SECONDS;
+ 
+ import build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response;
+@@ -52,6 +53,7 @@ import build.buildfarm.cas.ContentAddressableStorage;
+ import build.buildfarm.cas.DigestMismatchException;
+ import build.buildfarm.cas.cfc.LRUDB.SizeEntry;
+ import build.buildfarm.common.BuildfarmExecutors;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.HashFunction;
+ import build.buildfarm.common.EmptyInputStreamFactory;
+@@ -181,6 +183,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   private FileStoreMover fileStoreMover;
+   private volatile Deadline saveLRUAfter = Deadline.after(10, MINUTES);
+   private final Path lru;
++  // How long a write waits for an entry to be released when the cache is full and every entry is
++  // referenced. Negative waits without a limit.
++  private volatile long spaceWaitDeadlineNanos = -1;
+ 
+   private final FixedBufferPool zstdBufferPool;
+   @Nullable private final ContentAddressableStorage delegate;
+@@ -1318,6 +1323,15 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return maxEntrySizeInBytes;
+   }
+ 
++  /**
++   * Limits how long a write waits for room when the cache is full and every entry in it is
++   * referenced. When no entry is released in that time, the write fails with a {@link
++   * CacheFullException}. Zero fails at once; a negative duration waits without a limit.
++   */
++  public void setSpaceWaitDeadline(Duration deadline) {
++    spaceWaitDeadlineNanos = deadline.isNegative() ? -1 : deadline.toNanos();
++  }
++
+   private record FileEntryKey(String key, long size, boolean isExecutable, Digest digest) {}
+ 
+   public void initializeRootDirectory() throws IOException {
+@@ -1730,7 +1744,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return fileEntryKey == null ? null : fileEntryKey.digest();
+   }
+ 
+-  private synchronized void dischargeAndNotify(String key, long size) {
++  protected synchronized void dischargeAndNotify(String key, long size) {
+     discharge(key, size);
+     notify();
+   }
+@@ -1765,7 +1779,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   @VisibleForTesting
+   @GuardedBy("this")
+   @SuppressWarnings("PMD.CompareObjectsWithEquals")
+-  Entry waitForLastUnreferencedEntry(long blobSizeInBytes) throws InterruptedException {
++  Entry waitForLastUnreferencedEntry(long blobSizeInBytes)
++      throws InterruptedException, CacheFullException {
++    long waitNanos = spaceWaitDeadlineNanos;
++    long deadline = System.nanoTime() + waitNanos;
+     while (header.after == header) { // Intentional reference comparison
+       if (storage.isEmpty()) {
+         throw new IllegalStateException(
+@@ -1773,6 +1790,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                 + blobSizeInBytes
+                 + ") there are no keys to wait for expiration on");
+       }
++      long remaining = deadline - System.nanoTime();
++      if (waitNanos >= 0 && remaining <= 0) {
++        throw new CacheFullException(
++            format(
++                "CASFileCache::expireEntry(%d) no entry was released within %d ms: %d bytes in %d"
++                    + " keys, all referenced, max %d bytes",
++                blobSizeInBytes,
++                NANOSECONDS.toMillis(waitNanos),
++                sizeInBytes,
++                storage.size(),
++                maxSizeInBytes));
++      }
+       // The detailed walk is O(N) over storage and is only used for diagnostics. At
+       // hundreds-of-millions of entries it dominates each wait cycle while the global
+       // monitor on `this` is held. Gate it behind FINE; emit a lightweight INFO
+@@ -1786,7 +1815,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                 "CASFileCache::expireEntry(%d) waiting: %d bytes, %d keys",
+                 blobSizeInBytes, sizeInBytes, storage.size()));
+       }
+-      wait();
++      if (waitNanos < 0) {
++        wait();
++      } else {
++        NANOSECONDS.timedWait(this, remaining);
++      }
+       if (sizeInBytes <= maxSizeInBytes) {
+         return null;
+       }
+@@ -2552,6 +2585,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   protected boolean charge(String key, long blobSizeInBytes, AtomicBoolean requiresDischarge)
+       throws IOException, InterruptedException {
+     boolean interrupted = false;
++    CacheFullException cacheFull = null;
+     Iterable<ListenableFuture<Digest>> expiredDigestsFutures;
+     synchronized (this) {
+       if (referenceIfExists(key)) {
+@@ -2598,6 +2632,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+         // clear interrupted flag
+         Thread.interrupted();
+         interrupted = true;
++      } catch (CacheFullException e) {
++        // report what was expired before the wait, then fail the write
++        cacheFull = e;
+       }
+       expiredDigestsFutures = builder.build();
+     }
+@@ -2619,6 +2656,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     if (interrupted || Thread.currentThread().isInterrupted()) {
+       throw new InterruptedException();
+     }
++    if (cacheFull != null) {
++      throw cacheFull;
++    }
+     return true;
+   }
+ 
+diff --git a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
+index accfa800..9f57d7c0 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
++++ b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
+@@ -295,10 +295,26 @@ public class DirectoryEntryCFC extends CASFileCache {
+           // partial charge back
+           // ... or we just compute early and charge then, though we run the risk of evicting useful
+           // blobs for this fetch
++          AtomicBoolean requiresDischarge = new AtomicBoolean(false);
++          boolean charged = false;
+           try {
+-            checkState(charge(key, blobSizeInBytes, new AtomicBoolean()), true);
++            checkState(charge(key, blobSizeInBytes, requiresDischarge), true);
++            charged = true;
+           } catch (IOException e) {
+             return immediateFailedFuture(e);
++          } finally {
++            // charge reserved the size and then failed (a full cache, an interrupt): the directory
++            // is at its final path with no entry. Remove it, so that a later fetch can move its own
++            // there, and give the reservation back.
++            if (!charged && requiresDischarge.get()) {
++              try {
++                Directories.remove(path, fileStore);
++              } catch (IOException removeException) {
++                log.log(
++                    Level.WARNING, "error removing uncharged directory " + path, removeException);
++              }
++              dischargeAndNotify(key, blobSizeInBytes);
++            }
+           }
+           Entry e = new Entry(key, blobSizeInBytes, Deadline.after(10, HOURS));
+           safeStorageInsertion(key, e);
+diff --git a/src/main/java/build/buildfarm/common/CacheFullException.java b/src/main/java/build/buildfarm/common/CacheFullException.java
+new file mode 100644
+index 00000000..3883f955
+--- /dev/null
++++ b/src/main/java/build/buildfarm/common/CacheFullException.java
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.common;
++
++import com.google.common.base.Throwables;
++import java.io.IOException;
++
++/**
++ * A write found no room in a full cache, every entry of which was held by a reference, and no entry
++ * was released within the cache's space wait deadline. An execution that meets it fails with
++ * RESOURCE_EXHAUSTED, which a client may retry, rather than waiting without a limit.
++ */
++public class CacheFullException extends IOException {
++  public CacheFullException(String message) {
++    super(message);
++  }
++
++  /** The first CacheFullException in the causal chain of {@code t}, or null. */
++  public static CacheFullException find(Throwable t) {
++    for (Throwable cause : Throwables.getCausalChain(t)) {
++      if (cause instanceof CacheFullException cacheFull) {
++        return cacheFull;
++      }
++    }
++    return null;
++  }
++}
+diff --git a/src/main/java/build/buildfarm/common/config/Cas.java b/src/main/java/build/buildfarm/common/config/Cas.java
+index 71c4976a..c9c0f17c 100644
+--- a/src/main/java/build/buildfarm/common/config/Cas.java
++++ b/src/main/java/build/buildfarm/common/config/Cas.java
+@@ -41,6 +41,13 @@ public class Cas {
+   // if creating a hardlink fails, copy the file instead
+   private boolean execRootCopyFallback = false;
+ 
++  // FILESYSTEM: seconds a write waits for room when the cache is full and every entry is in use,
++  // before it fails with RESOURCE_EXHAUSTED. Below inputFetchDeadline and reportResultDeadline (60
++  // s), whose interrupt returns the execution to the queue to wait again. Those count from the
++  // start of the stage, so a wait that starts late in it, or a second wait, can still be
++  // interrupted first. Zero fails at once; negative waits without a limit, as before.
++  private int spaceWaitDeadline = 30;
++
+   // GRPC
+   private String target;
+   private boolean readonly = false;
+diff --git a/src/main/java/build/buildfarm/worker/ExecDirException.java b/src/main/java/build/buildfarm/worker/ExecDirException.java
+index d21ee60c..84f65447 100644
+--- a/src/main/java/build/buildfarm/worker/ExecDirException.java
++++ b/src/main/java/build/buildfarm/worker/ExecDirException.java
+@@ -21,6 +21,7 @@ import static java.util.logging.Level.SEVERE;
+ 
+ import build.buildfarm.cas.cfc.PutDirectoryException;
+ import build.buildfarm.common.BlobNotFoundException;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.v1test.Digest;
+ import com.google.protobuf.Any;
+@@ -108,11 +109,32 @@ public class ExecDirException extends IOException {
+     return path;
+   }
+ 
++  private static CacheFullException findCacheFull(List<Throwable> exceptions) {
++    for (Throwable exception : exceptions) {
++      CacheFullException cacheFull = CacheFullException.find(exception);
++      if (cacheFull == null && exception instanceof PutDirectoryException putDirException) {
++        cacheFull = findCacheFull(putDirException.getExceptions());
++      }
++      if (cacheFull != null) {
++        return cacheFull;
++      }
++    }
++    return null;
++  }
++
+   List<Throwable> getExceptions() {
+     return exceptions;
+   }
+ 
+   Status.Builder toStatus(Status.Builder status) {
++    // The cache is full of entries in use and none was released in time: a client may retry
++    // later, when there is room. This is not a precondition the action can fix.
++    CacheFullException cacheFull = findCacheFull(exceptions);
++    if (cacheFull != null) {
++      return status
++          .setCode(Code.RESOURCE_EXHAUSTED.getNumber())
++          .setMessage(status.getMessage() + ": " + cacheFull.getMessage());
++    }
+     status.setCode(Code.FAILED_PRECONDITION.getNumber());
+ 
+     // aggregate into a single preconditionFailure
+diff --git a/src/main/java/build/buildfarm/worker/shard/ShardWorkerContext.java b/src/main/java/build/buildfarm/worker/shard/ShardWorkerContext.java
+index c17c421a..1ba559ba 100644
+--- a/src/main/java/build/buildfarm/worker/shard/ShardWorkerContext.java
++++ b/src/main/java/build/buildfarm/worker/shard/ShardWorkerContext.java
+@@ -32,6 +32,7 @@ import build.bazel.remote.execution.v2.Platform;
+ import build.bazel.remote.execution.v2.RequestMetadata;
+ import build.buildfarm.backplane.Backplane;
+ import build.buildfarm.cas.ContentAddressableStorage;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.Claim;
+ import build.buildfarm.common.CommandUtils;
+ import build.buildfarm.common.DigestPath;
+@@ -91,6 +92,7 @@ import com.google.rpc.PreconditionFailure;
+ import io.grpc.Deadline;
+ import io.grpc.Status;
+ import io.grpc.StatusException;
++import io.grpc.protobuf.StatusProto;
+ import java.io.File;
+ import java.io.IOException;
+ import java.io.InputStream;
+@@ -804,29 +806,43 @@ class ShardWorkerContext implements WorkerContext {
+     Path workingDirectory = actionRoot.resolve(command.getWorkingDirectory());
+     List<Path> outputPaths = CommandUtils.getResolvedOutputPaths(command, workingDirectory);
+     DigestUtil digestUtil = new DigestUtil(HashFunction.get(actionDigest.getDigestFunction()));
+-    for (Path outputPath : outputPaths) {
+-      if (Files.isDirectory(outputPath)) {
+-        uploadOutputDirectory(
+-            resultBuilder,
+-            digestUtil,
+-            outputPath,
+-            workingDirectory,
+-            entrySizeViolationType,
+-            preconditionFailure);
+-      } else {
+-        uploadOutputFile(
+-            resultBuilder,
+-            digestUtil,
+-            outputPath,
+-            workingDirectory,
+-            entrySizeViolationType,
+-            preconditionFailure);
++    try {
++      for (Path outputPath : outputPaths) {
++        if (Files.isDirectory(outputPath)) {
++          uploadOutputDirectory(
++              resultBuilder,
++              digestUtil,
++              outputPath,
++              workingDirectory,
++              entrySizeViolationType,
++              preconditionFailure);
++        } else {
++          uploadOutputFile(
++              resultBuilder,
++              digestUtil,
++              outputPath,
++              workingDirectory,
++              entrySizeViolationType,
++              preconditionFailure);
++        }
+       }
+-    }
+-    checkPreconditionFailure(actionDigest, preconditionFailure.build());
++      checkPreconditionFailure(actionDigest, preconditionFailure.build());
+ 
+-    /* put together our outputs and update the result */
+-    updateActionResultStdOutputs(resultBuilder, digestUtil);
++      /* put together our outputs and update the result */
++      updateActionResultStdOutputs(resultBuilder, digestUtil);
++    } catch (IOException e) {
++      // The cache is full of entries in use and none was released in time: fail the execution
++      // with a status the client may retry, rather than return it to the queue to wait again.
++      CacheFullException cacheFull = CacheFullException.find(e);
++      if (cacheFull == null) {
++        throw e;
++      }
++      throw StatusProto.toStatusException(
++          com.google.rpc.Status.newBuilder()
++              .setCode(com.google.rpc.Code.RESOURCE_EXHAUSTED.getNumber())
++              .setMessage("The outputs could not be stored: " + cacheFull.getMessage())
++              .build());
++    }
+   }
+ 
+   @Override
+diff --git a/src/main/java/build/buildfarm/worker/shard/Worker.java b/src/main/java/build/buildfarm/worker/shard/Worker.java
+index 04bc22ae..a8bce33c 100644
+--- a/src/main/java/build/buildfarm/worker/shard/Worker.java
++++ b/src/main/java/build/buildfarm/worker/shard/Worker.java
+@@ -513,6 +513,38 @@ public final class Worker extends LoggingMain {
+       @Nullable ContentAddressableStorage delegate,
+       boolean delegateSkipLoad,
+       InputStreamFactory externalInputStreamFactory) {
++    CASFileCache fileCache =
++        newCASFileCache(
++            root,
++            cas,
++            maxEntrySizeInBytes,
++            expireService,
++            accessRecorder,
++            storage,
++            zstdBufferPool,
++            onPut,
++            onExpire,
++            delegate,
++            delegateSkipLoad,
++            externalInputStreamFactory);
++    // com.google.protobuf.Duration owns the simple name in this file.
++    fileCache.setSpaceWaitDeadline(java.time.Duration.ofSeconds(cas.getSpaceWaitDeadline()));
++    return fileCache;
++  }
++
++  private CASFileCache newCASFileCache(
++      Path root,
++      Cas cas,
++      long maxEntrySizeInBytes,
++      ExecutorService expireService,
++      Executor accessRecorder,
++      ConcurrentMap<String, CASFileCache.Entry> storage,
++      FixedBufferPool zstdBufferPool,
++      Consumer<Digest> onPut,
++      Consumer<Iterable<Digest>> onExpire,
++      @Nullable ContentAddressableStorage delegate,
++      boolean delegateSkipLoad,
++      InputStreamFactory externalInputStreamFactory) {
+     if (configs.getWorker().isLegacyDirectoryFileCache()) {
+       return new LegacyDirectoryCFC(
+           root,
+diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+index 8b42b88c..9c8f2a6f 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
+ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+ import static com.google.common.util.concurrent.MoreExecutors.shutdownAndAwaitTermination;
+ import static java.lang.Thread.State.TERMINATED;
++import static java.lang.Thread.State.TIMED_WAITING;
+ import static java.lang.Thread.State.WAITING;
+ import static java.util.concurrent.Executors.newSingleThreadExecutor;
+ import static java.util.concurrent.TimeUnit.MICROSECONDS;
+@@ -48,6 +49,7 @@ import build.buildfarm.cas.ContentAddressableStorage.Blob;
+ import build.buildfarm.cas.DigestMismatchException;
+ import build.buildfarm.cas.cfc.CASFileCache.CancellableOutputStream;
+ import build.buildfarm.cas.cfc.CASFileCache.Entry;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.HashFunction;
+ import build.buildfarm.common.InputStreamFactory;
+@@ -863,7 +865,7 @@ class CASFileCacheTest {
+ 
+   @Test
+   public void waitForLastUnreferencedEntryStillThrowsWhenStorageEmpty()
+-      throws InterruptedException {
++      throws IOException, InterruptedException {
+     // Storage starts empty in the test fixture; the LRU header is unlinked so the
+     // method enters the wait loop and immediately throws on the empty-storage check.
+     IllegalStateException thrown = null;
+@@ -945,6 +947,83 @@ class CASFileCacheTest {
+     }
+   }
+ 
++  @Test
++  public void putFailsWhenNoEntryIsReleasedWithinSpaceWaitDeadline() throws Exception {
++    fileCache.setSpaceWaitDeadline(Duration.ofMillis(100));
++    // The only stored entry stays referenced, so eviction has no candidate.
++    byte[] bigData = new byte[22000];
++    ByteString bigBlob = ByteString.copyFrom(bigData);
++    Digest bigDigest = DIGEST_UTIL.compute(bigBlob);
++    blobs.put(bigDigest, bigBlob);
++    Path bigPath = fileCache.put(bigDigest, /* isExecutable= */ false).path();
++    long sizeBefore = fileCache.size();
++
++    ByteString content = ByteString.copyFromUtf8("CAS Would Exceed Max Size");
++    Digest digest = DIGEST_UTIL.compute(content);
++    blobs.put(digest, content);
++    long start = System.nanoTime();
++    IOException thrown = null;
++    try {
++      fileCache.put(digest, /* isExecutable= */ false);
++    } catch (IOException e) {
++      thrown = e;
++    }
++    long elapsedMillis = NANOSECONDS.toMillis(System.nanoTime() - start);
++
++    assertThat(CacheFullException.find(thrown)).isNotNull();
++    assertThat(elapsedMillis).isAtLeast(100L);
++    assertThat(elapsedMillis).isLessThan(SECONDS.toMillis(30));
++    // The reservation is given back, and the held entry stays.
++    assertThat(fileCache.size()).isEqualTo(sizeBefore);
++    assertThat(Files.exists(bigPath)).isTrue();
++    assertThat(storage.containsKey(CASFileCache.getKey(digest, /* isExecutable= */ false)))
++        .isFalse();
++  }
++
++  @Test
++  public void putWithinSpaceWaitDeadlineSucceedsWhenAnEntryIsReleased() throws Exception {
++    fileCache.setSpaceWaitDeadline(Duration.ofSeconds(30));
++    byte[] bigData = new byte[22000];
++    ByteString bigBlob = ByteString.copyFrom(bigData);
++    Digest bigDigest = DIGEST_UTIL.compute(bigBlob);
++    blobs.put(bigDigest, bigBlob);
++    Path bigPath = fileCache.put(bigDigest, /* isExecutable= */ false).path();
++
++    ByteString content = ByteString.copyFromUtf8("CAS Would Exceed Max Size");
++    Digest digest = DIGEST_UTIL.compute(content);
++    blobs.put(digest, content);
++    AtomicReference<Throwable> error = new AtomicReference<>();
++    Thread caller =
++        new Thread(
++            () -> {
++              try {
++                fileCache.put(digest, /* isExecutable= */ false);
++              } catch (Throwable t) {
++                error.set(t);
++              }
++            });
++    caller.start();
++    try {
++      // With a deadline, the wait is timed.
++      long deadline = System.nanoTime() + SECONDS.toNanos(5);
++      while (caller.getState() != TIMED_WAITING && System.nanoTime() < deadline) {
++        Thread.yield();
++      }
++      assertThat(caller.getState()).isEqualTo(TIMED_WAITING);
++      decrementReference(bigPath);
++      caller.join(SECONDS.toMillis(5));
++      assertThat(caller.isAlive()).isFalse();
++      assertThat(error.get()).isNull();
++      assertThat(storage.containsKey(CASFileCache.getKey(digest, /* isExecutable= */ false)))
++          .isTrue();
++    } finally {
++      if (caller.isAlive()) {
++        caller.interrupt();
++      }
++      caller.join(SECONDS.toMillis(5));
++    }
++  }
++
+   /** Captures JUL log records for a target logger at a configured level. */
+   private static final class LogCapture implements AutoCloseable {
+     private final Logger logger;
+diff --git a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+index f4ba7ee7..49b1109c 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+@@ -39,6 +39,7 @@ import build.bazel.remote.execution.v2.SymlinkNode;
+ import build.buildfarm.cas.ContentAddressableStorage;
+ import build.buildfarm.cas.cfc.CASFileCache.Entry;
+ import build.buildfarm.cas.cfc.CASFileCache.PathResult;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.HashFunction;
+ import build.buildfarm.common.Write.NullWrite;
+@@ -58,6 +59,7 @@ import java.nio.file.FileStore;
+ import java.nio.file.Files;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
++import java.time.Duration;
+ import java.util.ArrayDeque;
+ import java.util.Map;
+ import java.util.UUID;
+@@ -157,6 +159,53 @@ class DirectoryEntryCFCTest {
+     Directories.remove(root, fileStore);
+   }
+ 
++  @Test
++  public void directoryFetchIntoFullCacheIsDischargedAndCanBeRetried() throws Exception {
++    fileCache.setSpaceWaitDeadline(Duration.ZERO);
++    // One referenced entry fills the cache but for one block.
++    ByteString held = ByteString.copyFrom(new byte[1024 * 1024 - 4096]);
++    Digest heldDigest = DIGEST_UTIL.compute(held);
++    blobs.put(heldDigest, held);
++    fileCache.put(heldDigest, /* isExecutable= */ false);
++    long heldSize = fileCache.size();
++    ByteString content = ByteString.copyFrom(new byte[4000]);
++    Digest fileDigest = DIGEST_UTIL.compute(content);
++    blobs.put(fileDigest, content);
++    Directory directory =
++        Directory.newBuilder()
++            .addFiles(
++                FileNode.newBuilder().setName("file").setDigest(DigestUtil.toDigest(fileDigest)))
++            .build();
++    Digest digest = DIGEST_UTIL.compute(directory);
++    Map<build.bazel.remote.execution.v2.Digest, Directory> index =
++        ImmutableMap.of(DigestUtil.toDigest(digest), directory);
++    ExecutorService synchronous = newDirectExecutorService();
++    try {
++      IOException thrown =
++          assertThrows(
++              IOException.class,
++              () ->
++                  getInterruptiblyOrIOException(
++                      fileCache.putDirectory(digest, index, synchronous)));
++      assertThat(CacheFullException.find(thrown)).isNotNull();
++      assertThat(fileCache.size()).isEqualTo(heldSize);
++      assertThat(Files.exists(fileCache.getDirectoryPath(digest))).isFalse();
++      assertThat(storage).doesNotContainKey(fileCache.getDirectoryKey(digest));
++
++      // Release the held entry, so that there is room, and fetch the directory again.
++      fileCache.decrementReferences(
++          ImmutableList.of(CASFileCache.getKey(heldDigest, /* isExecutable= */ false)),
++          ImmutableList.of(),
++          DIGEST_UTIL.getDigestFunction());
++      Path path =
++          getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
++      assertThat(Files.readAllBytes(path.resolve("file"))).isEqualTo(content.toByteArray());
++      assertThat(storage).containsKey(fileCache.getDirectoryKey(digest));
++    } finally {
++      synchronous.shutdown();
++    }
++  }
++
+   @Test
+   public void completedDirectoryFetchCanBeRepeatedAfterRemoval() throws Exception {
+     ByteString content = ByteString.copyFromUtf8("cached input");
+diff --git a/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java b/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
+index e0426cec..117d7789 100644
+--- a/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
++++ b/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
+@@ -18,10 +18,15 @@ import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
+ import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
+ import static com.google.common.truth.Truth.assertThat;
+ 
++import build.buildfarm.cas.cfc.PutDirectoryException;
+ import build.buildfarm.common.BlobNotFoundException;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.v1test.Digest;
+ import build.buildfarm.worker.ExecDirException.ViolationException;
++import com.google.common.collect.ImmutableList;
++import com.google.rpc.Code;
+ import com.google.rpc.PreconditionFailure.Violation;
++import com.google.rpc.Status;
+ import java.io.IOException;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
+@@ -84,4 +89,37 @@ public class ExecDirExceptionTest {
+     assertThat(violation.getType()).isEqualTo(VIOLATION_TYPE_INVALID);
+     assertThat(violation.getDescription()).isEqualTo("some other failure");
+   }
++
++  @Test
++  public void cacheFullIsResourceExhausted() {
++    // An input that found no room in a full cache, wrapped as the fetch reports it, fails the
++    // execution with a status a client may retry, not with an INVALID precondition failure.
++    ViolationException e =
++        new ViolationException(
++            DIGEST,
++            Path.of("file"),
++            /* isExecutable= */ false,
++            new IOException(new CacheFullException("no entry was released")));
++    Status status =
++        new ExecDirException(Path.of("root"), ImmutableList.of(e))
++            .toStatus(Status.newBuilder().setMessage("Error creating exec dir"))
++            .build();
++    assertThat(status.getCode()).isEqualTo(Code.RESOURCE_EXHAUSTED.getNumber());
++    assertThat(status.getMessage()).contains("no entry was released");
++    assertThat(status.getDetailsCount()).isEqualTo(0);
++  }
++
++  @Test
++  public void cacheFullInPutDirectoryIsResourceExhausted() {
++    PutDirectoryException putDir =
++        new PutDirectoryException(
++            Path.of("dir"),
++            DIGEST,
++            ImmutableList.of(new IOException(new CacheFullException("no entry was released"))));
++    Status status =
++        new ExecDirException(Path.of("root"), ImmutableList.of(putDir))
++            .toStatus(Status.newBuilder())
++            .build();
++    assertThat(status.getCode()).isEqualTo(Code.RESOURCE_EXHAUSTED.getNumber());
++  }
+ }
+diff --git a/src/test/java/build/buildfarm/worker/shard/ShardWorkerContextTest.java b/src/test/java/build/buildfarm/worker/shard/ShardWorkerContextTest.java
+index 91145b6a..482d7936 100644
+--- a/src/test/java/build/buildfarm/worker/shard/ShardWorkerContextTest.java
++++ b/src/test/java/build/buildfarm/worker/shard/ShardWorkerContextTest.java
+@@ -17,7 +17,9 @@ package build.buildfarm.worker.shard;
+ import static build.buildfarm.common.Claim.Stage.REPORT_RESULT_STAGE;
+ import static build.buildfarm.common.config.Server.INSTANCE_TYPE.SHARD;
+ import static com.google.common.truth.Truth.assertThat;
++import static org.junit.Assert.assertThrows;
+ import static org.mockito.Mockito.any;
++import static org.mockito.Mockito.doThrow;
+ import static org.mockito.Mockito.eq;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.times;
+@@ -33,6 +35,7 @@ import build.bazel.remote.execution.v2.Platform;
+ import build.bazel.remote.execution.v2.Platform.Property;
+ import build.buildfarm.backplane.Backplane;
+ import build.buildfarm.cas.ContentAddressableStorage;
++import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.Claim;
+ import build.buildfarm.common.Dispenser;
+ import build.buildfarm.common.InputStreamFactory;
+@@ -53,6 +56,9 @@ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Iterables;
+ import com.google.common.jimfs.Jimfs;
+ import com.google.protobuf.Duration;
++import io.grpc.Status;
++import io.grpc.StatusException;
++import java.io.IOException;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.util.ArrayList;
+@@ -250,6 +256,58 @@ public class ShardWorkerContextTest {
+     assertThat(outputFile.getPath()).isEqualTo("baz/quux");
+   }
+ 
++  @Test
++  public void uploadOutputsFailsWithResourceExhaustedWhenTheCacheIsFull() throws Exception {
++    WorkerContext context = createTestContext();
++    Command command = Command.newBuilder().addOutputFiles("out").build();
++    ContentAddressableStorage storage = mock(ContentAddressableStorage.class);
++    when(execFileSystem.getStorage()).thenReturn(storage);
++    when(storage.maxEntrySize()).thenReturn(Long.MAX_VALUE);
++    Path actionRoot = Iterables.getFirst(Jimfs.newFileSystem().getRootDirectories(), null);
++    Files.write(actionRoot.resolve("out"), new byte[] {1});
++    // As LocalCasWriter reports a write that could not start.
++    doThrow(
++            new IOException(
++                Status.RESOURCE_EXHAUSTED
++                    .withCause(new CacheFullException("no entry was released"))
++                    .asRuntimeException()))
++        .when(writer)
++        .write(any(Digest.class), any(Path.class));
++    Digest actionDigest =
++        Digest.newBuilder().setDigestFunction(DigestFunction.Value.SHA256).build();
++
++    StatusException e =
++        assertThrows(
++            StatusException.class,
++            () ->
++                context.uploadOutputs(
++                    actionDigest, ActionResult.newBuilder(), actionRoot, command));
++    assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
++    assertThat(e.getStatus().getDescription()).contains("no entry was released");
++  }
++
++  @Test
++  public void uploadOutputsPassesOtherWriteErrorsOn() throws Exception {
++    WorkerContext context = createTestContext();
++    Command command = Command.newBuilder().addOutputFiles("out").build();
++    ContentAddressableStorage storage = mock(ContentAddressableStorage.class);
++    when(execFileSystem.getStorage()).thenReturn(storage);
++    when(storage.maxEntrySize()).thenReturn(Long.MAX_VALUE);
++    Path actionRoot = Iterables.getFirst(Jimfs.newFileSystem().getRootDirectories(), null);
++    Files.write(actionRoot.resolve("out"), new byte[] {1});
++    doThrow(new IOException("disk failed")).when(writer).write(any(Digest.class), any(Path.class));
++    Digest actionDigest =
++        Digest.newBuilder().setDigestFunction(DigestFunction.Value.SHA256).build();
++
++    IOException e =
++        assertThrows(
++            IOException.class,
++            () ->
++                context.uploadOutputs(
++                    actionDigest, ActionResult.newBuilder(), actionRoot, command));
++    assertThat(e).hasMessageThat().isEqualTo("disk failed");
++  }
++
+   @Test
+   public void resourceExhaustedIgnoresEntryWithExecOwner() throws Exception {
+     LocalResourceSet resourceSet = new LocalResourceSet();

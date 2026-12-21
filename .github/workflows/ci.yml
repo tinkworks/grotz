@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - run: pip install --user --no-deps actionlint-py==1.7.12.25 zizmor==1.33.1
-      - run: shellcheck start.sh start-executor.sh tenant.sh phase2-trial.sh test/*.sh
+      - run: shellcheck start.sh start-executor.sh tenant.sh phase2-trial.sh test/*.sh buildfarm/build.sh
       - run: actionlint
       - run: test/tenant.sh
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
@@ -67,6 +67,9 @@ jobs:
         timeout-minutes: 10
       - run: test/evicted.sh grotz
         timeout-minutes: 10
+      - name: A full cache fails the action instead of waiting for room
+        run: test/full.sh grotz
+        timeout-minutes: 5
       - name: A CAS-only worker and an execution-only worker
         run: test/executor.sh grotz
         timeout-minutes: 10

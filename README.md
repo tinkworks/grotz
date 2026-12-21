@@ -383,6 +383,40 @@ commit has filled the cache. `--dry-run` prints the commands. Projects that name
 | [mek](https://github.com/tinkworks/mek) @ 925a495 | 2026-12-15 | 109 s (`//...`, retry after the failed cold; 1093 action cache hits, 14 remote) — see note | 0.7 s (`//...`) | 23 s (`//...`, one line in `mek-core`) | 99.6 s / 0.0 s / 22.0 s | 14 remote / 1093 action cache hits; 14 action cache hits; 29 remote / 0 cache hits |
 | [waaagh](https://github.com/tinkworks/waaagh) @ 5dcadf1 | 2026-12-15 | 100 s (`//...`, cold output base) | 0.7 s (`//...`) | 11 s (`//...`, one line in `waaagh-core`) | 70.6 s / 0.0 s / 10.3 s | 299 remote / 146 cache hits; 10 action cache hits; 17 remote / 0 cache hits |
 
+## Buildfarm's worker, patched
+
+The worker is Buildfarm 2.18.1 built from its source with
+[`buildfarm/patches`](buildfarm/patches) (#18). Without the patch, when the cache is full and every file
+in it is in use, a write waits for room with no limit, until `reportResultDeadline` (60 s) puts the
+action back in the queue. That fails, because its inputs are gone by then, so Bazel uploads them and runs
+the action again: a loop with no end. With it, the write waits at most `spaceWaitDeadline` (30 s, a
+setting of each storage) and the action fails with RESOURCE_EXHAUSTED, which Bazel retries 5 times and
+then reports. A directory fetch that fails this way gives back the room it reserved and removes the
+directory it made, so the next fetch of it can succeed. 30 s is below both stage deadlines (60 s), whose
+interrupt would start the loop again, so the limit usually comes first. Not always: those deadlines count
+from the start of the stage, not of the wait, so a wait that starts more than 30 s into a stage (after a
+slow upload, say), or a second wait in the same stage, can still lose to the 60 s interrupt and loop as
+before.
+
+`buildfarm/build.sh` downloads the source by its tag and checksum and Bazel 9.3.0 by its checksum,
+applies the patches, builds the jar and checks it against `buildfarm/worker-amd64.sha256` or
+`worker-arm64.sha256`. The jar holds one native library, so there is one for each architecture; it
+cross-compiles, so either kind of machine makes both. The Dockerfile's `worker-jar` stage runs it.
+After a change to a patch, pin the jars again:
+
+```bash
+docker build --target worker-jar-tools --tag grotz-jar-tools .
+out=$(mktemp -d)
+for arch in amd64 arm64; do
+  docker run --rm --memory=4g --entrypoint /buildfarm/build.sh --volume "$PWD/buildfarm:/buildfarm" \
+    --volume "$out:/out" grotz-jar-tools --arch "$arch" --pin /out
+done
+```
+
+Add `--test` to run the tests of the classes the patch changes first. On 2026-12-21, on an M-series Mac
+(Docker, 4 GB for the container), a build took 77 to 103 s, with the tests 96 s. With no patches, it makes
+exactly the jars of the `bazelbuild/buildfarm-worker:2.18.1` image, for both architectures.
+
 ## Run it here
 
 ```bash
@@ -393,6 +427,7 @@ docker run --detach --name grotz --privileged --env GROTZ_KEY --volume data:/dat
 test/smoke.sh grpc://localhost:8080        # on an ARM machine: ... arm64
 test/stops.sh grotz                        # the same; stops and restarts a container of its own
 test/evicted.sh grotz                      # the same; an input the cache drops before its action runs
+test/full.sh grotz                         # the same; a cache full of files in use fails the action, in 40 s
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
 ```

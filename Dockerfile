@@ -10,6 +10,20 @@ RUN CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 g
 
 FROM bazelbuild/buildfarm-server:2.18.1@sha256:1735abf349ba8c2b87f3b279b31935db0d536c3ad2f78ff83f207502a1eb8a46 AS server
 
+# The worker, built from the 2.18.1 source with buildfarm/patches: a full cache whose every file is in
+# use fails the action with RESOURCE_EXHAUSTED after a time, instead of waiting for room forever (#18).
+# buildfarm/build.sh pins the source, Bazel and the jar. It runs on the machine that builds the image
+# and cross-compiles the jar's one native library, so that an amd64 image builds on an ARM Mac too.
+FROM --platform=$BUILDPLATFORM bazelbuild/buildfarm-worker:2.18.1@sha256:185f7db23442ef7744a4f0f46aa666741a3be346edc8b7b64aa4e7091234d6e5 AS worker-jar-tools
+RUN apt-get update --snapshot 20261212T000000Z \
+  && apt-get install --snapshot 20261212T000000Z --yes --no-install-recommends ca-certificates curl \
+  && rm -rf /var/lib/apt/lists/*
+
+FROM worker-jar-tools AS worker-jar
+ARG TARGETARCH
+COPY buildfarm /buildfarm
+RUN /buildfarm/build.sh --arch "$TARGETARCH" /out
+
 # Valkey, the BSD-licensed fork of Redis. Built on Debian 13, but it needs no glibc newer than Ubuntu
 # 24.04's: the check below fails the build if a later release does.
 FROM valkey/valkey:9.2.2-trixie@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91 AS valkey
@@ -27,6 +41,7 @@ RUN useradd --uid 2001 --user-group --no-create-home --shell /usr/sbin/nologin r
   && useradd --uid 2004 --user-group --no-create-home --shell /usr/sbin/nologin action \
   && useradd --uid 2005 --user-group --no-create-home --shell /usr/sbin/nologin history
 COPY --from=server /app/build_buildfarm/buildfarm-server_deploy.jar /opt/buildfarm-server.jar
+COPY --from=worker-jar /out/buildfarm-shard-worker_deploy.jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar
 COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli /usr/local/bin/
 RUN ! ldd -r /usr/local/bin/valkey-server /usr/local/bin/valkey-cli 2>&1 | grep -E 'not found|undefined symbol'
 COPY --from=tools /out/proxy /usr/local/bin/proxy
