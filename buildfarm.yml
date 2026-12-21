@@ -53,7 +53,7 @@ worker:
   storages:
     - type: FILESYSTEM
       path: cache
-      # Of the volume: about 100 GB of the 145 GB one (fly.toml). The rest is for running actions and
+      # Of the volume: about 140 GB of the 200 GB one (fly.toml). The rest is for running actions and
       # their outputs. A percent, not bytes, so that tests on a small /data evict too.
       maxSizePercent: 70
   # Every action runs through the sandbox: the policy without a name always applies, and
