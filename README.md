@@ -403,7 +403,7 @@ before.
 while the worker is behind it doesn't ask the client for more. The worker's side says once, on another
 thread, that it is ready again. Without the patch, that word was lost if it came between the server's
 look and its note that it is waiting, and the upload then stood still until its client gave up. In HTTP/2
-the unread bytes of a few such uploads fill the window that all calls on a connection share, so every
+the unread bytes of one such upload can fill the window that all calls on a connection share, so every
 other call on it stopped too, with the machine idle. The proxy now keeps that from happening whatever
 stops an upload (`proxy/relay.go`): each upload has a connection to Buildfarm of its own, up to 128 at
 once, and a caller's connection has room for all its calls together.
@@ -413,8 +413,10 @@ each uploaded by 6 clients over one connection, for 30 to 60 s), with 0.3 ms add
 lost: before, the median cache lookup took 12.8 s and the longest 28.8 s, and uploads stood until their
 time limit. With the proxy's change alone, 0.002 s and 0.2 s, though the stuck uploads still ran into
 their limit; with the patch and the same 0.3 ms, no upload was stuck. Without the added time the old code
-didn't stop in 32,796 uploads, so this shows what the lost word does, not that it was the cause of every
-stop seen on Fly.
+stopped by itself once in about 50,000 uploads. A heap dump then showed one upload that had lost the word,
+and 28 others and the lookups behind it. That is the picture of the stops seen on Fly, where no dump was
+taken. Uploads are no slower for it: with 2 clients for each file and no added time, 10,460 to 10,867 MB
+in 20 s, against 8,843 and 9,193 MB before (3 runs each, alternating, one of the old ones the stop above).
 
 grotz carries the patches itself; `0001` isn't offered to Buildfarm (owner, 2026-12-21). A move to a later
 Buildfarm release means applying them there and pinning the jars again. Upstream main (87d7c03,
