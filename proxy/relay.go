@@ -18,12 +18,14 @@ import (
 )
 
 const (
-	// Calls at once on one of Fly's connections, and what each may send before it is read. The
-	// connection takes that much from all of them at once.
+	// Calls at once on one of Fly's connections, and what each may send before it is read. A smaller
+	// window would slow a single upload down: it sends no more than that in a round trip.
 	maxStreams   = 1000
-	streamWindow = 256 << 10
-	// Connections to Buildfarm for uploads. Each can leave a window's worth in Buildfarm's memory, so
-	// their number has a limit; past it, uploads share.
+	streamWindow = 1 << 20
+	// What a connection takes from all its calls together, which bounds the proxy's memory. So this many
+	// uploads can stand still, each with its window full, before they hold up the other calls on it.
+	stuckUploads = 256
+	// Connections to Buildfarm for uploads. Past that, uploads share.
 	uploadLanes = 128
 
 	uploadPath = "/google.bytestream.ByteStream/Write"
@@ -40,7 +42,7 @@ func newServer(handler http.Handler) *http.Server {
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          maxStreams,
 			MaxReceiveBufferPerStream:     streamWindow,
-			MaxReceiveBufferPerConnection: maxStreams * streamWindow,
+			MaxReceiveBufferPerConnection: stuckUploads * streamWindow,
 		},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,

@@ -401,12 +401,13 @@ before.
 
 **`0002`, an upload that is never read again (#76).** The server passes an upload on to the worker, and
 while the worker is behind it doesn't ask the client for more. The worker's side says once, on another
-thread, that it is ready again. Without the patch, that word was lost if it came between the server's
+thread, that it is ready again. (The worker takes uploads with the same code, so its jar needs this too.) Without the patch, that word was lost if it came between the server's
 look and its note that it is waiting, and the upload then stood still until its client gave up. In HTTP/2
 the unread bytes of one such upload can fill the window that all calls on a connection share, so every
-other call on it stopped too, with the machine idle. The proxy now keeps that from happening whatever
-stops an upload (`proxy/relay.go`): each upload has a connection to Buildfarm of its own, up to 128 at
-once, and a caller's connection has room for all its calls together.
+other call on it stopped too, with the machine idle. The proxy now limits that, whatever stops an upload
+(`proxy/relay.go`): each upload has a connection to Buildfarm of its own, up to 128 at once, and 256
+uploads on one caller's connection can stand still before the others on it wait. The server and the worker
+still share one connection.
 
 On 2026-12-28, on an M-series Mac (Buildfarm and Valkey without Docker, a 3 GB cache, 32 files at a time,
 each uploaded by 6 clients over one connection, for 30 to 60 s), with 0.3 ms added where the word was
@@ -415,8 +416,14 @@ time limit. With the proxy's change alone, 0.002 s and 0.2 s, though the stuck u
 their limit; with the patch and the same 0.3 ms, no upload was stuck. Without the added time the old code
 stopped by itself once in about 50,000 uploads. A heap dump then showed one upload that had lost the word,
 and 28 others and the lookups behind it. That is the picture of the stops seen on Fly, where no dump was
-taken. Uploads are no slower for it: with 2 clients for each file and no added time, 10,460 to 10,867 MB
-in 20 s, against 8,843 and 9,193 MB before (3 runs each, alternating, one of the old ones the stop above).
+taken.
+
+More uploads now reach Buildfarm's server at once, and each takes 2 to 2.6 MB of its memory outside the
+heap. With the JVM's default limit (2 GB, as the heap) about 1000 uploads at once ran out of it and up to a
+third failed, so `start.sh` sets 6 GB. With that, on the same Mac, 1000 at once peaked at 2.3 GB and 2000,
+the most `fly.toml` lets in, at 4.4 GB, and with a limit of 60 s for each call none failed (3080 uploads).
+Uploads are no slower: one of 16 MiB through the proxy alone, with a round trip of 30 ms, went at 29.7 MiB/s
+(27.5 before), and 32 at once at 842 MiB/s together (29.5 before).
 
 grotz carries the patches itself; `0001` isn't offered to Buildfarm (owner, 2026-12-21). A move to a later
 Buildfarm release means applying them there and pinning the jars again. Upstream main (87d7c03,
