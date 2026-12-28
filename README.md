@@ -383,11 +383,12 @@ commit has filled the cache. `--dry-run` prints the commands. Projects that name
 | [mek](https://github.com/tinkworks/mek) @ 925a495 | 2026-12-15 | 109 s (`//...`, retry after the failed cold; 1093 action cache hits, 14 remote) — see note | 0.7 s (`//...`) | 23 s (`//...`, one line in `mek-core`) | 99.6 s / 0.0 s / 22.0 s | 14 remote / 1093 action cache hits; 14 action cache hits; 29 remote / 0 cache hits |
 | [waaagh](https://github.com/tinkworks/waaagh) @ 5dcadf1 | 2026-12-15 | 100 s (`//...`, cold output base) | 0.7 s (`//...`) | 11 s (`//...`, one line in `waaagh-core`) | 70.6 s / 0.0 s / 10.3 s | 299 remote / 146 cache hits; 10 action cache hits; 17 remote / 0 cache hits |
 
-## Buildfarm's worker, patched
+## Buildfarm, patched
 
-The worker is Buildfarm 2.18.1 built from its source with
-[`buildfarm/patches`](buildfarm/patches) (#18). Without the patch, when the cache is full and every file
-in it is in use, a write waits for room with no limit, until `reportResultDeadline` (60 s) puts the
+The server and the worker are Buildfarm 2.18.1 built from its source with
+[`buildfarm/patches`](buildfarm/patches).
+
+**`0001`, a full cache (#18).** Without the patch, when the cache is full and every file in it is in use, a write waits for room with no limit, until `reportResultDeadline` (60 s) puts the
 action back in the queue. That fails, because its inputs are gone by then, so Bazel uploads them and runs
 the action again: a loop with no end. With it, the write waits at most `spaceWaitDeadline` (30 s, a
 setting of each storage) and the action fails with RESOURCE_EXHAUSTED, which Bazel retries 5 times and
@@ -398,18 +399,35 @@ from the start of the stage, not of the wait, so a wait that starts more than 30
 slow upload, say), or a second wait in the same stage, can still lose to the 60 s interrupt and loop as
 before.
 
-grotz carries this patch itself, and it isn't offered to Buildfarm (owner, 2026-12-21). A move to a later
-Buildfarm release means applying it there and pinning the jars again. Upstream main (87d7c03, 2026-12-17)
-still has the wait with no limit, and the patch applies to it with offsets only.
+**`0002`, an upload that is never read again (#76).** The server passes an upload on to the worker, and
+while the worker is behind it doesn't ask the client for more. The worker's side says once, on another
+thread, that it is ready again. Without the patch, that word was lost if it came between the server's
+look and its note that it is waiting, and the upload then stood still until its client gave up. In HTTP/2
+the unread bytes of a few such uploads fill the window that all calls on a connection share, so every
+other call on it stopped too, with the machine idle. The proxy now keeps that from happening whatever
+stops an upload (`proxy/relay.go`): each upload has a connection to Buildfarm of its own, up to 128 at
+once, and a caller's connection has room for all its calls together.
+
+On 2026-12-28, on an M-series Mac (Buildfarm and Valkey without Docker, a 3 GB cache, 32 files at a time,
+each uploaded by 6 clients over one connection, for 30 to 60 s), with 0.3 ms added where the word was
+lost: before, the median cache lookup took 12.8 s and the longest 28.8 s, and uploads stood until their
+time limit. With the proxy's change alone, 0.002 s and 0.2 s, though the stuck uploads still ran into
+their limit; with the patch and the same 0.3 ms, no upload was stuck. Without the added time the old code
+didn't stop in 32,796 uploads, so this shows what the lost word does, not that it was the cause of every
+stop seen on Fly.
+
+grotz carries the patches itself; `0001` isn't offered to Buildfarm (owner, 2026-12-21). A move to a later
+Buildfarm release means applying them there and pinning the jars again. Upstream main (87d7c03,
+2026-12-17) still has the wait with no limit, and `0001` applies to it with offsets only.
 
 `buildfarm/build.sh` downloads the source by its tag and checksum and Bazel 9.3.0 by its checksum,
-applies the patches, builds the jar and checks it against `buildfarm/worker-amd64.sha256` or
-`worker-arm64.sha256`. The jar holds one native library, so there is one for each architecture; it
-cross-compiles, so either kind of machine makes both. The Dockerfile's `worker-jar` stage runs it.
+applies the patches, builds the jars and checks them against `buildfarm/jars-amd64.sha256` or
+`jars-arm64.sha256`. The jars hold a native library, so there are some for each architecture; it
+cross-compiles, so either kind of machine makes both. The Dockerfile's `jars` stage runs it.
 After a change to a patch, pin the jars again:
 
 ```bash
-docker build --target worker-jar-tools --tag grotz-jar-tools .
+docker build --target jars-tools --tag grotz-jar-tools .
 out=$(mktemp -d)
 for arch in amd64 arm64; do
   docker run --rm --memory=4g --entrypoint /buildfarm/build.sh --volume "$PWD/buildfarm:/buildfarm" \
@@ -417,9 +435,10 @@ for arch in amd64 arm64; do
 done
 ```
 
-Add `--test` to run the tests of the classes the patch changes first. On 2026-12-21, on an M-series Mac
-(Docker, 4 GB for the container), a build took 77 to 103 s, with the tests 96 s. With no patches, it makes
-exactly the jars of the `bazelbuild/buildfarm-worker:2.18.1` image, for both architectures.
+Add `--test` to run the tests of the classes the patches change first. On 2026-12-21, on an M-series Mac
+(Docker, 4 GB for the container), a build of the worker alone took 77 to 103 s, with the tests 96 s. With no
+patches, it makes exactly the worker jars of the `bazelbuild/buildfarm-worker:2.18.1` image, for both
+architectures.
 
 ## Run it here
 

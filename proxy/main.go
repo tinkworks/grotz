@@ -248,14 +248,12 @@ func serve() error {
 		go servePrivate(listener, port, networks)
 	}
 
-	cleartextHTTP2 := new(http.Protocols)
-	cleartextHTTP2.SetUnencryptedHTTP2(true)
 	forward := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(&url.URL{Scheme: "http", Host: "127.0.0.1:8980"})
 			r.Out.Header.Del(keyHeader)
 		},
-		Transport: &http.Transport{Protocols: cleartextHTTP2, DisableCompression: true},
+		Transport: newBackend(),
 		// No FlushInterval. Streams are flushed at once without it, and with it an error's headers
 		// are sometimes flushed before its end, which Bazel reports as "unexpected EOS".
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -304,17 +302,7 @@ func serve() error {
 		forward.ServeHTTP(w, r)
 	}
 
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true) // Fly's health check
-	protocols.SetUnencryptedHTTP2(true)
-	server := &http.Server{
-		Handler:           http.HandlerFunc(handler),
-		Protocols:         protocols,
-		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 1000},
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// No read or write timeout: a call lasts as long as its compile or upload.
-	}
+	server := newServer(http.HandlerFunc(handler))
 
 	stopped := make(chan struct{})
 	go func() {

@@ -1,13 +1,13 @@
 #!/bin/bash
-# Builds Buildfarm's worker jar from the 2.18.1 source with the patches in buildfarm/patches, and
-# checks it against buildfarm/worker-ARCH.sha256. The jar holds one native library (BLAKE3's), so it
-# is built for one architecture; Buildfarm's own C toolchain (zig) cross-compiles, and the jar is the
-# same on either kind of machine. The Dockerfile's worker-jar stage runs it; it needs Linux, curl and
-# patch, as that stage has.
+# Builds Buildfarm's server and worker jars from the 2.18.1 source with the patches in
+# buildfarm/patches, and checks them against buildfarm/jars-ARCH.sha256. The jars hold a native library
+# (BLAKE3's), so they are built for one architecture; Buildfarm's own C toolchain (zig) cross-compiles,
+# and the jars are the same on either kind of machine. The Dockerfile's jars stage runs it; it needs
+# Linux, curl and patch, as that stage has.
 #
-#   buildfarm/build.sh [--arch amd64|arm64] OUT_DIR   # the jar into OUT_DIR; the machine's by default
+#   buildfarm/build.sh [--arch amd64|arm64] OUT_DIR   # the jars into OUT_DIR; the machine's by default
 #   buildfarm/build.sh --test ... OUT_DIR             # and first the tests of the code the patches change
-#   buildfarm/build.sh --pin ... OUT_DIR              # write the jar's checksum into worker-ARCH.sha256
+#   buildfarm/build.sh --pin ... OUT_DIR              # write the jars' checksums into jars-ARCH.sha256
 set -euo pipefail
 
 case $(uname -m) in
@@ -28,7 +28,7 @@ while [[ $# -gt 1 ]]; do
   shift
 done
 out=${1:?usage: buildfarm/build.sh [--arch amd64|arm64] [--test] [--pin] OUT_DIR}
-[[ $arch == amd64 || $arch == arm64 ]] || { echo "no worker for $arch" >&2; exit 2; }
+[[ $arch == amd64 || $arch == arm64 ]] || { echo "no jars for $arch" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 # The worker image's JVM settings are for the worker, not for Bazel.
 unset JAVA_TOOL_OPTIONS
@@ -74,25 +74,29 @@ cd "$work/src"
 # A bound on memory: Bazel's server and at most two Java compilers at once.
 bazel=("$work/bazel" --output_user_root="$work/root" --host_jvm_args=-Xmx1g)
 flags=(--jobs=4 --worker_max_instances=2 --local_resources=memory=2048 --noshow_progress --color=no)
+jars=(buildfarm-server_deploy.jar buildfarm-shard-worker_deploy.jar)
 if $test; then
   "${bazel[@]}" test "${flags[@]}" --test_output=errors \
     //src/test/java/build/buildfarm/cas:tests \
+    //src/test/java/build/buildfarm/common/services:tests \
     //src/test/java/build/buildfarm/worker:tests \
     //src/test/java/build/buildfarm/worker/shard:tests
 fi
 "${bazel[@]}" build "${flags[@]}" --platforms="@zig_sdk//platform:linux_$arch" \
-  //src/main/java/build/buildfarm:buildfarm-shard-worker_deploy.jar
+  "${jars[@]/#///src/main/java/build/buildfarm:}"
 mkdir -p "$out"
-cp bazel-bin/src/main/java/build/buildfarm/buildfarm-shard-worker_deploy.jar "$out/"
-chmod 0444 "$out/buildfarm-shard-worker_deploy.jar"
+for jar in "${jars[@]}"; do
+  cp "bazel-bin/src/main/java/build/buildfarm/$jar" "$out/"
+  chmod 0444 "$out/$jar"
+done
 
 cd "$out"
-pinned=$here/worker-$arch.sha256
+pinned=$here/jars-$arch.sha256
 if $pin; then
-  sha256sum buildfarm-shard-worker_deploy.jar > "$pinned"
+  sha256sum "${jars[@]}" > "$pinned"
   cat "$pinned"
 elif ! sha256sum --check --quiet "$pinned"; then
-  sha256sum buildfarm-shard-worker_deploy.jar >&2
-  echo "the jar is not the one buildfarm/worker-$arch.sha256 names: a change to the source, the patches or the build" >&2
+  sha256sum "${jars[@]}" >&2
+  echo "the jars are not the ones buildfarm/jars-$arch.sha256 names: a change to the source, the patches or the build" >&2
   exit 1
 fi
