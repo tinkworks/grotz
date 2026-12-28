@@ -130,7 +130,9 @@ stop() {
 trap 'stop 0' TERM INT
 
 java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError)
-run buildfarm --bounding-set=-all --no-new-privs "${java[@]}" -Xmx2g \
+# The network's buffers are outside the heap, and by default get as much as the heap. 1000 uploads at once
+# ran out of 2 GB; fly.toml lets 2000 calls in.
+run buildfarm --bounding-set=-all --no-new-privs "${java[@]}" -Xmx2g -XX:MaxDirectMemorySize=6g \
   -jar /opt/buildfarm-server.jar /etc/buildfarm.yml &
 server_pid=$!
 # No --no-new-privs: the worker starts the sandbox, which is setuid root.

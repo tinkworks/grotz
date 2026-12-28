@@ -58,7 +58,6 @@ worker:
       maxSizePercent: 70
       # When it is full and every file in it is in use, a write waits for room for spaceWaitDeadline,
       # 30 s by default, and then the action fails with RESOURCE_EXHAUSTED (buildfarm/patches, #18).
-      # Not set here: the server reads this file too, and its jar is 2.18.1's own.
   # Every action runs through the sandbox: the policy without a name always applies, and
   # `prioritized` puts it before wrappers a client can ask for.
   executionPolicies:

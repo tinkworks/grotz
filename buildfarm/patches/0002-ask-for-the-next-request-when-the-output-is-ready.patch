@@ -1,0 +1,132 @@
+diff --git a/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java b/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
+index 3163bced18753c2ba8787a007c3ac78a29607c17..9f399e599e5e26b8a8b900720d844041bb6d974b 100644
+--- a/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
++++ b/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
+@@ -476,10 +476,13 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+   }
+ 
+   private void requestNextIfReady(FeedbackOutputStream out) {
++    // The output can become ready at any time, on another thread, and says so only once. So expect
++    // that before looking: cleared after the look, wasReady could hide an output that became ready in
++    // between, and this stream would never ask for its next request. Whichever of the two sees the
++    // output ready first asks, and only that one.
++    wasReady.set(false);
+     if (out.isReady()) {
+-      requestNext.run();
+-    } else {
+-      wasReady.set(false);
++      onNewlyReadyRequestNext();
+     }
+   }
+ 
+diff --git a/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java b/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
+index 6201ad4e060e933a249a5f8dbe9225bdd830ab79..01cf4bbdec5f99f1f404aa046509891e01d4f2d6 100644
+--- a/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
++++ b/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
+@@ -15,6 +15,7 @@
+ package build.buildfarm.common.services;
+ 
+ import static build.buildfarm.common.resources.ResourceParser.uploadResourceName;
++import static com.google.common.truth.Truth.assertThat;
+ import static java.util.concurrent.TimeUnit.SECONDS;
+ import static org.mockito.Mockito.any;
+ import static org.mockito.Mockito.atLeastOnce;
+@@ -49,6 +50,9 @@ import io.grpc.stub.StreamObserver;
+ import java.io.IOException;
+ import java.util.UUID;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
++import java.util.function.Function;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.junit.runners.JUnit4;
+@@ -268,4 +272,88 @@ public class WriteStreamObserverTest {
+     verify(responseObserver, times(1)).onCompleted();
+     verifyNoMoreInteractions(responseObserver);
+   }
++
++  /**
++   * Sends two parts of a blob and returns how often the second asked for more. {@code isReady} gets
++   * the output's ready handler and answers its isReady().
++   */
++  private static int requestsAfterSecondPart(Function<Runnable, Answer<Boolean>> isReady)
++      throws Exception {
++    ByteString content = ByteString.copyFromUtf8("three parts");
++    Digest digest = DIGEST_UTIL.compute(content);
++    UUID uuid = UUID.randomUUID();
++    Instance instance = mock(Instance.class);
++    Write write = mock(Write.class);
++    FeedbackOutputStream output = mock(FeedbackOutputStream.class);
++    AtomicReference<Runnable> onReady = new AtomicReference<>();
++    when(write.getFuture()).thenReturn(SettableFuture.create());
++    when(write.getCommittedSize()).thenReturn(0L, 4L);
++    when(write.getOutput(
++            any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
++        .thenAnswer(
++            invocation -> {
++              onReady.set(invocation.getArgument(3));
++              // a stream to a worker says that it is ready once it has started
++              onReady.get().run();
++              return output;
++            });
++    when(output.isReady()).thenAnswer(isReady.apply(() -> onReady.get().run()));
++    when(instance.getBlobWrite(
++            eq(Compressor.Value.IDENTITY), eq(digest), eq(uuid), any(RequestMetadata.class)))
++        .thenReturn(write);
++    AtomicInteger requests = new AtomicInteger();
++    WriteStreamObserver observer =
++        new WriteStreamObserver(
++            instance, 1, SECONDS, requests::incrementAndGet, mock(StreamObserver.class));
++    observer.onNext(
++        WriteRequest.newBuilder()
++            .setResourceName(
++                uploadResourceName(
++                    UploadBlobRequest.newBuilder()
++                        .setBlob(BlobInformation.newBuilder().setDigest(digest))
++                        .setUuid(uuid.toString())
++                        .build()))
++            .setData(content.substring(0, 4))
++            .build());
++    requests.set(0);
++    observer.onNext(
++        WriteRequest.newBuilder().setWriteOffset(4).setData(content.substring(4, 8)).build());
++    return requests.get();
++  }
++
++  @Test
++  public void outputReadyRightAfterTheLookRequestsNext() throws Exception {
++    AtomicInteger looks = new AtomicInteger();
++    int requests =
++        requestsAfterSecondPart(
++            onReady ->
++                invocation -> {
++                  if (looks.incrementAndGet() == 1) {
++                    return true;
++                  }
++                  // not ready when looked at, but ready before the caller acts on that
++                  onReady.run();
++                  return false;
++                });
++
++    assertThat(looks.get()).isEqualTo(2);
++    assertThat(requests).isEqualTo(1);
++  }
++
++  @Test
++  public void outputReadyRightBeforeTheLookRequestsNextOnce() throws Exception {
++    AtomicInteger looks = new AtomicInteger();
++    int requests =
++        requestsAfterSecondPart(
++            onReady ->
++                invocation -> {
++                  if (looks.incrementAndGet() == 2) {
++                    onReady.run();
++                  }
++                  return true;
++                });
++
++    assertThat(looks.get()).isEqualTo(2);
++    assertThat(requests).isEqualTo(1);
++  }
+ }

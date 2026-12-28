@@ -304,17 +304,7 @@ func serve() error {
 		forward.ServeHTTP(w, r)
 	}
 
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true) // Fly's health check
-	protocols.SetUnencryptedHTTP2(true)
-	server := &http.Server{
-		Handler:           http.HandlerFunc(handler),
-		Protocols:         protocols,
-		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 1000},
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// No read or write timeout: a call lasts as long as its compile or upload.
-	}
+	server := newServer(http.HandlerFunc(handler))
 
 	stopped := make(chan struct{})
 	go func() {
