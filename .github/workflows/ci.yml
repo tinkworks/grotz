@@ -58,6 +58,9 @@ jobs:
       - name: Metrics are served with the key
         run: test/metrics.sh grpc://localhost:8080
         timeout-minutes: 2
+      - name: A stall is recorded, with Buildfarm's threads
+        run: test/stall.sh grotz grpc://localhost:8080
+        timeout-minutes: 4
       - name: The cache survives a restart
         run: |
           docker stop grotz

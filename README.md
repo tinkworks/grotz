@@ -262,6 +262,37 @@ curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/worker"  # worker
 - **Worker execution and cache:** `execution_time_ms`, `input_fetch_time_ms`, `execution_slot_usage`,
   `input_fetch_slot_usage`, `cas_size`, `cas_entry_count`, `cas_ttl_s`.
 
+## When calls stand still
+
+The proxy watches every call but `Execute` and `WaitExecution`, which are silent while an action runs. It
+keeps records on the volume, over sleeps, restarts and deploys, and also when the cache starts empty:
+
+```bash
+curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/records"          # one JSON line for each event
+curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/records/threads"  # Buildfarm's threads at that time
+curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/proxy"    # counts since the last start
+```
+
+| `event` | When |
+| --- | --- |
+| `quiet` | A call had no byte for 30 s, while others moved |
+| `stall` | Two or more calls are open and none had a byte for 30 s: what #76 looked like |
+| `over` | No call stands still any more; `seconds` since the first record |
+| `slow` | A call ended after a minute or more |
+| `cut` | The caller gave up on a call after 10 s or more, for example at Bazel's `--remote_timeout` |
+
+Each names up to 100 calls: method, client, target, bytes each way, seconds since the last byte
+(`quiet_seconds`), the longest time without one (`longest_seconds`), and `waits_for`, the side it waits for:
+
+- `the client to send`, `the client to read the answer`: look at the client or the network.
+- `buildfarm to read the upload`, `buildfarm to answer`: look at the threads. `start.sh` writes them down
+  when a `quiet` or a `stall` begins, at most every 2 minutes, for the server and the worker.
+
+`quiet`, `stall` and `over` are in the machine's log too, as numbers only. The records take at most about
+16 MB, and the last 20 files of threads stay. Reading them wakes the machine and keeps it awake, like a call.
+An executor has no proxy, so it keeps no records; the calls it makes to the main machine over the private
+link aren't watched either.
+
 ## What is and isn't isolated
 
 **Whoever has the key can run any program on the machine.** That is what remote execution is. Each

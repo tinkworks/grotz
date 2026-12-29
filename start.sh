@@ -52,6 +52,11 @@ fi
 rm -rf /data/worker/shard
 install -d -o redis -g redis -m 700 /data/redis
 install -d -o buildfarm -g buildfarm -m 755 /data/worker
+# Records of calls that stood still (proxy/watch.go), and what Buildfarm's threads did then. They
+# explain a failure, so they stay when the cache goes.
+install -d -o keycheck -g keycheck -m 700 /data/records
+install -d -m 755 /data/dumps
+install -d -o buildfarm -g buildfarm -m 700 /data/jvm
 
 # Valkey saves once, on an orderly stop (below). Losing an entry is a miss.
 run redis --bounding-set=-all --no-new-privs valkey-server --bind 127.0.0.1 --dir /data/redis \
@@ -109,6 +114,7 @@ end_history() {
 stop() {
   trap '' TERM INT
   echo "start: stopping"
+  if [[ -n $threads_pid ]]; then kill "$threads_pid" 2> /dev/null || true; fi
   save &
   local saver=$! limit=$((SECONDS + stop_limit))
   while [[ -d /proc/$saver && $SECONDS -lt $limit ]]; do sleep 0.1; done
@@ -127,16 +133,56 @@ stop() {
   end_history || true
   exit "$1"
 }
+threads_pid=
 trap 'stop 0' TERM INT
 
-java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError)
+# threads NAME PID: writes down what the threads of a JVM are doing. The image has no jcmd, but a JVM
+# prints that on QUIT, to its output and to its LogFile.
+threads() {
+  local name=$1 pid=$2 log=/data/jvm/$1.log out before
+  out=/data/dumps/$(date -u +%Y%m%dT%H%M%SZ)-$name.txt
+  before=$(stat --format %s "$log")
+  kill -QUIT "$pid"
+  for _ in {1..20}; do
+    sleep 0.5
+    if grep -q '^JNI global ref' < <(tail -c "+$((before + 1))" "$log"); then break; fi
+  done
+  {
+    ps -o pid,stat,etimes,time,rss,nlwp,args -p "$pid" | cut -c1-150
+    # As the user that owns it, so that a link in its place leads nowhere new.
+    (run buildfarm --bounding-set=-all --no-new-privs tail -c "+$((before + 1))" "$log")
+  } > "$out.part"
+  mv "$out.part" "$out"
+}
+# watch_threads: does that when the proxy asks (askForThreads), at most every 2 minutes, and keeps the
+# last 20 files. Nothing in here may end the machine.
+watch_threads() {
+  set +e
+  exec {LISTENER_FD}>&-
+  if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
+  if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
+  touch /data/dumps/.taken
+  local next=0 old
+  while sleep 2; do
+    if [[ /data/records/want-threads -nt /data/dumps/.taken && $SECONDS -ge $next ]]; then
+      next=$((SECONDS + 120))
+      touch /data/dumps/.taken
+      threads server "$server_pid"
+      threads worker "$worker_pid"
+      for old in $(find /data/dumps -name '*.txt' | sort | head -n -20); do rm -f "$old"; done
+    fi
+  done
+}
+
+java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
+  -XX:+UnlockDiagnosticVMOptions -XX:+LogVMOutput)
 # The network's buffers are outside the heap, and by default get as much as the heap. 1000 uploads at once
 # ran out of 2 GB; fly.toml lets 2000 calls in.
 run buildfarm --bounding-set=-all --no-new-privs "${java[@]}" -Xmx2g -XX:MaxDirectMemorySize=6g \
-  -jar /opt/buildfarm-server.jar /etc/buildfarm.yml &
+  -XX:LogFile=/data/jvm/server.log -jar /opt/buildfarm-server.jar /etc/buildfarm.yml &
 server_pid=$!
 # No --no-new-privs: the worker starts the sandbox, which is setuid root.
-run buildfarm "${java[@]}" -Xmx6g \
+run buildfarm "${java[@]}" -Xmx6g -XX:LogFile=/data/jvm/worker.log \
   -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar /etc/buildfarm.yml \
   --prometheus_port=9090 &
 worker_pid=$!
@@ -165,6 +211,8 @@ done
 end_buildfarm=TERM
 setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve &
 proxy_pid=$!
+watch_threads &
+threads_pid=$!
 echo "start: ready after $SECONDS s"
 
 # The proxy ends with 0 when nobody has called for a while; then the machine stops until the next
