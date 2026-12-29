@@ -86,21 +86,27 @@ buildbuddy.gcc_toolchain(gcc_major_version = "13")
 Then `bazel test --config=fly //...`.
 
 The two `retr` lines keep a build alive while the machine restarts, for example in a deploy. By default Bazel
-tries a failed call again 5 times within 3 seconds, and then the build fails. With them it tries 12 times
-within 105 seconds and runs the lost steps again. On 2026-12-29, on an Apple M3 Max with Bazel 9.3.3 and the
-machine in Docker, one build for each restart (`test/restart.sh`; not tried on Fly, where a proxy sits in between):
+tries a failed call again 5 times, with 3 seconds of waiting in all, and then the build fails. With them it
+tries again 12 times, with about 105 seconds of waiting, and runs the lost steps again. How long a restart may take
+depends on when the tries fall, not only on that sum: after the machine is back it takes two of them, one to
+learn that a step is lost and one to run it. On 2026-12-29, on an Apple M3 Max with Bazel 9.3.3 and the machine
+in Docker (not tried on Fly, where a proxy sits in between), one build for each restart, with
+`BAZEL_FLAGS="<flags>" test/restart.sh IMAGE arm64 0 20 45 60`:
 
 | flags | machine away, until it was ready again |
 | --- | --- |
-| none | failed at about 7 s and 27 s |
-| `--remote_retries=10 --remote_retry_max_delay=60s` | passed at 7 s, failed at 53 s and 66 s |
-| `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 6 s, 28 s, 53 s and 67 s |
+| none | failed at 7, 27, 51 and 67 s |
+| `--remote_retries=10 --remote_retry_max_delay=60s` | passed at 6 and 27 s, failed at 52 and 66 s |
+| `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 7, 26, 52 and 66 s |
 
 They also apply to every other error that Bazel tries again, so what doesn't go away takes longer to show:
 
-- A machine that is gone: at least 105 s, not 3 s. A failed compile or test still shows at once.
-- A full cache in which every file is in use: about 8 minutes, not 3.
+- A machine that is gone: about 105 s and the tries themselves, not 3 s. A failed compile or test still shows
+  at once.
+- A full cache in which every file is in use: the step runs again on each try, up to 13 times and not 6, and
+  each try can wait 30 s for room. A step of 5 minutes then takes over an hour to fail, not half an hour.
 - A call that stands still each time, with `--remote_timeout=10m`: about 2 hours, not 1.
+- An input that the machine says it lacks each time, however often it is uploaded: 12 more tries, not 5.
 
 So don't raise them further, and leave them out of a config that uses only the cache, which can do without the
 machine but would wait for it.
