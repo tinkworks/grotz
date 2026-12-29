@@ -65,7 +65,8 @@ build:fly --platforms=@toolchains_buildbuddy//platforms:linux_x86_64
 build:fly --jobs=8
 build:fly --remote_download_minimal
 build:fly --remote_timeout=10m
-build:fly --remote_retries=40
+build:fly --remote_retries=12
+build:fly --remote_retry_max_delay=20s
 build:fly --remote_header=x-grotz-client=OWNER/REPO/laptop
 build:fly-readonly --config=fly
 build:fly-readonly --noremote_upload_local_results
@@ -84,22 +85,25 @@ buildbuddy.gcc_toolchain(gcc_major_version = "13")
 
 Then `bazel test --config=fly //...`.
 
-`--remote_retries=40` keeps a build alive while the machine restarts, for example in a deploy: Bazel tries for
-about 3 minutes, and runs the steps that were lost again. By default it tries 5 times, which takes 3 seconds,
-and the build fails. The cost is that a build also takes 3 minutes to say that the machine is really gone. Leave
-it out of a config that uses only the cache, which would wait that long and can do without. On 2026-12-29, on
-an Apple silicon Mac, a build of 12 steps that sleep 15 to 26 s, with the machine in Docker stopped 14 s into it:
+The two `retr` lines keep a build alive while the machine restarts, for example in a deploy. By default Bazel
+tries a failed call again 5 times within 3 seconds, and then the build fails. With them it tries 12 times
+within 105 seconds and runs the lost steps again. On 2026-12-29, on an Apple M3 Max with Bazel 9.3.3 and the
+machine in Docker, one build for each restart (`test/restart.sh`; not tried on Fly, where a proxy sits in between):
 
-| `--remote_retries` | machine away for about | build |
-| --- | ---: | --- |
-| 5 (default) | 5 s and a start | failed |
-| 5 (default) | 25 s and a start | failed |
-| 20 | 5 s and a start | passed |
-| 20 | 50 s and a start | failed |
-| 40 | 52 s | passed |
-| 40 | 67 s | passed |
+| flags | machine away, until it was ready again |
+| --- | --- |
+| none | failed at about 7 s and 27 s |
+| `--remote_retries=10 --remote_retry_max_delay=60s` | passed at 7 s, failed at 53 s and 66 s |
+| `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 6 s, 28 s, 53 s and 67 s |
 
-To see it yourself, run such a build, and `docker stop` and `docker start` the machine meanwhile.
+They also apply to every other error that Bazel tries again, so what doesn't go away takes longer to show:
+
+- A machine that is gone: at least 105 s, not 3 s. A failed compile or test still shows at once.
+- A full cache in which every file is in use: about 8 minutes, not 3.
+- A call that stands still each time, with `--remote_timeout=10m`: about 2 hours, not 1.
+
+So don't raise them further, and leave them out of a config that uses only the cache, which can do without the
+machine but would wait for it.
 
 ### One for each tenant
 
@@ -455,8 +459,8 @@ The server and the worker are Buildfarm 2.18.1 built from its source with
 **`0001`, a full cache (#18).** Without the patch, when the cache is full and every file in it is in use, a write waits for room with no limit, until `reportResultDeadline` (60 s) puts the
 action back in the queue. That fails, because its inputs are gone by then, so Bazel uploads them and runs
 the action again: a loop with no end. With it, the write waits at most `spaceWaitDeadline` (30 s, a
-setting of each storage) and the action fails with RESOURCE_EXHAUSTED, which Bazel retries 5 times and
-then reports. A directory fetch that fails this way gives back the room it reserved and removes the
+setting of each storage) and the action fails with RESOURCE_EXHAUSTED, which Bazel retries (5 times,
+or 12 with the settings above) and then reports. A directory fetch that fails this way gives back the room it reserved and removes the
 directory it made, so the next fetch of it can succeed. 30 s is below both stage deadlines (60 s), whose
 interrupt would start the loop again, so the limit usually comes first. Not always: those deadlines count
 from the start of the stage, not of the wait, so a wait that starts more than 30 s into a stage (after a
