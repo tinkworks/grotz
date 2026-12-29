@@ -58,7 +58,6 @@ if ((size < cache_bytes + exec_bytes)); then
 fi
 # Built here, from the template: the names differ per machine.
 sed -e "s|@EXECUTOR_NAME@|$EXECUTOR_NAME|g" \
-  -e "s|@MAIN_HOST@|$MAIN_HOST|g" \
   -e "s|@EXECUTE_WIDTH@|${EXECUTE_WIDTH:-16}|g" \
   -e "s|@INPUT_FETCH_WIDTH@|${INPUT_FETCH_WIDTH:-8}|g" \
   -e "s|@CACHE_BYTES@|$cache_bytes|g" \
@@ -67,14 +66,19 @@ sed -e "s|@EXECUTOR_NAME@|$EXECUTOR_NAME|g" \
 # Buildfarm finds the CAS worker to write outputs to, and where blobs are, by the name the main
 # worker registered in Valkey: 127.0.0.1:8981, which is right only inside the main machine's
 # namespace. Here that address forwards to the main machine's private link, so the same name works.
-# It outlives the exec below and ends with the machine.
-env -i PATH="$PATH" setpriv --reuid 65534 --regid 65534 --clear-groups --bounding-set=-all \
-  --no-new-privs /usr/local/bin/proxy forward 127.0.0.1:8981 "$MAIN_HOST:8981" &
-for _ in {1..100}; do
-  (: < /dev/tcp/127.0.0.1/8981) 2> /dev/null && break
-  sleep 0.05
+# Valkey is reached the same way, so that the worker waits for its next work while the main machine
+# restarts (proxy/forward.go). The forwards outlive the exec below and end with the machine.
+for port in 8981 6379; do
+  env -i PATH="$PATH" setpriv --reuid 65534 --regid 65534 --clear-groups --bounding-set=-all \
+    --no-new-privs /usr/local/bin/proxy forward "127.0.0.1:$port" "$MAIN_HOST:$port" &
 done
-(: < /dev/tcp/127.0.0.1/8981) 2> /dev/null || { echo "start-executor: the forward to $MAIN_HOST:8981 did not start" >&2; exit 1; }
+for port in 8981 6379; do
+  for _ in {1..100}; do
+    (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null && break
+    sleep 0.05
+  done
+  (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null || { echo "start-executor: the forward to $MAIN_HOST:$port did not start" >&2; exit 1; }
+done
 
 # In the machine's own network namespace, unlike the main role: the worker must reach the main
 # machine. Each action still runs in the sandbox's own namespaces (no network), so this does not

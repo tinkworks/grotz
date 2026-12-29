@@ -97,11 +97,12 @@ valid_tenant() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]; }
 load() {
   local file=$dir/$1 line
   [[ -f $file ]] || die "no tenant named $1"
-  app="" key="" executors=()
+  app="" key="" link="" executors=()
   while IFS= read -r line; do
     case $line in
       app=*) app=${line#app=} ;;
       key=*) key=${line#key=} ;;
+      link=*) link=${line#link=} ;;
       executors=*) IFS=, read -r -a executors <<< "${line#executors=}" ;;
     esac
   done < "$file"
@@ -115,7 +116,7 @@ save() {
   chmod 700 "$dir"
   local list
   list=$(IFS=, && echo "${executors[*]+"${executors[*]}"}")
-  (umask 077 && printf 'app=%s\nkey=%s\nexecutors=%s\n' "$app" "$key" "$list" > "$dir/$1.tmp")
+  (umask 077 && printf 'app=%s\nkey=%s\nexecutors=%s\nlink=%s\n' "$app" "$key" "$list" "${link:-}" > "$dir/$1.tmp")
   mv "$dir/$1.tmp" "$dir/$1"
 }
 # The lines for the project's user.bazelrc (README, "Set up").
@@ -191,9 +192,10 @@ fly_out() {
   printf '%s\n' "$out"
 }
 
-# set_executors TENANT COUNT: see the usage above.
+# set_executors TENANT COUNT [deploy]: see the usage above. With `deploy`, the tenant's machine keeps a
+# private link that is as it was.
 set_executors() {
-  local tenant=$1 count=$2 max=${GROTZ_MAX_EXECUTORS:-2} org=()
+  local tenant=$1 count=$2 deploy=${3:-} max=${GROTZ_MAX_EXECUTORS:-2} org=()
   if [[ ! $count =~ ^[0-9]+$ ]] || ((count > max)); then die "COUNT must be 0 to $max (GROTZ_MAX_EXECUTORS)"; fi
   load_or_dry "$tenant"
   [[ -z ${GROTZ_FLY_ORG:-} ]] || org=(--org "$GROTZ_FLY_ORG")
@@ -267,18 +269,27 @@ set_executors() {
   # Secrets, not [env]: they must outlive its next deploy from fly.toml. An empty list closes the link.
   local ports=
   ((count == 0)) || ports=8980,8981,6379
-  local link
-  link=$(printf 'PRIVATE_PORTS=%s\nPRIVATE_ALLOW=%s\nEXECUTORS=%s\n' "$ports" \
+  local new_link
+  new_link=$(printf 'PRIVATE_PORTS=%s PRIVATE_ALLOW=%s EXECUTORS=%s' "$ports" \
     "$(IFS=, && echo "${addresses[*]+"${addresses[*]}"}")" "$(IFS=, && echo "${names[*]+"${names[*]}"}")")
   if [[ -n $dry ]]; then
-    printf 'fly secrets import --app %q <<< %q\n' "$app" "$link"
+    [[ -z $deploy ]] || echo "# only if the private link changed:"
+    printf 'fly secrets import --app %q <<< %q\n' "$app" "${new_link// /$'\n'}"
+  elif [[ -n $deploy && $new_link == "${link:-}" ]]; then
+    # Setting it again would restart the machine a second time, with the executors already at work.
+    echo "tenant.sh: $tenant has $count executor(s), and its private link is as it was"
   else
     local out status=0
-    out=$(fly secrets import --app "$app" <<< "$link" 2>&1) || status=$?
+    # Forgotten first, so that a failure here is made good by the next run.
+    link=""
+    save "$tenant"
+    out=$(fly secrets import --app "$app" <<< "${new_link// /$'\n'}" 2>&1) || status=$?
     if ((status != 0)); then
       redact <<< "$out" >&2
       return "$status"
     fi
+    link=$new_link
+    save "$tenant"
     echo "tenant.sh: $tenant has $count executor(s)"
   fi
 }
@@ -294,7 +305,7 @@ redeploy() {
   unfinished="$tenant was deployed, but its $count executor(s) are not on the new image; they will not start until you run: $0 executors $tenant $count"
   trap 'status=$?; ((status == 0)) || echo "tenant.sh: $unfinished" >&2' EXIT
   if ((count > 0)); then
-    set_executors "$tenant" "$count"
+    set_executors "$tenant" "$count" deploy
   fi
 }
 

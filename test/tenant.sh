@@ -53,11 +53,24 @@ last=$(grep -n '^deploy .*--app grotz-exec' "$work/log" | head -1 | cut -d: -f1)
 [[ $(count '^apps create') == 0 && $(count '^apps destroy') == 0 ]] || fail "the count of executors changed"
 [[ $(grep -c 'executors=' "$work/tenants/acme") == 1 && $(cat "$work/tenants/acme") == *grotz-exec-one,grotz-exec-two* ]] || fail "the state file changed"
 
-# 2. Again: the same calls, and the same result.
-cp "$work/log" "$work/log1"
+[[ $(count '^secrets import --app grotz-main') == 1 ]] || fail "the private link was not set"
+
+# 2. Again: the same calls, but for the private link, which hasn't changed. Setting it restarts the machine.
+grep -v '^secrets import' "$work/log" > "$work/log1"
 : > "$work/log"
 tenant deploy acme || fail "the second deploy failed"
 diff -q <(sed "s|--config [^ ]*||" "$work/log") <(sed "s|--config [^ ]*||" "$work/log1") > /dev/null || fail "the second deploy did something else"
+# It is set again when it changed, when it could not be set the last time, and by \`executors\`.
+sed -i.bak 's/fdaa::9/fdaa::8/' "$work/bin/fly"
+: > "$work/log"
+if FAKE_FAIL='secrets import' tenant deploy acme; then fail "a link that could not be set exited 0"; fi
+[[ $(count '^secrets import') == 1 ]] || fail "a changed link was not set"
+: > "$work/log"
+tenant deploy acme || fail "the deploy after a failed link failed"
+[[ $(count '^secrets import') == 1 ]] || fail "a link that could not be set was not set again"
+: > "$work/log"
+tenant executors acme 2 || fail "executors failed"
+[[ $(count '^secrets import') == 1 ]] || fail "\`executors\` did not set the link"
 
 # 3. A deploy that fails leaves the executors alone.
 : > "$work/log"

@@ -326,10 +326,14 @@ To change the key, import a new one with the line above, without `--stage`.
 CAS. The main machine's proxy opens a few extra ports on its private (6PN) address and forwards each
 connection to the same port on loopback inside, where the service listens: `PRIVATE_PORTS=8980,8981,6379`
 (server, worker CAS and Valkey), and only addresses in `PRIVATE_ALLOW` (IPs or CIDRs) are let in; every
-other connection is closed. The executor reaches them by the main machine's private name
+other connection is closed. `tenant.sh deploy` sets these again only when they changed, because that
+restarts the main machine once more. The executor reaches them by the main machine's private name
 (`<app>.internal`), and its own worker address is given back as `EXECUTOR_NAME`. The main worker is
 registered in Valkey as `127.0.0.1:8981`, the name Buildfarm gives the executor for writing outputs
-back, so on the executor `proxy forward` sends that address to the main machine's `8981`. Its cache
+back, so on the executor `proxy forward` sends that address to the main machine's `8981`. It does the same
+for `6379`, and holds a connection for up to 30 s while the main machine restarts. An executor that connected
+by itself asked for work 3,086 times without a pause when a deploy did that (2026-12-29). Every action an
+executor has in hand when the main machine restarts is still lost, however short the restart. Its cache
 (`CACHE_BYTES`, 30 GB) is on a 40 GB volume and kept only across orderly stops, and it refuses to start
 unless the cache and `EXEC_SPACE_BYTES` (4 GB) for actions fit in `/data`. It refuses to start
 unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the compiler. The executor
@@ -470,7 +474,7 @@ alternating), and the median lookup beside them took 64 to 70 ms, against 42 to 
 alone, with a round trip of 30 ms, one upload of 16 MiB went at 29.8 MiB/s (28.5 before) and 32 at once at
 985 MiB/s together (29.9 before).
 
-**`0003`, a file lost from a full cache.** Four faults, seen while the cache makes room:
+**`0003`, a file lost from a full cache.** Three faults, seen while the cache makes room:
 
 - Two actions on a machine fetch the same file. The second puts its copy in place just when the cache
   drops the first one's, so the copy is deleted and the cache still lists it. The action that needs it then
@@ -482,8 +486,9 @@ alone, with a round trip of 30 ms, one upload of 16 MiB went at 29.8 MiB/s (28.5
   failed halfway, and from then on the cache tried to drop that same entry for ever and took no new files.
   With the patch, the second drop first finishes the first one's deletion. That is for files: a directory
   dropped twice like this can still fail one write.
-- A file in use is gone from the disk when another copy of it arrives. That write failed; now the copy takes
-  the lost file's place.
+
+If a file in use is gone from the disk when another copy of it arrives, the copy takes its place, with the
+patch as without it. A write of that file that only starts then fails, in both.
 
 On 2026-12-29, on an M-series Mac, a test with 8 threads that put 8 files into a cache with room for 6
 never ended without the patch. With the third fault fixed it failed in seconds with files missing, and with
