@@ -43,6 +43,8 @@ name="blobs/$(printf 'grotz-stall' | sha256sum | cut -d' ' -f1)/123456"
   printf '%b' "\\x$(printf '%02x' $((${#name} + 2)))\\x0a\\x$(printf '%02x' ${#name})"
   printf '%s' "$name"
 } > "$answers/request"
+# Nothing that watches may end the machine: kill the watcher's sleep once.
+docker exec "$container" pkill -x -U root sleep || fail "start.sh doesn't watch"
 worker=$(docker exec "$container" pgrep -U buildfarm -f shard-worker_deploy.jar)
 docker exec "$container" kill -STOP "$worker"
 for i in 1 2 3; do
@@ -62,4 +64,10 @@ until_true 30 "no threads were written down" threads 1
 docker exec "$container" kill -CONT "$worker"
 worker=
 until_true 60 "the end of the stall wasn't recorded" recorded over
+[[ $(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$container") == "true 0" ]] || fail "the machine ended"
+for directory in /data/records /data/dumps; do
+  if docker exec "$container" setpriv --reuid buildfarm --regid buildfarm --clear-groups ls "$directory" > /dev/null 2>&1; then
+    fail "Buildfarm can read $directory, and so could an action"
+  fi
+done
 echo "stall recorded"

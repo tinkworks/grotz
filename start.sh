@@ -55,7 +55,7 @@ install -d -o buildfarm -g buildfarm -m 755 /data/worker
 # Records of calls that stood still (proxy/watch.go), and what Buildfarm's threads did then. They
 # explain a failure, so they stay when the cache goes.
 install -d -o keycheck -g keycheck -m 700 /data/records
-install -d -m 755 /data/dumps
+install -d -o root -g keycheck -m 750 /data/dumps
 install -d -o buildfarm -g buildfarm -m 700 /data/jvm
 
 # Valkey saves once, on an orderly stop (below). Losing an entry is a miss.
@@ -147,6 +147,7 @@ threads() {
     sleep 0.5
     if grep -q '^JNI global ref' < <(tail -c "+$((before + 1))" "$log"); then break; fi
   done
+  sleep 1 # a deadlock's report comes after that line
   {
     ps -o pid,stat,etimes,time,rss,nlwp,args -p "$pid" | cut -c1-150
     # As the user that owns it, so that a link in its place leads nowhere new.
@@ -155,7 +156,7 @@ threads() {
   mv "$out.part" "$out"
 }
 # watch_threads: does that when the proxy asks (askForThreads), at most every 2 minutes, and keeps the
-# last 20 files. Nothing in here may end the machine.
+# last 20 files. Nothing in here may end the machine, so the `wait` below leaves it out.
 watch_threads() {
   set +e
   exec {LISTENER_FD}>&-
@@ -163,7 +164,8 @@ watch_threads() {
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
   touch /data/dumps/.taken
   local next=0 old
-  while sleep 2; do
+  while true; do
+    sleep 2
     if [[ /data/records/want-threads -nt /data/dumps/.taken && $SECONDS -ge $next ]]; then
       next=$((SECONDS + 120))
       touch /data/dumps/.taken
@@ -217,7 +219,7 @@ echo "start: ready after $SECONDS s"
 
 # The proxy ends with 0 when nobody has called for a while; then the machine stops until the next
 # call. Anything else that ends is a failure, and Fly starts the machine again.
-if wait -n -p ended && [[ $ended == "$proxy_pid" ]]; then
+if wait -n -p ended "$redis_pid" "$server_pid" "$worker_pid" "$proxy_pid" && [[ $ended == "$proxy_pid" ]]; then
   stop 0
 fi
 echo "start: something ended that shouldn't have"

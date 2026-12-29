@@ -117,6 +117,23 @@ func TestWatchTellsAStallFromAQuietCall(t *testing.T) {
 	}
 }
 
+// One call can stay stuck through several stalls.
+func TestEachStallIsRecorded(t *testing.T) {
+	w := newWatcher(t.TempDir(), t.TempDir())
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	w.add(t0)
+	b := w.add(t0)
+	w.look(at(31))
+	b.moved(at(32))
+	w.look(at(36))
+	w.look(at(63))
+	w.look(at(68))
+	if got := kinds(events(t, w)); got != "stall stall" {
+		t.Fatalf("got %q, want two stalls", got)
+	}
+}
+
 func TestOneSilentCallIsNoStall(t *testing.T) {
 	w := newWatcher(t.TempDir(), t.TempDir())
 	t0 := time.Now()
@@ -190,6 +207,7 @@ func TestWatchKnowsWhoACallWaitsFor(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newWatcher(t.TempDir(), t.TempDir())
+			w.now = func() time.Time { return time.Now().Add(cutAfter) } // as if it had lasted that long
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) { w.serve(forward, rw, r) }))
 			server.Config.Protocols = protocols
 			server.Start()
@@ -227,12 +245,13 @@ func TestWatchKnowsWhoACallWaitsFor(t *testing.T) {
 				}
 				return false
 			})
+			w.look(time.Now().Add(2 * time.Second))
 			cancel()
-			eventually(t, "the call is still open", func() bool {
-				w.mu.Lock()
-				defer w.mu.Unlock()
-				return len(w.open) == 0
-			})
+			// Its end must not change the side.
+			eventually(t, "the cut call was not recorded", func() bool { return len(events(t, w)) > 0 })
+			if got := events(t, w)[0]; got.Event != eventCut || got.Calls[0].WaitsFor != c.want {
+				t.Fatalf("got %s waiting for %q, want cut and %q", got.Event, got.Calls[0].WaitsFor, c.want)
+			}
 		})
 	}
 }

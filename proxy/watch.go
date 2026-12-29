@@ -65,6 +65,10 @@ type openCall struct {
 	reading  atomic.Bool  // waits in a read of the client's bytes
 	bodyDone atomic.Bool
 	writing  atomic.Bool // waits in a write to the client
+
+	// The longest silence that look has seen, and the side the call waited for then. Under watcher.mu.
+	silence time.Duration
+	side    string
 }
 
 // moved notes that bytes passed, or that the call ended.
@@ -153,7 +157,9 @@ type callRecord struct {
 	BytesOut       int64   `json:"bytes_out"`
 	QuietSeconds   float64 `json:"quiet_seconds"`   // since its last byte, while it is open
 	LongestSeconds float64 `json:"longest_seconds"` // the longest it ever went without one
-	WaitsFor       string  `json:"waits_for,omitempty"`
+	// Which side it waits for. Of a call that has ended: waited for in its longest silence, and
+	// missing if look never saw it silent.
+	WaitsFor string `json:"waits_for,omitempty"`
 }
 
 func (c *openCall) record(now time.Time) callRecord {
@@ -200,14 +206,16 @@ type watcher struct {
 
 	// Only look uses these.
 	since   time.Time // when calls began to stand still; zero while none does
-	stalled bool      // that was recorded as a stall
+	stalled bool      // none has moved since that was recorded as a stall
+
+	now func() time.Time // when a call ends; tests change it
 
 	quietNow                  atomic.Int64
 	quiets, stalls, slow, cut atomic.Int64
 }
 
 func newWatcher(records, dumps string) *watcher {
-	return &watcher{records: records, dumps: dumps, open: map[*openCall]struct{}{}}
+	return &watcher{records: records, dumps: dumps, open: map[*openCall]struct{}{}, now: time.Now}
 }
 
 // watched says whether silence on a call means anything. An action may run for an hour without a word.
@@ -242,7 +250,7 @@ func (w *watcher) serve(next http.Handler, rw http.ResponseWriter, r *http.Reque
 		delete(w.open, call)
 		w.mu.Unlock()
 		// On its own: the caller gets the end of its answer when this returns.
-		go w.ended(call, errors.Is(r.Context().Err(), context.Canceled), time.Now())
+		go w.ended(call, errors.Is(r.Context().Err(), context.Canceled), w.now())
 	}()
 	next.ServeHTTP(&watchedWriter{ResponseWriter: rw, call: call}, r)
 }
@@ -260,7 +268,12 @@ func (w *watcher) ended(call *openCall, cut bool, now time.Time) {
 	default:
 		return
 	}
-	w.write(eventRecord{At: now.UTC(), Event: event, Calls: []callRecord{call.record(now)}})
+	r := call.record(now)
+	// Its end has changed what it waits for: a cut call's body and writes have all returned.
+	w.mu.Lock()
+	r.WaitsFor = call.side
+	w.mu.Unlock()
+	w.write(eventRecord{At: now.UTC(), Event: event, Calls: []callRecord{r}})
 }
 
 // run looks at the open calls until ctx ends.
@@ -283,6 +296,9 @@ func (w *watcher) look(now time.Time) {
 	open := make([]*openCall, 0, len(w.open))
 	for call := range w.open {
 		open = append(open, call)
+		if quiet := call.quiet(now); quiet >= time.Second && quiet >= call.silence {
+			call.silence, call.side = quiet, call.waitsFor()
+		}
 	}
 	w.mu.Unlock()
 
@@ -306,6 +322,9 @@ func (w *watcher) look(now time.Time) {
 		return
 	}
 	stall := len(quiet) > 1 && len(quiet) == len(open)
+	if !stall {
+		w.stalled = false // some call moves, so the next stall is another one
+	}
 	if !w.since.IsZero() && (w.stalled || !stall) {
 		return // recorded already
 	}
