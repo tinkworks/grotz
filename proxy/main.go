@@ -266,8 +266,15 @@ func serve() error {
 		},
 	}
 
+	watch := newWatcher(recordsDir, dumpsDir)
+	go watch.run(context.Background())
+
 	var active, lastUsed atomic.Int64
 	lastUsed.Store(time.Now().Add(min(wakeGrace, idle) - idle).UnixNano())
+	var next http.Handler = forward
+	if rec != nil {
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(forward, w, r) })
+	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
 			return // 200 and nothing else
@@ -296,12 +303,17 @@ func serve() error {
 		case "/metrics/worker":
 			forwardMetrics(w, r, workerMetrics)
 			return
-		}
-		if rec != nil {
-			rec.serve(forward, w, r)
+		case "/metrics/proxy":
+			watch.serveMetrics(w, r)
+			return
+		case "/records":
+			watch.serveRecords(w, r)
+			return
+		case "/records/threads":
+			watch.serveThreads(w, r)
 			return
 		}
-		forward.ServeHTTP(w, r)
+		watch.serve(next, w, r)
 	}
 
 	server := newServer(http.HandlerFunc(handler))

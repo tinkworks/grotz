@@ -262,6 +262,42 @@ curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/worker"  # worker
 - **Worker execution and cache:** `execution_time_ms`, `input_fetch_time_ms`, `execution_slot_usage`,
   `input_fetch_slot_usage`, `cas_size`, `cas_entry_count`, `cas_ttl_s`.
 
+## When calls stand still
+
+The proxy watches every call but `Execute` and `WaitExecution`, which are silent while an action runs. It
+keeps records on the volume, over sleeps, restarts and deploys, and also when the cache starts empty:
+
+```bash
+curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/records"          # one JSON line for each event
+curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/records/threads"  # Buildfarm's threads at that time
+curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/proxy"    # counts since the last start
+```
+
+| `event` | When |
+| --- | --- |
+| `quiet` | A call had no byte for 30 s, while others moved |
+| `stall` | Two or more calls are open and none had a byte for 30 s: what #76 looked like |
+| `over` | No call stands still any more; `seconds` since the first record |
+| `slow` | A call ended after a minute or more |
+| `cut` | The caller gave up on a call after 10 s or more, for example at Bazel's `--remote_timeout` |
+
+Each names up to 100 calls: method, client, target, bytes each way, seconds since the last byte
+(`quiet_seconds`), the longest time without one (`longest_seconds`), and `waits_for`, the side it waits for.
+In `slow` and `cut` that is the side it waited for in its longest silence, and it is missing if the call was
+never seen silent (the proxy looks every 5 s):
+
+- `the client to send`, `the client to read the answer`: look at the client or the network. If many uploads
+  wait for Buildfarm at the same time, `the client to send` can also mean that they have filled their
+  connection's window (256 MiB), and hold it up.
+- `buildfarm to read the upload`, `buildfarm to answer`: look at the threads. `start.sh` writes them down
+  when a `quiet` or a `stall` begins, at most every 2 minutes, for the server and the worker.
+
+`quiet`, `stall` and `over` are in the machine's log too, as numbers only, and so are the threads, because
+a JVM prints them to its output. The records take at most about
+16 MB, and the last 20 files of threads stay. Reading them wakes the machine and keeps it awake, like a call.
+An executor has no proxy, so it keeps no records; the calls it makes to the main machine over the private
+link aren't watched either.
+
 ## What is and isn't isolated
 
 **Whoever has the key can run any program on the machine.** That is what remote execution is. Each
@@ -271,6 +307,8 @@ of other processes, Valkey or the key, and its own `/tmp`. Not isolated:
 - All actions share one Linux kernel and one user. A kernel exploit gets everything.
 - An action can read the whole cache, so every project's sources and outputs, and every file in the image
   that isn't kept from ordinary users.
+- An action can also read the log of Buildfarm's JVMs, with their threads during a stall. The records of
+  calls are closed to it.
 - Whoever has the key can store a wrong result that others then use. Don't give it to pull requests
   from strangers. For your own lanes and pull requests, [only CI on `main` and the owner's laptop
   write](https://github.com/tinkworks/grotz/issues/15); see "Who writes results" above.
