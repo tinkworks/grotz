@@ -181,10 +181,12 @@ java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
 # The network's buffers are outside the heap, and by default get as much as the heap. 1000 uploads at once
 # ran out of 2 GB; fly.toml lets 2000 calls in.
 run buildfarm --bounding-set=-all --no-new-privs "${java[@]}" -Xmx2g -XX:MaxDirectMemorySize=6g \
-  -XX:LogFile=/data/jvm/server.log -jar /opt/buildfarm-server.jar /etc/buildfarm.yml &
+  -XX:LogFile=/data/jvm/server.log -Djava.util.logging.config.file=/etc/server-logging.properties \
+  -jar /opt/buildfarm-server.jar /etc/buildfarm.yml &
 server_pid=$!
 # No --no-new-privs: the worker starts the sandbox, which is setuid root.
 run buildfarm "${java[@]}" -Xmx6g -XX:LogFile=/data/jvm/worker.log \
+  -Djava.util.logging.config.file=/etc/worker-logging.properties \
   -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar /etc/buildfarm.yml \
   --prometheus_port=9090 &
 worker_pid=$!

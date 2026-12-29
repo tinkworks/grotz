@@ -44,6 +44,8 @@ rm -f /data/clean
 sync -f /data
 rm -rf /data/worker/shard # what interrupted actions left
 install -d -o buildfarm -g buildfarm -m 755 /data/worker
+# Buildfarm's warnings and errors: they explain a failure, so they stay when the cache goes.
+install -d -o buildfarm -g buildfarm -m 700 /data/jvm
 # The cache and the actions' working files must fit, or the worker takes actions and fails each
 # one with "No space left on device" (Buildfarm doesn't give them back to the queue). /data holds
 # nothing else, so its size is what counts, whatever the kept cache already uses.
@@ -81,7 +83,7 @@ java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError 
 # No --bounding-set=-all or --no-new-privs, as in start.sh: the worker starts the sandbox, which is
 # setuid root and needs its capabilities to set up each action.
 env -i PATH="$PATH" LANG=C.UTF-8 setpriv --reuid buildfarm --regid buildfarm --clear-groups \
-  "${java[@]}" \
+  "${java[@]}" -Djava.util.logging.config.file=/etc/worker-logging.properties \
   -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar /etc/buildfarm-executor.yml \
   --prometheus_port=9090 &
 worker=$!

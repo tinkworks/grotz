@@ -11,7 +11,8 @@ RUN CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 g
 # The server and the worker, built from the 2.18.1 source with buildfarm/patches: a full cache whose
 # every file is in use fails the action with RESOURCE_EXHAUSTED after a time, instead of waiting for room
 # forever (#18), and the server never stops reading an upload because it missed that the worker is ready
-# for more (#76). buildfarm/build.sh pins the source, Bazel and the jars. It runs on the machine that
+# for more (#76). A full cache doesn't delete a file that was stored again, and logs why an input is missing.
+# buildfarm/build.sh pins the source, Bazel and the jars. It runs on the machine that
 # builds the image and cross-compiles the jars' native library, so that an amd64 image builds on an ARM
 # Mac too.
 FROM --platform=$BUILDPLATFORM bazelbuild/buildfarm-worker:2.18.1@sha256:185f7db23442ef7744a4f0f46aa666741a3be346edc8b7b64aa4e7091234d6e5 AS jars-tools
@@ -48,6 +49,8 @@ COPY --from=tools /out/proxy /usr/local/bin/proxy
 COPY --from=tools --chown=root:buildfarm --chmod=4750 /out/sandbox /usr/local/bin/sandbox
 COPY buildfarm.yml /etc/buildfarm.yml
 COPY buildfarm-executor.yml.in /etc/buildfarm-executor.yml.in
+COPY buildfarm-logging.properties.in /etc/buildfarm-logging.properties.in
+RUN for name in server worker; do sed "s|@NAME@|$name|" /etc/buildfarm-logging.properties.in > "/etc/$name-logging.properties"; done
 COPY --chmod=755 start.sh /usr/local/bin/start
 COPY --chmod=755 start-executor.sh /usr/local/bin/start-executor
 COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint

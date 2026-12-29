@@ -297,6 +297,11 @@ because a JVM prints them to its output. The records take at most about 16 MB, a
 An executor has no proxy, so it keeps no records; the calls it makes to the main machine over the private
 link aren't watched either.
 
+Buildfarm's warnings and errors are on the volume too, on the main machine and on each executor, because
+Fly keeps only about the last 100 lines of a machine's log: `/data/jvm/worker-errors.0.log` (the newest),
+and on the main machine `server-errors.0.log`, at most 3 files of 5 MB each. Read them with `fly ssh console`.
+A build that failed with `Error creating exec dir` has an entry there with the file and the cause.
+
 ## What is and isn't isolated
 
 **Whoever has the key can run any program on the machine.** That is what remote execution is. Each
@@ -464,6 +469,29 @@ With 600 uploads at once, 5.7 to 6.5 GB went up in a run of 15 s, against 5.0 to
 alternating), and the median lookup beside them took 64 to 70 ms, against 42 to 52 ms. Through the proxy
 alone, with a round trip of 30 ms, one upload of 16 MiB went at 29.8 MiB/s (28.5 before) and 32 at once at
 985 MiB/s together (29.9 before).
+
+**`0003`, a file lost from a full cache.** Four faults, seen while the cache makes room:
+
+- Two actions on a machine fetch the same file. The second puts its copy in place just when the cache
+  drops the first one's, so the copy is deleted and the cache still lists it. The action that needs it then
+  fails with `Error creating exec dir` and `(MISSING)`, or with `storage conflict with existing key`. With the
+  patch, the cache can't drop a file while a copy of the same file is being put in place.
+- A read starts just when its file is dropped, and the file is stored again. The read then took the new file
+  for the lost one and deleted it, with the same `(MISSING)` as the result. Now it leaves a new file alone.
+- A file is dropped, stored again and dropped again before the first deletion is over. The second drop
+  failed halfway, and from then on the cache tried to drop that same entry for ever and took no new files.
+  With the patch, the second drop first finishes the first one's deletion. That is for files: a directory
+  dropped twice like this can still fail one write.
+- A file in use is gone from the disk when another copy of it arrives. That write failed; now the copy takes
+  the lost file's place.
+
+On 2026-12-29, on an M-series Mac, a test with 8 threads that put 8 files into a cache with room for 6
+never ended without the patch. With the third fault fixed it failed in seconds with files missing, and with
+the first fixed too, still in 5 of 8 runs. With the patch, 20 of 20 runs of all the cache's tests pass. The
+patch has that test and one that forces each fault.
+
+**`0004`, why an input is missing.** The worker told only the client that an input was missing, and nothing
+in its log said why. Now it logs the action, the file and the cause.
 
 grotz carries the patches itself; `0001` isn't offered to Buildfarm (owner, 2026-12-21). A move to a later
 Buildfarm release means applying them there and pinning the jars again. Upstream main (87d7c03,

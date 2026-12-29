@@ -70,6 +70,8 @@ for _ in {1..120}; do
 done
 [[ -n $(docker exec "$main" valkey-cli -h 127.0.0.1 hget Workers_execute "$executor:8982") ]] ||
   fail "the executor did not register"
+# Its warnings and errors go to its volume, as the main machine's do (test/evicted.sh reads those).
+docker exec "$executor" test -f /data/jvm/worker-errors.0.log || fail "the executor keeps no log of errors"
 # An old image must refuse to run.
 if docker run --rm --network "$net" --env ROLE=executor --env MAIN_HOST="$main" \
   --env EXECUTOR_NAME=x --env MAIN_IMAGE_ID=not-this-image "$image" 2> "$work/old.log"; then

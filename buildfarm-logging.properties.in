@@ -1,0 +1,11 @@
+# What Buildfarm's JVMs log. All of it goes to the machine's log, of which Fly keeps about 100 lines, so
+# warnings and errors go to the volume too: at most 3 files of 5 MB for each JVM. The Dockerfile makes
+# one of these for the server and one for the worker.
+handlers=java.util.logging.ConsoleHandler,java.util.logging.FileHandler
+java.util.logging.ConsoleHandler.level=INFO
+java.util.logging.FileHandler.level=WARNING
+java.util.logging.FileHandler.pattern=/data/jvm/@NAME@-errors.%g.log
+java.util.logging.FileHandler.limit=5000000
+java.util.logging.FileHandler.count=3
+java.util.logging.FileHandler.append=true
+java.util.logging.FileHandler.formatter=java.util.logging.SimpleFormatter
