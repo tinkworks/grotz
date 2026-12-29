@@ -54,6 +54,7 @@ const (
 
 // openCall is a call that hasn't ended. The transport reads its body on a goroutine of its own.
 type openCall struct {
+	watch  *watcher
 	method string
 	client string
 	about  requestMetadata
@@ -71,8 +72,12 @@ type openCall struct {
 	side    string
 }
 
-// moved notes that bytes passed, or that the call ended.
-func (c *openCall) moved(now time.Time) {
+// moved notes that bytes passed. That is progress if they go to the client, or if the call isn't new: in a
+// stall new calls still arrive, and send what fits into their windows.
+func (c *openCall) moved(now time.Time, toClient bool) {
+	if toClient || now.Sub(c.start) > watchEvery {
+		c.watch.progress.Store(now.UnixNano())
+	}
 	gap := now.UnixNano() - c.last.Swap(now.UnixNano())
 	for {
 		longest := c.longest.Load()
@@ -110,7 +115,7 @@ func (b *watchedBody) Read(p []byte) (int, error) {
 	b.call.reading.Store(false)
 	if n > 0 {
 		b.call.in.Add(int64(n))
-		b.call.moved(time.Now())
+		b.call.moved(time.Now(), false)
 	}
 	if err != nil {
 		b.call.bodyDone.Store(true)
@@ -131,7 +136,7 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 	w.call.writing.Store(false)
 	if n > 0 {
 		w.call.out.Add(int64(n))
-		w.call.moved(time.Now())
+		w.call.moved(time.Now(), true)
 	}
 	return n, err
 }
@@ -178,7 +183,7 @@ func seconds(d time.Duration) float64 { return float64(d.Milliseconds()) / 1000 
 // The kinds of eventRecord.
 const (
 	eventQuiet = "quiet" // some calls stand still, and others move
-	eventStall = "stall" // several calls are open, and none moves
+	eventStall = "stall" // several calls stand still, and nothing makes progress
 	eventOver  = "over"  // no call stands still any more
 	eventSlow  = "slow"  // a long call ended
 	eventCut   = "cut"   // the caller gave up on a call
@@ -206,10 +211,11 @@ type watcher struct {
 
 	// Only look uses these.
 	since   time.Time // when calls began to stand still; zero while none does
-	stalled bool      // none has moved since that was recorded as a stall
+	stalled bool      // recorded as a stall, and no progress since
 
 	now func() time.Time // when a call ends; tests change it
 
+	progress                  atomic.Int64 // when a call last made any, as time.Time.UnixNano
 	quietNow                  atomic.Int64
 	quiets, stalls, slow, cut atomic.Int64
 }
@@ -231,7 +237,7 @@ func (w *watcher) serve(next http.Handler, rw http.ResponseWriter, r *http.Reque
 		return
 	}
 	call := &openCall{
-		method: r.URL.Path, start: time.Now(),
+		watch: w, method: r.URL.Path, start: time.Now(),
 		client: cleanClient(lastValue(r.Header, clientHeader)),
 		about:  decodeMetadata(r.Header.Get(metadataHeader)),
 	}
@@ -321,9 +327,10 @@ func (w *watcher) look(now time.Time) {
 		_ = os.Remove(filepath.Join(w.records, wantThreads)) // too late now
 		return
 	}
-	stall := len(quiet) > 1 && len(quiet) == len(open)
-	if !stall {
-		w.stalled = false // some call moves, so the next stall is another one
+	progress := now.UnixNano()-w.progress.Load() < int64(quietAfter)
+	stall := len(quiet) > 1 && !progress
+	if progress {
+		w.stalled = false // so the next stall is another one
 	}
 	if !w.since.IsZero() && (w.stalled || !stall) {
 		return // recorded already
