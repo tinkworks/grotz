@@ -150,7 +150,11 @@ wake_status() {
 
 # The main machine restarts, as in a deploy, while the executor asks it for work. The executor waits: it
 # used to ask thousands of times a minute, and to fail the actions it had. Then it takes work again.
-errors() { docker exec "$executor" sh -c 'cat /data/jvm/worker-errors.*.log' | grep -c '^SEVERE: .*stage terminated' || true; }
+# Buildfarm says the first when the name is unknown, and the second when the connection is refused.
+errors() {
+  docker exec "$executor" sh -c 'cat /data/jvm/worker-errors.*.log' |
+    grep -cE '^SEVERE: .*stage terminated|was unavailable for match' || true
+}
 # It must be at work first: its second start is only just under way.
 for _ in {1..240}; do
   if [[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge 2 ]]; then break; fi

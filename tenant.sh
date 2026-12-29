@@ -273,6 +273,7 @@ set_executors() {
   new_link=$(printf 'PRIVATE_PORTS=%s PRIVATE_ALLOW=%s EXECUTORS=%s' "$ports" \
     "$(IFS=, && echo "${addresses[*]+"${addresses[*]}"}")" "$(IFS=, && echo "${names[*]+"${names[*]}"}")")
   if [[ -n $dry ]]; then
+    [[ -z $deploy ]] || echo "# only if the private link changed:"
     printf 'fly secrets import --app %q <<< %q\n' "$app" "${new_link// /$'\n'}"
   elif [[ -n $deploy && $new_link == "${link:-}" ]]; then
     # Setting it again would restart the machine a second time, with the executors already at work.

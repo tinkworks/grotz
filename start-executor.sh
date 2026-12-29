@@ -66,13 +66,13 @@ sed -e "s|@EXECUTOR_NAME@|$EXECUTOR_NAME|g" \
 # Buildfarm finds the CAS worker to write outputs to, and where blobs are, by the name the main
 # worker registered in Valkey: 127.0.0.1:8981, which is right only inside the main machine's
 # namespace. Here that address forwards to the main machine's private link, so the same name works.
-# Buildfarm's server and Valkey are reached the same way, so that a restart of the main machine is a
-# wait and not an error (proxy/forward.go). The forwards outlive the exec below and end with the machine.
-for port in 8981 8980 6379; do
+# Valkey is reached the same way, so that the worker waits for its next work while the main machine
+# restarts (proxy/forward.go). The forwards outlive the exec below and end with the machine.
+for port in 8981 6379; do
   env -i PATH="$PATH" setpriv --reuid 65534 --regid 65534 --clear-groups --bounding-set=-all \
     --no-new-privs /usr/local/bin/proxy forward "127.0.0.1:$port" "$MAIN_HOST:$port" &
 done
-for port in 8981 8980 6379; do
+for port in 8981 6379; do
   for _ in {1..100}; do
     (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null && break
     sleep 0.05

@@ -7,9 +7,10 @@ defaultActionTimeout: 600
 maximumActionTimeout: 3600
 server:
   name: shard
-  # start-executor.sh forwards this address and the two below to the main machine.
+  # Not used: a worker never connects to the server.
   publicName: 127.0.0.1:8980
 backplane:
+  # start-executor.sh forwards this address and the CAS below to the main machine.
   redisUri: redis://127.0.0.1:6379
   queues:
     - name: cpu
