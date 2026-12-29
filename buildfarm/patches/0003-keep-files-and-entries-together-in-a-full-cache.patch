@@ -1,0 +1,260 @@
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index 2796c59b9709f15bc21923106469f36df53f9364..f40a3c1e4f6369acab5ed6401b54bee1504224c6 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -109,7 +109,6 @@ import java.net.URI;
+ import java.net.URISyntaxException;
+ import java.nio.channels.ClosedByInterruptException;
+ import java.nio.channels.ClosedChannelException;
+-import java.nio.file.FileAlreadyExistsException;
+ import java.nio.file.FileStore;
+ import java.nio.file.Files;
+ import java.nio.file.NoSuchFileException;
+@@ -1987,6 +1986,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+       if (key.endsWith("_dir")) {
+         Files.move(path, expiredPath, ATOMIC_MOVE, REPLACE_EXISTING);
+       } else {
++        // The file of this key's last expiration can still wait for its deletion
++        // (deleteExpiredKey). A link that failed for that would leave the entry in the list of
++        // unreferenced ones without being in storage, and once the key is stored again,
++        // expireEntry would never get past it.
++        Files.deleteIfExists(expiredPath);
+         Files.createLink(expiredPath, path);
+         deleteExpiredPath = true;
+         Files.delete(path);
+@@ -2811,15 +2815,20 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+ 
+         Entry entry = new Entry(key, blobSizeInBytes, Deadline.after(10, SECONDS));
+ 
+-        Entry existingEntry = null;
++        // An expiration holds this monitor from its choice of an entry until the entry and its
++        // file are gone. Without it, the file could be moved into place just before an expiration
++        // of the same key deletes it, and the entry then inserted for a file that isn't there, or
++        // the entry that was found could be gone before it is referenced.
+         boolean inserted = false;
+         try {
+-          // acquire the key lock
+-          fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
+-          existingEntry = safeStorageInsertion(key, entry);
+-          inserted = existingEntry == null;
+-        } catch (FileAlreadyExistsException e) {
+-          log.log(Level.FINER, "file already exists for " + key + ", nonexistent entry will fail");
++          synchronized (CASFileCache.this) {
++            if (!referenceIfExists(key)) {
++              fileStoreMover.move(writePath, CASFileCache.this.getPath(actual, key));
++              checkState(
++                  safeStorageInsertion(key, entry) == null, "storage conflict with key %s", key);
++              inserted = true;
++            }
++          }
+         } finally {
+           Files.deleteIfExists(writePath);
+           if (!inserted) {
+@@ -2827,28 +2836,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           }
+         }
+ 
+-        int attempts = 10;
+         if (!inserted) {
+-          while (existingEntry == null && attempts-- != 0) {
+-            existingEntry = storage.get(key);
+-            try {
+-              MILLISECONDS.sleep(10);
+-            } catch (InterruptedException intEx) {
+-              throw new IOException(intEx);
+-            }
+-          }
+-
+-          if (existingEntry == null) {
+-            throw new IOException("existing entry did not appear for " + key);
+-          }
+-        }
+-
+-        if (existingEntry != null) {
+           log.log(Level.FINER, "lost the race to insert " + key);
+-          if (!referenceIfExists(key)) {
+-            // we would lose our accountability and have a presumed reference if we returned
+-            throw new IllegalStateException("storage conflict with existing key for " + key);
+-          }
+         } else if (writeWinner.get()) {
+           log.log(Level.FINER, "won the race to insert " + key);
+           try {
+diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+index 9c8f2a6f434695a41ecfc8b76eff20e669461a57..696e999bd329eb03813e5a986bd8c168ec136822 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+@@ -19,9 +19,11 @@ import static com.google.common.base.Preconditions.checkArgument;
+ import static com.google.common.truth.Truth.assertThat;
+ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+ import static com.google.common.util.concurrent.MoreExecutors.shutdownAndAwaitTermination;
++import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
+ import static java.lang.Thread.State.TERMINATED;
+ import static java.lang.Thread.State.TIMED_WAITING;
+ import static java.lang.Thread.State.WAITING;
++import static java.util.concurrent.Executors.newFixedThreadPool;
+ import static java.util.concurrent.Executors.newSingleThreadExecutor;
+ import static java.util.concurrent.TimeUnit.MICROSECONDS;
+ import static java.util.concurrent.TimeUnit.MILLISECONDS;
+@@ -86,12 +88,15 @@ import java.nio.file.Files;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
+ import java.time.Duration;
++import java.util.AbstractMap;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Deque;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Random;
++import java.util.Set;
+ import java.util.UUID;
+ import java.util.concurrent.AbstractExecutorService;
+ import java.util.concurrent.ConcurrentMap;
+@@ -101,6 +106,7 @@ import java.util.concurrent.CyclicBarrier;
+ import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Future;
++import java.util.concurrent.Semaphore;
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.AtomicInteger;
+@@ -246,6 +252,138 @@ class CASFileCacheTest {
+     }
+   }
+ 
++  // Two actions fetch the same blob. The first is done with it, and its entry is chosen for
++  // expiration just when the second has fetched its own copy and commits it.
++  @Test
++  public void commitDuringExpirationOfTheSameKeyLeavesTheFile() throws Exception {
++    ByteString blob = ByteString.copyFromUtf8("fetched twice");
++    Digest digest = DIGEST_UTIL.compute(blob);
++    String key = fileCache.getKey(digest, false);
++    CountDownLatch secondFetches = new CountDownLatch(1);
++    CountDownLatch secondMayCommit = new CountDownLatch(1);
++    AtomicReference<Thread> second = new AtomicReference<>();
++    ConcurrentMap<Digest, ByteString> contents = Maps.newConcurrentMap();
++    contents.put(digest, blob);
++    blobs =
++        new AbstractMap<>() {
++          @Override
++          public ByteString get(Object requested) {
++            if (Thread.currentThread() == second.get()) {
++              secondFetches.countDown();
++              awaitUninterruptibly(secondMayCommit);
++            }
++            return contents.get(requested);
++          }
++
++          @Override
++          public Set<Map.Entry<Digest, ByteString>> entrySet() {
++            return contents.entrySet();
++          }
++        };
++
++    AtomicReference<Path> secondPath = new AtomicReference<>();
++    AtomicReference<Throwable> secondFailure = new AtomicReference<>();
++    Thread thread =
++        new Thread(
++            () -> {
++              try {
++                secondPath.set(fileCache.put(digest, false).path());
++              } catch (Throwable t) {
++                secondFailure.set(t);
++              }
++            });
++    second.set(thread);
++    thread.start();
++    secondFetches.await();
++    fileCache.put(digest, false);
++    fileCache.decrementReference(key);
++
++    // called with the cache's monitor held, once the entry is chosen and before it is removed
++    when(delegate.getWrite(
++            any(Compressor.Value.class), eq(digest), any(UUID.class), any(RequestMetadata.class)))
++        .thenAnswer(
++            invocation -> {
++              secondMayCommit.countDown();
++              while (thread.getState() != Thread.State.BLOCKED) {
++                Thread.sleep(1);
++              }
++              return new NullWrite();
++            });
++    // fits beside the second copy, but not beside the first one too
++    ByteString large = ByteString.copyFrom(new byte[20480]);
++    Digest largeDigest = DIGEST_UTIL.compute(large);
++    contents.put(largeDigest, large);
++    fileCache.put(largeDigest, false);
++    thread.join();
++
++    assertThat(secondFailure.get()).isNull();
++    assertThat(Files.exists(secondPath.get())).isTrue();
++    assertThat(storage.get(key).referenceCount).isEqualTo(1);
++  }
++
++  // The file of a key's last expiration is deleted later, on another thread.
++  @Test
++  public void expiresAKeyWhoseLastExpirationStillHasItsFile() throws Exception {
++    ByteString blob = ByteString.copyFromUtf8("expired twice");
++    Digest digest = DIGEST_UTIL.compute(blob);
++    String key = fileCache.getKey(digest, false);
++    blobs.put(digest, blob);
++    fileCache.put(digest, false);
++    fileCache.decrementReference(key);
++    Files.createFile(fileCache.getRemovingPath(digest, key));
++
++    ByteString large = ByteString.copyFrom(new byte[24576]);
++    Digest largeDigest = DIGEST_UTIL.compute(large);
++    blobs.put(largeDigest, large);
++    Path largePath = fileCache.put(largeDigest, false).path();
++
++    assertThat(Files.exists(largePath)).isTrue();
++    assertThat(storage.keySet()).containsExactly(fileCache.getKey(largeDigest, false));
++  }
++
++  // What a put returns must be there for as long as it is referenced, whatever else is expired.
++  @Test
++  public void referencedFilesExistWhilePutsAndExpirationsOfTheSameKeysRace() throws Exception {
++    int threads = 8;
++    List<Digest> digests = new ArrayList<>();
++    ConcurrentMap<Digest, ByteString> contents = Maps.newConcurrentMap();
++    for (int i = 0; i < 8; i++) {
++      ByteString content = ByteString.copyFromUtf8("content " + i);
++      Digest digest = DIGEST_UTIL.compute(content);
++      digests.add(digest);
++      contents.put(digest, content);
++    }
++    blobs = contents;
++    // The cache has room for six of the eight files. Three puts at a time never fill it with
++    // referenced ones, so none waits for ever.
++    Semaphore room = new Semaphore(3);
++    List<String> failures = new CopyOnWriteArrayList<>();
++    ExecutorService service = newFixedThreadPool(threads);
++    for (int t = 0; t < threads; t++) {
++      Random random = new Random(t);
++      service.execute(
++          () -> {
++            for (int i = 0; i < 3000 && failures.size() < 5; i++) {
++              room.acquireUninterruptibly();
++              try {
++                Digest digest = digests.get(random.nextInt(digests.size()));
++                Path path = fileCache.put(digest, false).path();
++                if (!Files.exists(path)) {
++                  failures.add("missing: " + path.getFileName());
++                }
++                fileCache.decrementReference(fileCache.getKey(digest, false));
++              } catch (Throwable e) {
++                failures.add(e.toString());
++              } finally {
++                room.release();
++              }
++            }
++          });
++    }
++    assertThat(shutdownAndAwaitTermination(service, 60, SECONDS)).isTrue();
++    assertThat(failures).isEmpty();
++  }
++
+   @Test
+   public void putCreatesExecutable() throws IOException, InterruptedException {
+     ByteString blob = ByteString.copyFromUtf8("executable");

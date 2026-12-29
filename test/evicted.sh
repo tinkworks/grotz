@@ -125,6 +125,9 @@ wait $gating || true
 
 [[ $(count "error downloading $x/4194304") -gt 0 ]] || fail "the worker never missed x"
 [[ $status == 0 ]] || fail "the action that lost x failed"
+# What failed, and why, is on the volume, where it outlives the machine's log.
+docker exec "$name" sh -c 'cat /data/jvm/worker-errors.*.log' > "$tmp/errors" || fail "no log of errors on the volume"
+grep -q "ExecDirException.*$x" "$tmp/errors" || fail "the failure isn't in the log on the volume"
 # A stall waits for the worker's deadline and Buildfarm's requeues.
 [[ $took -lt 150 ]] || fail "the action that lost x took $took s"
 echo "ok: an evicted input, $took s after the gates opened"
