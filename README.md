@@ -65,6 +65,7 @@ build:fly --platforms=@toolchains_buildbuddy//platforms:linux_x86_64
 build:fly --jobs=8
 build:fly --remote_download_minimal
 build:fly --remote_timeout=10m
+build:fly --remote_retries=40
 build:fly --remote_header=x-grotz-client=OWNER/REPO/laptop
 build:fly-readonly --config=fly
 build:fly-readonly --noremote_upload_local_results
@@ -82,6 +83,23 @@ buildbuddy.gcc_toolchain(gcc_major_version = "13")
 ```
 
 Then `bazel test --config=fly //...`.
+
+`--remote_retries=40` keeps a build alive while the machine restarts, for example in a deploy: Bazel tries for
+about 3 minutes, and runs the steps that were lost again. By default it tries 5 times, which takes 3 seconds,
+and the build fails. The cost is that a build also takes 3 minutes to say that the machine is really gone. Leave
+it out of a config that uses only the cache, which would wait that long and can do without. On 2026-12-29, on
+an Apple silicon Mac, a build of 12 steps that sleep 15 to 26 s, with the machine in Docker stopped 14 s into it:
+
+| `--remote_retries` | machine away for about | build |
+| --- | ---: | --- |
+| 5 (default) | 5 s and a start | failed |
+| 5 (default) | 25 s and a start | failed |
+| 20 | 5 s and a start | passed |
+| 20 | 50 s and a start | failed |
+| 40 | 52 s | passed |
+| 40 | 67 s | passed |
+
+To see it yourself, run such a build, and `docker stop` and `docker start` the machine meanwhile.
 
 ### One for each tenant
 
