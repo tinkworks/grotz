@@ -149,7 +149,7 @@ wake_status() {
 [[ $(wake_status "$(printf '%064d' 0)") == *' 401 '* ]] || fail "the executor took a wake with a wrong key"
 
 # The main machine restarts, as in a deploy, while the executor asks it for work. The executor waits: it
-# used to ask thousands of times a minute, and to fail the actions it had. Then it takes work again.
+# used to ask thousands of times a minute. Then it takes work again.
 # Buildfarm says the first when the name is unknown, and the second when the connection is refused.
 errors() {
   docker exec "$executor" sh -c 'cat /data/jvm/worker-errors.*.log' |

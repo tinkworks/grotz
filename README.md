@@ -332,8 +332,8 @@ restarts the main machine once more. The executor reaches them by the main machi
 registered in Valkey as `127.0.0.1:8981`, the name Buildfarm gives the executor for writing outputs
 back, so on the executor `proxy forward` sends that address to the main machine's `8981`. It does the same
 for `6379`, and holds a connection for up to 30 s while the main machine restarts. An executor that connected
-by itself failed 80 actions whose inputs it was fetching when a deploy did that (2026-12-29). Actions that
-run on an executor when the main machine restarts are still lost, however short the restart. Its cache
+by itself asked for work 3,086 times without a pause when a deploy did that (2026-12-29). Every action an
+executor has in hand when the main machine restarts is still lost, however short the restart. Its cache
 (`CACHE_BYTES`, 30 GB) is on a 40 GB volume and kept only across orderly stops, and it refuses to start
 unless the cache and `EXEC_SPACE_BYTES` (4 GB) for actions fit in `/data`. It refuses to start
 unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the compiler. The executor

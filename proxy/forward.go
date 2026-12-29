@@ -12,8 +12,7 @@ import (
 // Valkey, 127.0.0.1:8981, which is right inside the main machine's namespace and nowhere else. On
 // the executor, that address forwards to the main machine's private link. So does Valkey's, because a
 // forward waits while the main machine restarts (dialWait). An executor that connects by itself asks
-// for work without a pause, and fails each action whose inputs it is still fetching. Actions that run
-// when the main machine stops are lost either way: it forgets its queue.
+// for work without a pause. Every action it has in hand when the main machine restarts is lost either way.
 func forward(listen, target string) error {
 	listener, err := net.Listen("tcp", listen)
 	if err != nil {
