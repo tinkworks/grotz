@@ -7,9 +7,10 @@ defaultActionTimeout: 600
 maximumActionTimeout: 3600
 server:
   name: shard
-  publicName: @MAIN_HOST@:8980
+  # start-executor.sh forwards this address and the two below to the main machine.
+  publicName: 127.0.0.1:8980
 backplane:
-  redisUri: redis://@MAIN_HOST@:6379
+  redisUri: redis://127.0.0.1:6379
   queues:
     - name: cpu
       allowUnmatched: true
@@ -46,7 +47,7 @@ worker:
       path: cache
       maxSizeBytes: @CACHE_BYTES@
     - type: GRPC
-      target: @MAIN_HOST@:8981
+      target: 127.0.0.1:8981
   executionPolicies:
     - name: ""
       prioritized: true

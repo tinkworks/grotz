@@ -32,6 +32,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'echo "FAILED: line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # log CONTAINER TEXT: waits until TEXT is in the container's log.
 log() {
@@ -94,11 +95,11 @@ remote() {
     --remote_executor="grpc://localhost:$port" --remote_header="x-grotz-key=$key" "$@")
 }
 
-# executed: how many actions the executor has finished, from its worker metrics.
+# executed: how many actions the executor has finished, from its worker metrics. 0 while it has none.
 executed() {
   docker exec "$executor" bash -c 'exec 3<> /dev/tcp/127.0.0.1/9090
     printf "GET /metrics HTTP/1.0\r\n\r\n" >&3; cat <&3' 2> /dev/null |
-    awk '/^execution_time_ms_count/ { n += $2 } END { print n + 0 }'
+    awk '/^execution_time_ms_count/ { n += $2 } END { print n + 0 }' || true
 }
 
 # The main worker executes too, so a build may run nothing on the executor. Build new actions
@@ -146,6 +147,36 @@ wake_status() {
 }
 [[ $(wake_status "$key") == *' 204 '* ]] || fail "the executor refused a wake with the key: $(wake_status "$key")"
 [[ $(wake_status "$(printf '%064d' 0)") == *' 401 '* ]] || fail "the executor took a wake with a wrong key"
+
+# The main machine restarts, as in a deploy, while the executor asks it for work. The executor waits: it
+# used to ask thousands of times a minute, and to fail the actions it had. Then it takes work again.
+errors() { docker exec "$executor" sh -c 'cat /data/jvm/worker-errors.*.log' | grep -c '^SEVERE: .*stage terminated' || true; }
+# It must be at work first: its second start is only just under way.
+for _ in {1..240}; do
+  if [[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge 2 ]]; then break; fi
+  sleep 0.5
+done
+[[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge 2 ]] || fail "the executor did not come back"
+before_errors=$(errors)
+docker stop --time 120 "$main" > /dev/null
+sleep 45 # as long as a deploy, and longer than the 30 s for which Java remembers an address
+docker start "$main" > /dev/null
+for _ in {1..240}; do
+  if [[ $(docker logs "$main" 2>&1 | grep -c '^start: ready') -ge 2 ]]; then break; fi
+  sleep 0.5
+done
+[[ $(docker logs "$main" 2>&1 | grep -c '^start: ready') -ge 2 ]] || fail "the main machine did not come back"
+more=$(($(errors) - before_errors))
+((more < 50)) || fail "the executor failed to take work $more times while the main machine restarted"
+before=$(executed)
+last=$((salt + 40))
+while [[ $(executed) -le $before && $salt -lt $last ]]; do
+  salt=$((salt + 1))
+  remote base2 test //:greeting_test --action_env=GROTZ_SALT=$salt > "$work/t3.log" 2>&1 ||
+    { cat "$work/t3.log" >&2; fail "a build after the main machine's restart failed"; }
+done
+[[ $(executed) -gt $before ]] || fail "the executor took no work after the main machine's restart"
+
 # With nothing to do, it stops itself in order, so that the machine stops.
 docker rm --force "$executor" > /dev/null
 docker run --detach --name "$executor" --privileged --network "$net" --mount "type=volume,src=$volume,dst=/data" \
@@ -160,4 +191,4 @@ if ! grep -q 'idle for 1m0s' <<< "$idle_log" || ! grep -q 'stopped, cache kept' 
   fail "the idle executor did not stop in order"
 fi
 
-echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped itself when idle"
+echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, waited for the main machine while it restarted ($more errors), stopped itself when idle"
