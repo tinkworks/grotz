@@ -20,7 +20,6 @@ port=8097
 running=
 key=$(openssl rand -hex 32)
 work=$(mktemp -d)
-# shellcheck disable=SC2329 # the trap below calls it
 cleanup() {
   if [[ -n $running ]]; then kill "$running" 2> /dev/null || true; fi
   docker rm --force "$name" > /dev/null 2>&1 || true
@@ -44,10 +43,12 @@ cat >> "$work/project/BUILD.bazel" <<'STEPS'
 STEPS
 steps=()
 for i in {0..11}; do steps+=("//:step$i"); done
+# Takes the place of the shell that calls it, so that a build in the background can be stopped.
 build() {
-  (cd "$work/project" && bazel --nohome_rc --output_base="$work/base" build --config="$arch" --jobs=12 \
+  cd "$work/project"
+  exec bazel --nohome_rc --output_base="$work/base" build --config="$arch" --jobs=12 \
     --remote_executor="grpc://localhost:$port" --remote_header="x-grotz-key=$key" --spawn_strategy=remote \
-    "$@" "${steps[@]}")
+    "$@" "${steps[@]}"
 }
 # ready COUNT: waits until the machine has been ready COUNT times.
 ready() {
@@ -63,7 +64,7 @@ docker run --detach --name "$name" --privileged --mount "type=volume,src=$name,d
   --env "GROTZ_KEY=$key" --publish "127.0.0.1:$port:8080" --stop-timeout 120 "$image" > /dev/null
 starts=1
 ready "$starts"
-build --nobuild > /dev/null 2>&1 # what Bazel fetches first is not part of it
+(build --nobuild) > /dev/null 2>&1 # what Bazel fetches first is not part of it
 failed=0
 for gap in "$@"; do
   # A new value for each build, so that no step is in the cache.
@@ -92,4 +93,4 @@ for gap in "$@"; do
   echo "away $away s: $result ($(grep -oE 'Elapsed time: [0-9.]+s' "$work/build.log" || true))"
   if [[ $result == failed ]]; then grep -m1 ERROR "$work/build.log" >&2 || true; fi
 done
-exit "$failed"
+((failed == 0))
