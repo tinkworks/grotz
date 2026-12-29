@@ -44,7 +44,7 @@ name="blobs/$(printf 'grotz-stall' | sha256sum | cut -d' ' -f1)/123456"
   printf '%s' "$name"
 } > "$answers/request"
 # Nothing that watches may end the machine: kill the watcher's sleep once.
-docker exec "$container" pkill -x -U root sleep || fail "start.sh doesn't watch"
+until_true 10 "start.sh doesn't watch" docker exec "$container" pkill -x -U root sleep
 worker=$(docker exec "$container" pgrep -U buildfarm -f shard-worker_deploy.jar)
 docker exec "$container" kill -STOP "$worker"
 for i in 1 2 3; do

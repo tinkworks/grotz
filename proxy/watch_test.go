@@ -59,7 +59,7 @@ func eventually(t *testing.T, what string, ok func() bool) {
 }
 
 func (w *watcher) add(start time.Time) *openCall {
-	c := &openCall{method: readMethod, start: start}
+	c := &openCall{watch: w, method: readMethod, start: start}
 	c.bodyDone.Store(true)
 	c.last.Store(start.UnixNano())
 	w.open[c] = struct{}{}
@@ -72,7 +72,7 @@ func TestWatchTellsAStallFromAQuietCall(t *testing.T) {
 	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
 	a, b := w.add(t0), w.add(t0)
 
-	b.moved(at(20))
+	b.moved(at(20), true)
 	w.look(at(29))
 	if got := events(t, w); got != nil {
 		t.Fatalf("recorded too soon: %v", got)
@@ -95,8 +95,8 @@ func TestWatchTellsAStallFromAQuietCall(t *testing.T) {
 	if stall.Open != 2 || stall.Quiet != 2 || stall.WaitsFor[waitsForAnswer] != 2 || stall.Calls[0].QuietSeconds != 51 {
 		t.Fatalf("wrong stall: %+v", stall)
 	}
-	a.moved(at(57))
-	b.moved(at(57))
+	a.moved(at(57), true)
+	b.moved(at(57), true)
 	w.look(at(58))
 	got = events(t, w)
 	if kinds(got) != "quiet stall over" || got[2].Seconds != 27 {
@@ -125,12 +125,47 @@ func TestEachStallIsRecorded(t *testing.T) {
 	w.add(t0)
 	b := w.add(t0)
 	w.look(at(31))
-	b.moved(at(32))
+	b.moved(at(32), true)
 	w.look(at(36))
 	w.look(at(63))
 	w.look(at(68))
 	if got := kinds(events(t, w)); got != "stall stall" {
 		t.Fatalf("got %q, want two stalls", got)
+	}
+}
+
+// New calls arrive during a stall, send their request and stand still too. It stays one stall.
+func TestNewCallsDoNotHideAStall(t *testing.T) {
+	w := newWatcher(t.TempDir(), t.TempDir())
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	w.add(t0)
+	w.add(t0)
+	for s := 0; s <= 600; s += 5 {
+		if s%10 == 0 { // so there is always one that isn't quiet yet
+			w.add(at(s)).moved(at(s+1), false)
+		}
+		w.look(at(s + 2))
+	}
+	if got := kinds(events(t, w)); got != "stall" {
+		t.Fatalf("got %q, want one stall", got)
+	}
+}
+
+// An upload sends nothing back until it ends, but its bytes are progress.
+func TestAnUploadIsProgress(t *testing.T) {
+	w := newWatcher(t.TempDir(), t.TempDir())
+	t0 := time.Now()
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	w.add(t0)
+	w.add(t0)
+	upload := w.add(t0)
+	for s := 5; s <= 120; s += 5 {
+		upload.moved(at(s+1), false)
+		w.look(at(s + 2))
+	}
+	if got := kinds(events(t, w)); got != "quiet" {
+		t.Fatalf("got %q, want quiet", got)
 	}
 }
 
