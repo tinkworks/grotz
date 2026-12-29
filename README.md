@@ -466,8 +466,8 @@ The server and the worker are Buildfarm 2.18.1 built from its source with
 action back in the queue. That fails, because its inputs are gone by then, so Bazel uploads them and runs
 the action again: a loop with no end. With it, the write waits at most `spaceWaitDeadline` (30 s, a
 setting of each storage) and the action fails with RESOURCE_EXHAUSTED, which Bazel retries (5 times,
-or 12 with the settings above) and then reports. A directory fetch that fails this way gives back the room it reserved and removes the
-directory it made, so the next fetch of it can succeed. 30 s is below both stage deadlines (60 s), whose
+or 12 with the settings above) and then reports. A directory fetch that fails this way gives back the room
+it reserved and removes the directory it made, so the next fetch of it can succeed. 30 s is below both stage deadlines (60 s), whose
 interrupt would start the loop again, so the limit usually comes first. Not always: those deadlines count
 from the start of the stage, not of the wait, so a wait that starts more than 30 s into a stage (after a
 slow upload, say), or a second wait in the same stage, can still lose to the 60 s interrupt and loop as
