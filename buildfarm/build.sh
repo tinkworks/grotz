@@ -73,7 +73,9 @@ done
 cd "$work/src"
 # A bound on memory: Bazel's server and at most two Java compilers at once.
 bazel=("$work/bazel" --output_user_root="$work/root" --host_jvm_args=-Xmx1g)
-flags=(--jobs=4 --worker_max_instances=2 --local_resources=memory=2048 --noshow_progress --color=no)
+# GitHub can take longer to start sending an archive than Bazel waits by default.
+flags=(--jobs=4 --worker_max_instances=2 --local_resources=memory=2048 --http_timeout_scaling=6
+  --noshow_progress --color=no)
 jars=(buildfarm-server_deploy.jar buildfarm-shard-worker_deploy.jar)
 if $test; then
   "${bazel[@]}" test "${flags[@]}" --test_output=errors \

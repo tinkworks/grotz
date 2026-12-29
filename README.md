@@ -470,19 +470,25 @@ alternating), and the median lookup beside them took 64 to 70 ms, against 42 to 
 alone, with a round trip of 30 ms, one upload of 16 MiB went at 29.8 MiB/s (28.5 before) and 32 at once at
 985 MiB/s together (29.9 before).
 
-**`0003`, a file lost from a full cache.** Two faults, both only while the cache makes room:
+**`0003`, a file lost from a full cache.** Four faults, seen while the cache makes room:
 
 - Two actions on a machine fetch the same file. The second puts its copy in place just when the cache
   drops the first one's, so the copy is deleted and the cache still lists it. The action that needs it then
   fails with `Error creating exec dir` and `(MISSING)`, or with `storage conflict with existing key`. With the
   patch, the cache can't drop a file while a copy of the same file is being put in place.
+- A read starts just when its file is dropped, and the file is stored again. The read then took the new file
+  for the lost one and deleted it, with the same `(MISSING)` as the result. Now it leaves a new file alone.
 - A file is dropped, stored again and dropped again before the first deletion is over. The second drop
   failed halfway, and from then on the cache tried to drop that same entry for ever and took no new files.
-  With the patch, the second drop first finishes the first one's deletion.
+  With the patch, the second drop first finishes the first one's deletion. That is for files: a directory
+  dropped twice like this can still fail one write.
+- A file in use is gone from the disk when another copy of it arrives. That write failed; now the copy takes
+  the lost file's place.
 
 On 2026-12-29, on an M-series Mac, a test with 8 threads that put 8 files into a cache with room for 6
-never ended without the patch. With only the second fault fixed it failed in seconds with both of the
-first one's errors, and with the patch it passes. The patch has that test and one that forces each fault.
+never ended without the patch. With the third fault fixed it failed in seconds with files missing, and with
+the first fixed too, still in 5 of 8 runs. With the patch, 20 of 20 runs of all the cache's tests pass. The
+patch has that test and one that forces each fault.
 
 **`0004`, why an input is missing.** The worker told only the client that an input was missing, and nothing
 in its log said why. Now it logs the action, the file and the cause.
