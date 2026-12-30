@@ -88,7 +88,8 @@ grep -q 'acme was deployed, but its 2 executor(s) are not on the new image.*exec
 # 5. No executors: only the deploy.
 : > "$work/log"
 tenant deploy solo || fail "deploy of a tenant without executors failed"
-(($(wc -l < "$work/log") == 2)) && [[ $(count '^deploy') == 1 && $(count '^machine list --app grotz-solo') == 1 ]] || fail "more than the wait and the deploy ran"
+(($(wc -l < "$work/log") == 2)) || fail "more than the wait and the deploy ran"
+[[ $(count '^deploy') == 1 && $(count '^machine list --app grotz-solo') == 1 ]] || fail "not one wait and one deploy"
 
 # 6. An unknown tenant.
 if tenant deploy nobody; then fail "an unknown tenant exited 0"; fi
