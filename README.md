@@ -56,6 +56,13 @@ There are no releases or version tags. Deploying `main`'s image with `deploy.yml
 that workflow again after a merge to ship it, and sibling repositories pick it up through the app's
 address and key (nothing to migrate).
 
+A deploy stops the one machine, so it waits until the machine sleeps, which is when nobody has called for
+`IDLE_MINUTES` (`wait-idle.sh`, for at most 60 minutes, then it deploys nothing and fails: run it again).
+Run it with `now` to deploy at once. A call that arrives while the deploy runs can fail, and so can a build
+that starts just then; the `retr` flags below carry a build over a short restart. `tenant.sh deploy` waits
+the same way (`GROTZ_DEPLOY_NOW=1` doesn't). A waiting run holds back a later one, so cancel it before a
+`now` run. A machine that never sleeps (`IDLE_MINUTES=0`, or one left failed) always needs `now`.
+
 In the project's `.bazelrc`:
 
 ```
