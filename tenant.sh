@@ -130,6 +130,8 @@ report() {
 
 # deploy_main: the tenant's machine, from this copy of the repository.
 deploy_main() {
+  # Not while somebody builds (wait-idle.sh); GROTZ_DEPLOY_NOW=1 deploys at once.
+  if [[ -z $dry && -z ${GROTZ_DEPLOY_NOW:-} ]]; then "$root/wait-idle.sh" "$app" >&2; fi
   fly_do deploy --local-only --ha=false --app "$app" --config "$root/fly.toml" --yes "$root"
 }
 

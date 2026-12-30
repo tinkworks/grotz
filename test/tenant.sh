@@ -20,7 +20,7 @@ case $1 in
     case $2 in
       list)
         if [[ $* == *grotz-exec-* ]]; then echo '[{"id":"e1","private_ip":"fdaa::9"}]'
-        else echo '[{"id":"m1","config":{"image":"registry.fly.io/main:new"}}]'; fi ;;
+        else echo '[{"id":"m1","state":"stopped","config":{"image":"registry.fly.io/main:new"}}]'; fi ;;
     esac ;;
   ssh) echo "$(printf 'a%.0s' {1..64})  /etc/image-id" ;;
 esac
@@ -88,7 +88,7 @@ grep -q 'acme was deployed, but its 2 executor(s) are not on the new image.*exec
 # 5. No executors: only the deploy.
 : > "$work/log"
 tenant deploy solo || fail "deploy of a tenant without executors failed"
-[[ $(wc -l < "$work/log") == 1 && $(count '^deploy') == 1 ]] || fail "more than the deploy ran"
+(($(wc -l < "$work/log") == 2)) && [[ $(count '^deploy') == 1 && $(count '^machine list --app grotz-solo') == 1 ]] || fail "more than the wait and the deploy ran"
 
 # 6. An unknown tenant.
 if tenant deploy nobody; then fail "an unknown tenant exited 0"; fi
