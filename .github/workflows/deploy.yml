@@ -1,12 +1,13 @@
 name: deploy
 
-# By hand only. It waits until the machine sleeps, so that no build is cut off; "now" deploys at once. Needs two secrets: FLY_API_TOKEN, and FLY_APP, the app's name. The name is a secret
+# By hand only. It waits until the machine sleeps, so that it cuts off no running build; "now" deploys
+# at once. Needs two secrets: FLY_API_TOKEN, and FLY_APP, the app's name. The name is a secret
 # so that this public log doesn't show the address.
 on:
   workflow_dispatch:
     inputs:
       now:
-        description: Deploy at once, even while somebody builds
+        description: Deploy at once, even while somebody builds (cancel a waiting run first)
         type: boolean
         default: false
 
