@@ -405,6 +405,13 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+// setHeld passes on how long the call was held back (admit.go), for the history.
+func (w *outputWriter) setHeld(held time.Duration) {
+	if recorder, ok := w.ResponseWriter.(interface{ setHeld(time.Duration) }); ok {
+		recorder.setHeld(held)
+	}
+}
+
 func (w *outputWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // outputBytes is the size of what an action stored, from ExecuteResponse.result (1): output_files (2) and

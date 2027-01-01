@@ -200,9 +200,11 @@ func TestGrpcStatus(t *testing.T) {
 }
 
 // Through httputil.ReverseProxy, as in serve: the body, the trailers and the status all arrive.
+// Over HTTP/2, as with Bazel and Buildfarm. Over HTTP/1, Go closes a request's body when the answer begins, and
+// cuts the answer off if the body's end hasn't been read by then; lateEnd makes that moment certain.
 func TestRecorderThroughReverseProxy(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+	backend := http2Server(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.CopyN(io.Discard, r.Body, r.ContentLength) // not to its end
 		if r.URL.Path == "/trailers-only" {
 			w.Header().Set("grpc-status", "16")
 			return
@@ -210,16 +212,24 @@ func TestRecorderThroughReverseProxy(t *testing.T) {
 		w.Header().Set("Trailer", "Grpc-Status")
 		_, _ = w.Write([]byte("hello"))
 		http.NewResponseController(w).Flush()
+		time.Sleep(100 * time.Millisecond) // the end of the request's body is seen in between: lateEnd
 		_, _ = w.Write([]byte(" world"))
 		w.Header().Set("Grpc-Status", "5")
 	}))
 	defer backend.Close()
 	target, _ := url.Parse(backend.URL)
 	forward := httputil.NewSingleHostReverseProxy(target)
+	cleartextHTTP2 := new(http.Protocols)
+	cleartextHTTP2.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{Protocols: cleartextHTTP2}
+	defer transport.CloseIdleConnections()
+	forward.Transport = transport
+	client := &http.Client{Transport: transport}
 
 	read, write := io.Pipe()
 	rec := newRecorder(write)
-	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	front := http2Server(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &lateEnd{ReadCloser: r.Body}
 		rec.serve(forward, w, r)
 	}))
 	defer front.Close()
@@ -240,14 +250,14 @@ func TestRecorderThroughReverseProxy(t *testing.T) {
 	request, _ := http.NewRequest("POST", front.URL+"/a.B/C", strings.NewReader("1234567"))
 	request.Header.Set(metadataHeader, metadata(field(3, []byte("inv"))))
 	request.Header.Set(clientHeader, " acme/app/ci ")
-	response, err := http.DefaultClient.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(response.Body)
+	body, err := io.ReadAll(response.Body)
 	response.Body.Close()
 	if string(body) != "hello world" || response.Trailer.Get("Grpc-Status") != "5" {
-		t.Fatalf("body %q, trailers %v", body, response.Trailer)
+		t.Fatalf("body %q, trailers %v: %v", body, response.Trailer, err)
 	}
 	call := <-lines
 	if call.Method != "/a.B/C" || call.Status == nil || *call.Status != 5 || call.BytesIn != 7 ||
@@ -255,7 +265,7 @@ func TestRecorderThroughReverseProxy(t *testing.T) {
 		t.Errorf("got %+v", call)
 	}
 
-	response, err = http.Post(front.URL+"/trailers-only", "application/grpc", nil)
+	response, err = client.Post(front.URL+"/trailers-only", "application/grpc", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,6 +282,31 @@ func TestRecorderThroughReverseProxy(t *testing.T) {
 	if _, ok := <-lines; ok {
 		t.Error("more lines than calls")
 	}
+}
+
+// http2Server is a test server with the proxy's own settings.
+func http2Server(handler http.Handler) *httptest.Server {
+	server := httptest.NewUnstartedServer(handler)
+	server.Config = newServer(handler)
+	server.Start()
+	return server
+}
+
+// lateEnd is a request's body whose end is seen only a while after its last byte.
+type lateEnd struct {
+	io.ReadCloser
+	begun bool
+}
+
+func (l *lateEnd) Read(p []byte) (int, error) {
+	if l.begun {
+		time.Sleep(20 * time.Millisecond)
+	}
+	n, err := l.ReadCloser.Read(p)
+	if l.begun = true; n > 0 {
+		err = nil
+	}
+	return n, err
 }
 
 func TestRecorderDropsWhenFull(t *testing.T) {
@@ -494,7 +529,7 @@ func TestBatcherAddsTenantColumns(t *testing.T) {
 	if !found {
 		t.Fatalf("no insert: %q", queries)
 	}
-	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint", "over_limit text"} {
+	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint", "held_ms bigint", "over_limit text"} {
 		if !strings.Contains(before, "add column if not exists "+column) {
 			t.Errorf("%s is not added to an old table", column)
 		}
@@ -502,7 +537,7 @@ func TestBatcherAddsTenantColumns(t *testing.T) {
 			t.Errorf("%s must be nullable", column)
 		}
 	}
-	if strings.Count(after, "tenant, worker, exec_ms, over_limit") != 2 {
+	if strings.Count(after, "tenant, worker, exec_ms, held_ms, over_limit") != 2 {
 		t.Errorf("the insert doesn't name the columns: %s", after)
 	}
 }

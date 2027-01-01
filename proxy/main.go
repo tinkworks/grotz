@@ -5,7 +5,10 @@
 //	proxy listen COMMAND...   open the public port, then run COMMAND cut off from the network
 //	proxy serve               check keys and forward calls; exits with 0 when nobody is building
 //	proxy history             send records of calls from standard input to DATABASE_URL (history.go)
+//	proxy results             store the pages of builds that standard input describes (results.go)
 //	proxy wake                wake the executors named on standard input (scale.go)
+//	proxy store               copy the worker's cache to a bucket and read it back (store.go)
+//	proxy delegate            give Buildfarm what proxy store has (delegate.go)
 //	proxy awake               on an executor: answer wake requests, exit 0 when idle (scale.go)
 package main
 
@@ -56,14 +59,20 @@ func main() {
 		err = serve()
 	case len(os.Args) == 2 && os.Args[1] == "history":
 		err = history()
+	case len(os.Args) == 2 && os.Args[1] == "results":
+		err = results()
 	case len(os.Args) == 2 && os.Args[1] == "wake":
 		err = wake()
 	case len(os.Args) == 2 && os.Args[1] == "awake":
 		err = awake()
+	case len(os.Args) == 2 && os.Args[1] == "store":
+		err = storeMain()
+	case len(os.Args) == 2 && os.Args[1] == "delegate":
+		err = delegateMain()
 	case len(os.Args) == 4 && os.Args[1] == "forward":
 		err = forward(os.Args[2], os.Args[3])
 	default:
-		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy wake | proxy awake | proxy forward LISTEN TARGET")
+		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy results | proxy wake | proxy awake | proxy store | proxy delegate | proxy forward LISTEN TARGET")
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -99,17 +108,19 @@ func listen(command []string) error {
 	if err != nil {
 		return err
 	}
-	// Before the port loses close-on-exec below, so that the history doesn't get it too. Neither child gets
-	// GROTZ_ROOT or GROTZ_REVOKED: each has an environment of its own.
-	environment := os.Environ()
+	// The children start before the port loses close-on-exec below, so that none of them gets it. None gets
+	// GROTZ_ROOT or GROTZ_REVOKED either: each has an environment of its own. The store and the results come
+	// first, because they take their settings out of what the others see.
+	environment := startStore(os.Environ())
 	var pipes []*os.File
+	environment = startResults(environment, &pipes)
 	if os.Getenv("DATABASE_URL") != "" {
 		environment = startHistory(environment, &pipes)
 	}
 	if names := os.Getenv(executorsEnv); len(executorNames(names)) > 0 {
 		environment = startWake(environment, names, &pipes)
 	}
-	// Only now that both children run, so that neither holds the other's pipe.
+	// Only now that the children run, so that none holds another's pipe.
 	for _, pipe := range pipes {
 		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, pipe.Fd(), syscall.F_SETFD, 0); errno != 0 {
 			return os.NewSyscallError("fcntl", errno)
@@ -136,7 +147,7 @@ func listen(command []string) error {
 	if err := netns.LoopbackUp(); err != nil {
 		return err
 	}
-	environment = append(environment, "LISTENER_FD="+strconv.Itoa(int(fd)))
+	environment = append(openDelegate(environment), "LISTENER_FD="+strconv.Itoa(int(fd)))
 	if len(private) > 0 {
 		var fds []string
 		for _, listener := range private {
@@ -227,13 +238,21 @@ func serve() error {
 			defer rec.close()
 		}
 	}
-	if rec != nil || limits != nil {
-		// start.sh ends this with TERM before the history: write out what is waiting first.
+	// Without RESULTS_FD (not all of RESULTS_* are set), Bazel's events go to Buildfarm like any call.
+	pages := newResults(os.Getenv(resultsFdEnv))
+	if pages != nil {
+		defer pages.close()
+	}
+	if rec != nil || pages != nil || limits != nil {
+		// start.sh ends this with TERM before the history and the results: write out what is waiting first.
 		terminated := make(chan os.Signal, 1)
 		signal.Notify(terminated, syscall.SIGTERM)
 		go func() {
 			<-terminated
 			limits.save()
+			if pages != nil {
+				pages.close()
+			}
 			if rec != nil {
 				rec.close()
 			}
@@ -244,9 +263,14 @@ func serve() error {
 	// Executors to wake when actions queue (scale.go), with each repository's gaps between builds
 	// (idle.go).
 	seen := newBuilds()
+	// With GROTZ_FAIR=1, the calls wait here for their tenant's turn (admit.go).
+	fair, err := newAdmission(os.Getenv(fairEnv), os.Getenv(fairSlotsEnv), &seen.held)
+	if err != nil {
+		return err
+	}
 	if v := os.Getenv(wakeFdEnv); v != "" {
 		if wfd, err := strconv.Atoi(v); err == nil {
-			go scale(context.Background(), len(executorNames(os.Getenv(executorsEnv))), seen, os.NewFile(uintptr(wfd), "wake"))
+			go scale(context.Background(), len(executorNames(os.Getenv(executorsEnv))), seen, fair, os.NewFile(uintptr(wfd), "wake"))
 		}
 	}
 
@@ -269,7 +293,8 @@ func serve() error {
 	}
 
 	transport := newTransport()
-	forward := http.Handler(newBuildfarmProxy(buildfarmServer, transport))
+	// What a tenant may not do is refused before it waits for a slot.
+	forward := fair.handler(newBuildfarmProxy(buildfarmServer, transport))
 	if who.root != nil {
 		forward = &namespaces{next: forward, transport: transport, buildfarm: "http://" + buildfarmServer}
 	}
@@ -302,6 +327,15 @@ func serve() error {
 			seen.start(builder, id, time.Now())
 			defer func() { seen.end(builder, id, time.Now()) }()
 		}
+		if pages != nil && isBes(r.URL.Path) {
+			// Not watched: a stream is silent while Bazel has nothing to say, and lasts as long as the build.
+			if rec != nil {
+				rec.serve(pages, w, r)
+			} else {
+				pages.ServeHTTP(w, r)
+			}
+			return
+		}
 		switch r.URL.Path {
 		case "/metrics":
 			forwardMetrics(w, r, serverMetrics)
@@ -309,8 +343,12 @@ func serve() error {
 		case "/metrics/worker":
 			forwardMetrics(w, r, workerMetrics)
 			return
+		case "/metrics/store":
+			forwardMetrics(w, r, delegateAddress)
+			return
 		case "/metrics/proxy":
 			watch.serveMetrics(w, r)
+			fair.serveMetrics(w, r)
 			if r.Method == http.MethodGet {
 				limits.writeMetrics(w)
 			}
@@ -326,6 +364,7 @@ func serve() error {
 	}
 
 	server := newServer(http.HandlerFunc(handler))
+	server.RegisterOnShutdown(fair.close)
 
 	stopped := make(chan struct{})
 	go func() {

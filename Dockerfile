@@ -44,7 +44,10 @@ RUN useradd --uid 2001 --user-group --no-create-home --shell /usr/sbin/nologin r
   && useradd --uid 2002 --user-group --no-create-home --shell /usr/sbin/nologin buildfarm \
   && useradd --uid 2003 --user-group --no-create-home --shell /usr/sbin/nologin keycheck \
   && useradd --uid 2004 --user-group --no-create-home --shell /usr/sbin/nologin action \
-  && useradd --uid 2005 --user-group --no-create-home --shell /usr/sbin/nologin history
+  && useradd --uid 2005 --user-group --no-create-home --shell /usr/sbin/nologin history \
+  && useradd --uid 2006 --user-group --no-create-home --shell /usr/sbin/nologin results \
+  && useradd --uid 2007 --user-group --no-create-home --shell /usr/sbin/nologin store \
+  && useradd --uid 2008 --user-group --no-create-home --shell /usr/sbin/nologin delegate
 COPY --from=jars /out/buildfarm-server_deploy.jar /opt/buildfarm-server.jar
 COPY --from=jars /out/buildfarm-shard-worker_deploy.jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar
 COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli /usr/local/bin/

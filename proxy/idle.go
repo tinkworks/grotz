@@ -43,7 +43,7 @@ type repoBuilds struct {
 type builds struct {
 	mu    sync.Mutex
 	repos map[string]*repoBuilds // by builderOf
-	// held counts Execute calls that the proxy holds back from Buildfarm (#70). Buildfarm's queue
+	// held counts Execute calls that the proxy holds back from Buildfarm (admit.go). Buildfarm's queue
 	// doesn't show them, but they wait for a machine like the queued ones.
 	held atomic.Int64
 }

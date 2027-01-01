@@ -342,6 +342,72 @@ Traffic between machines in the same region is free, so put those machines in `i
 `.flycast`, not `.internal`: only the first goes through Fly's proxy, which wakes grotz. The key is
 needed all the same.
 
+### Files in R2
+
+The cache is one volume, and it starts empty after a crash or with an image that changes Buildfarm, its
+settings, the packages or the sandbox. With a [Cloudflare R2](https://developers.cloudflare.com/r2/) bucket
+behind it, every file that enters the cache is also copied there, and what the volume doesn't have is read
+from there. Results (the action cache) are not in the bucket: after such a start the actions run again, and
+only their inputs needn't be uploaded again.
+
+It is off, and not even a process more runs, until four secrets are set: `R2_ENDPOINT`
+(`https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, of
+a token that may read and write objects in that bucket only. Put them in a file, and import it, so that they
+aren't on a command line:
+
+```bash
+test/r2-live.sh r2.env                            # optional: latencies, and whether the bucket checks hashes
+fly secrets import --app "$app" < r2.env
+```
+
+**If the bucket has a lifecycle rule that deletes objects, set `R2_EXPIRE_DAYS` to its days** (at least 3), and
+change both together. grotz can't read the rule. It calls objects missing in their last day, and copies a file
+that is still in the cache again after half the time. With a wrong number, or none, a build can be promised a
+file that the rule deletes before it is read; Bazel then has to upload it again.
+
+- `proxy store` runs outside the network namespace, as its own user, and is the only process with the
+  bucket's key. It copies new files, 16 at once and at most 64 MB a second together.
+- `proxy delegate` runs inside it, without the key, and is Buildfarm's read-only storage behind the cache. Only
+  its user can reach the store's socket. It is started again when it ends. If the store ends, its blobs are
+  missing until the next start.
+
+**R2 can cost hits and a little time, not builds.** A file counts as present only if R2 said so in the last 30
+s, and if it can arrive, at the speed seen lately, in the minute that the worker has for all inputs of an
+action. A question has half a second, and a millisecond more for each file in it, up to 3 s. What isn't
+answered by then is missing, and Bazel uploads it. Every file from R2 is hashed before its last byte is given
+out. A wrong one is logged and counted, and is missing until the next copy replaces it. It isn't deleted,
+because a slow reader could then delete the good copy.
+
+**A slow R2 costs a build about 10 s**, and up to about 20 s with the action that has to begin again. The
+store adds up the time that builds wait because of R2, over all calls together: while one stands still, or
+while calls take more than 250 ms each and bring less than 10 MB a second in all. At 10 s, or after 5 failures
+in a row, reads under way end, and R2 isn't asked until a read of a file that was slow goes well. If it is
+slow again, that costs 2 s, and R2 is left alone for four times as long each time, up to 10 minutes, until it
+has done well for 10 minutes. What is just fast enough isn't stopped: then 1000 small files take 2 s, and 1 GB
+takes 100 s. A file that couldn't be read is missing for a minute. `grotz_store_lost_milliseconds_total` has
+the time lost.
+
+**What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
+in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.
+It reads no file and asks R2 nothing but whether one small object is still there, which tells it if the
+bucket was emptied. A million names take a few seconds. The machine doesn't stay awake for copies: it has
+the 10 minutes after the last call, and at a stop 12 s for what still waits.
+
+**Cost.** R2 takes $4.50 for a million PUTs and $0.36 for a million reads or HEADs, after 1 and 10 million free
+each month, about $0.02 for a GB each month, and nothing for reading out; Fly takes $0.02 for each GB sent there.
+For a file below about 200 KB the PUT costs more than a month of storage. A million files of 2 KB cost
+$4.50 once, and then 4 cents a month. Small files are copied all the same: an action with one input or output
+missing gains nothing from the others. With `R2_EXPIRE_DAYS`, a file that stays in the cache is copied again
+every half of that time, and each copy costs a PUT and its bytes: with 30 days, a million files that stay cost
+$9 a month. `grotz_store_upload_size_bytes` counts them by size.
+
+The counters are at `/metrics/store`, with the key as for the others below: reads (`hit`, `miss`, `error`,
+`corrupt`), uploads, drops, the queue, bytes, how long calls take, and `grotz_store_breaker_open`, 1 while R2
+isn't asked.
+
+Don't use Bazel's `--remote_cache_compression` with it: Buildfarm can't read a file compressed that is only in
+R2. The read fails, and for the next minute the file is missing, so that Bazel uploads it or makes it again.
+
 ## Turn it off
 
 ```bash
@@ -551,6 +617,107 @@ curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/worker"  # worker
 - **Worker execution and cache:** `execution_time_ms`, `input_fetch_time_ms`, `execution_slot_usage`,
   `input_fetch_slot_usage`, `cas_size`, `cas_entry_count`, `cas_ttl_s`.
 
+## Build results
+
+With a bucket, grotz keeps a web page for each build: whether it passed, which targets failed with their
+errors, the tests that failed, some metrics and the end of the terminal's output. Bazel prints its address.
+The pages are in an S3-compatible bucket (Cloudflare R2 here), so reading one doesn't wake the machine.
+
+In `user.bazelrc`, next to the other lines with the key:
+
+```
+build:fly --bes_backend=grpcs://APP.fly.dev
+build:fly --bes_header=x-grotz-key=KEY
+```
+
+and in the project's `.bazelrc`:
+
+```
+build:fly --bes_results_url=https://RESULTS_HOST/t/OWNER/REPO/
+build:fly --bes_upload_mode=nowait_for_upload_complete
+build:fly --bes_timeout=10s
+```
+
+With a tenant's key, add `--bes_header=x-grotz-tenant=OWNER/REPO`. Pages of the old shared key are all under
+`t/legacy/legacy/`. CI needs `--test_output=errors` too, for the output of failed tests to be on the page.
+Deploy with the settings below before adding these lines.
+
+**Keep the last two lines.** By default Bazel waits for the events at the end of a build, and a build that
+passed fails if they can't be sent, for example because the key is wrong or the machine doesn't answer: with
+Bazel 9.3.3, exit code 38 or 45. With `nowait_for_upload_complete` it never fails the build. The next build
+waits for what is left, at most `--bes_timeout`. A CI machine that goes away in the moment the build ends can
+leave the page without its end; `bazel shutdown` as the last step sends what is left. Once grotz has the key it acknowledges every event, and a
+slow or failing bucket shows only in the machine's log.
+
+### What is kept
+
+| Kept | Never kept |
+| --- | --- |
+| The command's name (`build`, `test`), the target patterns, Bazel's version | The command line and options |
+| Start, end, exit code | The environment, the user and the host |
+| Targets that failed, and how many were built | Workspace status and build metadata |
+| Failed actions: target, mnemonic, exit code | The commands of actions |
+| Failed tests: status, attempts, duration | Files and test logs |
+| Numbers: actions, where they ran, times | Everything else that Bazel sends |
+| Errors (32 KB each, 50 at most) and the last 256 KB of the terminal's output | |
+
+Of more than 320 KB of output at once, the middle is left out, and errors in it too.
+
+The terminal's output is text that programs print, so secrets can be in it. Before it leaves the proxy's
+network namespace, grotz removes its own keys, what looks like a secret (`password=`, `Authorization:`,
+GitHub and AWS keys, private keys and others), the options that `--announce_rc` prints, the commands and
+environment that `--verbose_failures` prints, and terminal control codes. That is best effort: **a test that
+prints a secret in some other form puts it on the page.** So the pages need a login. Paths of the machine that
+ran Bazel, with its user's name, can be on them too.
+
+A build's id is no secret, since public CI logs print it. It doesn't open a page.
+
+### Who can write a page
+
+- The tenant in a page's address comes from the key, and the id must be a UUID, so no tenant can write to
+  another's pages.
+- A finished page is never replaced: the bucket is told to store it only over the unfinished page of the
+  same build. A second build with the same id gets no page, and the machine's log says so.
+- Whoever has a tenant's key can still send made-up events, for a build that never was or that hasn't ended.
+  If events came over more than one connection, the page says so, and if two clients sent them at the same
+  time, it says not to rely on it.
+
+A page is first written at the first failure, then at most every 30 seconds, and at the end. If Bazel is
+killed, it says that no end was reported. If the machine restarts during a build, what came before is missing,
+and the page says that too. At most 32 builds of a tenant and 128 in all are kept at once; the others go on
+without a page.
+
+The stream of events is open for as long as the build, so it keeps the machine awake, for 2 hours at most if
+nothing comes. In the history it is one call, `.../PublishBuildToolEventStream`, and its `millis` is the length
+of the build, not of a slow call. "When calls stand still" leaves it out.
+
+### Turn it on
+
+Without all four settings nothing changes. The owner does this once:
+
+1. Create an R2 bucket for nothing else. In its settings, add an object lifecycle rule that deletes objects
+   after 30 days. Leave its public `r2.dev` address off.
+2. Create an R2 API token with "Object Read & Write" for that bucket only.
+3. Create an [Access](https://developers.cloudflare.com/cloudflare-one/applications/) application for the
+   host that will show the pages, with a policy that lets in only you. For more tenants, make one for each
+   path `t/OWNER/REPO`. Do this before the next step, or the pages are public until you do.
+4. In the bucket's settings, connect that host as a custom domain. Open a page in a private window: it must ask
+   for a login.
+5. Hand the settings to Fly without printing them, for example from a file that you then delete:
+
+   ```bash
+   fly secrets import --app "$app" < results.env
+   ```
+
+   ```
+   RESULTS_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
+   RESULTS_BUCKET=...
+   RESULTS_ACCESS_KEY_ID=...
+   RESULTS_SECRET_ACCESS_KEY=...
+   ```
+
+Only one process gets these, `proxy results`, as a user of its own outside the proxy's network namespace.
+
 ## When calls stand still
 
 The proxy watches every call but `Execute` and `WaitExecution`, which are silent while an action runs. It
@@ -749,9 +916,48 @@ again costs a few seconds and waiting costs the machine's hour. A tenant with fe
 without the header, get 5 minutes. The main machine stays awake while a
 build runs, since Bazel's calls are open, and keeps executing actions itself.
 
+## Sharing the machine
+
+Buildfarm runs actions in the order they came, so a build of a thousand actions holds up everybody who comes
+after it. With `GROTZ_FAIR=1` on the main machine, the proxy forwards at most 24 `Execute` calls for each
+machine awake (16 run and 8 fetch their inputs) and holds the rest. When one ends, the next comes from the
+tenant with the fewest forwarded, and between equals from the one whose last turn is longest ago; within a
+tenant the oldest goes first. So two tenants that both have enough
+to do get half each, and one alone gets everything. Nothing that runs is stopped: a tenant that arrives waits
+until an action of the others ends. All calls with the old shared key are one tenant.
+
+- Bazel needs no setting. It sees a held action as queued: after 20 s, and every 20 s from then on, the proxy
+  sends what Buildfarm would. If the connection breaks meanwhile, Bazel sends the action again.
+- A slot can be taken without any work behind it, for example by an action that asks for more cores than any
+  machine has. So once a call has waited 30 s and its tenant has less than its even share (the slots divided by
+  the tenants that wait or have one, at least 1), every tenant gets its share at once, above the limit, until a
+  slot comes free again. Those calls wait in Buildfarm's queue, behind what is there.
+- Calls for an action that is running already take no slot: Buildfarm runs it once for all of them.
+- Held calls wake executors as queued ones do. A new executor gets work once Buildfarm counts it, up to 30 s
+  after it has started.
+- `held_ms` in the history is how long a call was held, 0 if it wasn't, and null without `GROTZ_FAIR`; `queue_ms`
+  doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken` and
+  `grotz_held_calls`.
+- `GROTZ_FAIR_SLOTS` replaces the 24, for machines of another size.
+
+Known limits:
+
+- A slot is free when its call ends. Buildfarm goes on with the actions of a cancelled build, so a tenant that
+  cancels and starts again can have one more share at work for each build it cancelled, until those actions end.
+- When all connections break at once, Bazel asks for the actions that run already, and those calls are never
+  held. Others may have got their slots, so for a while more than the limit is forwarded.
+- A call that breaks off while it is held goes to the back of its tenant's line.
+- A call whose client takes nothing of its answer for 30 seconds is ended, so that it gives its slot back.
+- If a tenant's own calls keep its whole share without working, its other calls wait for them. That goes for all
+  who use the old shared key together.
+- The even share bounds how many actions of a tenant Buildfarm has, not how long they take. Behind actions of an
+  hour each, a tenant's share waits in Buildfarm's queue until one ends or an executor comes.
+- Calls that have just gone above the limit can be missing from the queue's length for up to 30 s, so a second or
+  later executor can wake that much later.
+
 ## Against BuildBuddy
 
-- No results pages and no CI runner. Leave out the `--bes_*` flags.
+- No CI runner, and results pages only as far as "Build results" says. Without it, leave out the `--bes_*` flags.
 - 16 cores, not 80 or more at once.
 - The first call after a sleep waits for the machine.
 - Actions have no network, and a limit of 10 minutes (tests: their own, up to an hour). They can't run
@@ -926,6 +1132,8 @@ test/full.sh grotz                         # the same; a cache full of files in 
 test/tenants.sh grotz                      # the same; two tenants, each with its own key and results
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
+test/results.sh grotz                      # the same; pages of builds, in a local S3 server
+test/r2.sh grotz                           # the same; the second tier, with a bucket in a container
 ```
 
 ## License
