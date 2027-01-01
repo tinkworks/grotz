@@ -16,7 +16,7 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 
 | Spec | What it is of | What it claims | State of the code |
 | --- | --- | --- | --- |
-| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | the machine's side of `hold`, `flush`, `durable`, `reopen`, `limit` and `byname` is written (`proxy/drain.go`, `proxy/scale.go`), and can't be turned on yet; the command isn't written ([#95](https://github.com/tinkworks/grotz/issues/95)) |
+| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | the machine's side of `hold`, `flush`, `durable`, `reopen`, `limit` and `byname` is written (`proxy/drain.go`, `proxy/scale.go`), with one exception (below); the command isn't written ([#95](https://github.com/tinkworks/grotz/issues/95)) |
 | [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers`, `NotBlamed` | as the code is, with one known flaw: `.lag-gone` ([#108](https://github.com/tinkworks/grotz/issues/108), 10) |
 | [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
 | [`R2Results`](verification/R2Results.tla) | an action's result in R2, its files there, and the days on which both go | `ServedHasFiles`, `KeptHasFiles`, `CheckedWhenServed` | as the code is ([#94](https://github.com/tinkworks/grotz/issues/94)) |
@@ -49,6 +49,11 @@ daily clean-up are one procedure, and a kill between two steps loses nothing.
   means that it served alone for a day.
 - `Ends`: if somebody runs a killed command again, all ends with one tested machine serving, all executors
   on it, and nothing else left but stopped, proven machines.
+
+The code departs from `hold` in one case, which the spec doesn't have. A build doesn't wait for ever for a slow R2: a
+held machine gives a result out after 30 s, and a drain ends 10 minutes after its limit. The machine then no longer says
+that it is saved, so the command mustn't take it as saved. But if the other machine serves already, a build can have a
+result whose files that one doesn't find, and runs the action again or fails.
 
 The rules, and what happens without each (`BlueGreen.no-<rule>.cfg`):
 

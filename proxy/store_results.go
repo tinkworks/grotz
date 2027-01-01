@@ -340,7 +340,10 @@ func openResult(key string, object []byte) (day uint16, result []byte, err error
 // resultFiles returns the files that an ActionResult names, and its directories' Trees: output_files (2),
 // output_directories (3), exit_code (4), stdout_digest (6), stderr_digest (8). It is an error if the action
 // failed, or if the result says something in a way that this doesn't know.
-func resultFiles(result []byte) (files, trees []digest, err error) {
+func resultFiles(result []byte) (files, trees []digest, err error) { return listFiles(result, false) }
+
+// listFiles is resultFiles, and with evenFailed takes the result of an action that failed too.
+func listFiles(result []byte, evenFailed bool) (files, trees []digest, err error) {
 	once := map[uint64]bool{}
 	err = strictFields(result, func(f protoField) error {
 		switch f.id {
@@ -352,7 +355,7 @@ func resultFiles(result []byte) (files, trees []digest, err error) {
 			if f.wire != 0 {
 				return errMalformed
 			}
-			if f.number != 0 {
+			if f.number != 0 && !evenFailed {
 				return errBadResult
 			}
 		}
@@ -443,8 +446,8 @@ func addDigest(to *[]digest, message []byte) error {
 
 // namedFiles returns every file that a result names, those in its directories and their Trees too. files reads a Tree.
 // A small result can name one large Tree many times: each is read once, and all of them have one limit.
-func namedFiles(result []byte, files func(tree digest) ([]digest, error)) ([]digest, error) {
-	found, trees, err := resultFiles(result)
+func namedFiles(result []byte, evenFailed bool, files func(tree digest) ([]digest, error)) ([]digest, error) {
+	found, trees, err := listFiles(result, evenFailed)
 	read := map[digest]bool{}
 	left := int64(maxTree)
 	for _, tree := range trees {
@@ -471,7 +474,7 @@ func namedFiles(result []byte, files func(tree digest) ([]digest, error)) ([]dig
 
 // offer takes a result that should go to the bucket, and says whether it will wait for its files here.
 func (r *resultStore) offer(key string, result []byte) bool {
-	files, err := namedFiles(result, r.readTree)
+	files, err := namedFiles(result, false, r.readTree)
 	if err != nil || len(result) > maxResult-resultHead {
 		r.odd.Add(1)
 		return false

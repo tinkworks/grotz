@@ -200,6 +200,29 @@ func TestAHeldResultWaitsForItsFiles(t *testing.T) {
 	}
 }
 
+// An action that failed isn't kept in the bucket, but what it printed is, and its caller waits only for that.
+func TestAHeldFailureWaitsForItsOutputOnly(t *testing.T) {
+	m := newHanded(t)
+	m.change(t, modeHold, 0)
+	data, _ := blob(50)
+	var out digest
+	m.buildfarm = func(http.ResponseWriter, *http.Request) ([]byte, string) {
+		out = m.output(t, data)
+		return executed(join(protoNumber(4, 1), field(8, digestMessage(out)))), "0"
+	}
+	start := time.Now()
+	if a := m.call(nil, executeMethod); a.err != nil || a.status != "0" || a.message == nil {
+		t.Fatalf("%+v", a)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("it took %s", took)
+	}
+	if m.bucket.get(out.key()) == nil {
+		t.Error("its output isn't in the bucket")
+	}
+	soon(t, "the machine is saved", func() bool { return m.status().Saved })
+}
+
 func TestAFreeMachineDoesNotWait(t *testing.T) {
 	m := newHanded(t)
 	m.stuck.Store(true)

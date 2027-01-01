@@ -688,9 +688,9 @@ func (s *store) notCopied() ([]digest, error) {
 }
 
 // filesOf lists the files that an ActionResult names. A Tree that is nowhere has none: the result is of no use on any
-// machine.
+// machine. An action that failed has files too: its output, which Bazel shows.
 func (s *store) filesOf(ctx context.Context, result []byte) ([]digest, error) {
-	return namedFiles(result, func(d digest) ([]digest, error) {
+	return namedFiles(result, true, func(d digest) ([]digest, error) {
 		tree, err := s.readTree(ctx, d)
 		if errors.Is(err, errNoObject) {
 			return nil, nil

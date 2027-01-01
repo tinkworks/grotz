@@ -5,7 +5,7 @@
 #
 #   test/bluegreen-live.sh ORG
 #
-# Needs fly (signed in, may make apps in ORG), curl, jq and openssl. Takes about 10 minutes and costs under $0.05: two
+# Needs fly (signed in, may make apps in ORG), curl, jq, openssl and timeout (coreutils). Takes about 10 minutes and costs under $0.05: two
 # shared-cpu-1x machines with 1 GB for that long (about $0.006 an hour each) and a shared IPv4 address. If it is cut off so
 # that it can't clean up, `fly apps list` shows an app grotz-bluegreen-...: destroy it.
 #
@@ -26,6 +26,10 @@ api=https://api.machines.dev/v1/apps/$app/machines
 tmp=$(mktemp -d)
 failed=0
 stream=
+# One that hangs would leave the machines running.
+command -v timeout > /dev/null || { echo "no timeout: install coreutils" >&2; exit 1; }
+# shellcheck disable=SC2033 # timeout runs the program fly, as it should
+fly() { timeout --kill-after=10 120 fly "$@"; }
 cleanup() {
   if [[ -n $stream ]]; then kill "$stream" 2> /dev/null || true; fi
   fly apps destroy "$app" --yes > /dev/null 2>&1 || echo "could not destroy $app: do it by hand" >&2
