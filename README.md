@@ -726,6 +726,10 @@ until an action of the others ends. All calls with the old shared key are one te
 
 - Bazel needs no setting. It sees a held action as queued: after 20 s, and every 20 s from then on, the proxy
   sends what Buildfarm would. If the connection breaks meanwhile, Bazel sends the action again.
+- A slot can be taken without any work behind it, for example by an action that asks for more cores than any
+  machine has. So once a call has waited 30 s and its tenant has less than its even share (the slots divided by
+  the tenants that wait or have one, at least 1), every tenant gets its share at once, above the limit, until a
+  slot comes free again. Those calls wait in Buildfarm's queue, behind what is there.
 - Calls for an action that is running already take no slot: Buildfarm runs it once for all of them.
 - Held calls wake executors as queued ones do. A new executor gets work once Buildfarm counts it, up to 30 s
   after it has started.
@@ -742,6 +746,12 @@ Known limits:
   held. Others may have got their slots, so for a while more than the limit is forwarded.
 - A call that breaks off while it is held goes to the back of its tenant's line.
 - A call whose client takes nothing of its answer for 30 seconds is ended, so that it gives its slot back.
+- If a tenant's own calls keep its whole share without working, its other calls wait for them. That goes for all
+  who use the old shared key together.
+- The even share bounds how many actions of a tenant Buildfarm has, not how long they take. Behind actions of an
+  hour each, a tenant's share waits in Buildfarm's queue until one ends or an executor comes.
+- Calls that have just gone above the limit can be missing from the queue's length for up to 30 s, so a second or
+  later executor can wake that much later.
 
 ## Against BuildBuddy
 

@@ -323,6 +323,160 @@ func TestWaitExecutionTakesItsSlotAgain(t *testing.T) {
 	checkEmpty(t, a)
 }
 
+// clocked is an admission whose clock the test moves.
+func clocked(t *testing.T, slots string) (*admission, func(time.Duration)) {
+	a := testAdmission(t, slots)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	return a, func(d time.Duration) {
+		now = now.Add(d)
+		a.overdue() // as the calls' own timers do
+	}
+}
+
+// getsItsShare checks that the tenant b/b gets its even share though a/a never gives a slot back: after
+// one wait, and from then on at once.
+func getsItsShare(t *testing.T, a *admission, pass func(time.Duration), even int) {
+	t.Helper()
+	calls := arriveAll(a, "b/b", even+5)
+	pass(turnPatience - time.Second)
+	if n := readyOf(calls); n != 0 {
+		t.Fatalf("%d forwarded above the limit before their time", n)
+	}
+	pass(time.Second)
+	if n := readyOf(calls); n != even {
+		t.Fatalf("%d forwarded, want the even share, %d", n, even)
+	}
+	for i, c := range calls { // the oldest first, and the next as soon as one ends
+		if !isReady(c) {
+			t.Fatalf("call %d has to wait again", i)
+		}
+		a.leave(c)
+	}
+	for range 3 { // one at a time, with nothing in between
+		c := a.arrive("b/b", "single")
+		if !isReady(c) {
+			t.Fatal("a single call has to wait again")
+		}
+		a.leave(c)
+	}
+}
+
+func TestActionsThatNoMachineCanRun(t *testing.T) {
+	a, pass := clocked(t, "")
+	stuck := arriveAll(a, "a/a", 24)
+	getsItsShare(t, a, pass, 12)
+	// Once a slot is free, the line has its order again.
+	c := a.arrive("b/b", "x")
+	a.leave(stuck[0])
+	a.leave(c)
+	last := a.arrive("a/a", "y")
+	if held := a.arrive("b/b", "z"); isReady(held) || !isReady(last) || a.jammed {
+		t.Error("a call passes the line though slots come free")
+	}
+}
+
+func TestWaitExecutionThatIsSentAgainAndAgain(t *testing.T) {
+	a, pass := clocked(t, "2")
+	var waits []*ticket
+	for i := range 6 {
+		waits = append(waits, a.resume("a/a", fmt.Sprint("operation ", i)))
+	}
+	again := func() {
+		for i := range waits {
+			a.leave(waits[i])
+			waits[i] = a.resume("a/a", waits[i].work)
+		}
+	}
+	held := a.arrive("b/b", "x")
+	for range 3 {
+		pass(turnPatience / 3)
+		again()
+	}
+	if !isReady(held) {
+		t.Fatal("still held")
+	}
+	again()
+	a.leave(held)
+	again()
+	if !isReady(a.arrive("b/b", "y")) {
+		t.Error("the next call has to wait again")
+	}
+}
+
+func TestCallsForOneActionThatNeverStop(t *testing.T) {
+	a, pass := clocked(t, "2")
+	relay := arriveAll(a, "a/a", 2)
+	more := func() {
+		for i, old := range relay {
+			relay[i] = a.arrive("a/a", old.work)
+			a.leave(old)
+		}
+	}
+	held := a.arrive("b/b", "x")
+	for range 3 {
+		pass(turnPatience / 3)
+		more()
+	}
+	if !isReady(held) {
+		t.Fatal("still held")
+	}
+	a.leave(held)
+	more()
+	if !isReady(a.arrive("b/b", "y")) {
+		t.Error("the next call has to wait again")
+	}
+}
+
+// What goes above the limit is at most each tenant's even share, whoever asks and however often.
+func TestNobodyGetsMoreThanItsShareAboveTheLimit(t *testing.T) {
+	a, pass := clocked(t, "6")
+	arriveAll(a, "a/a", 50)
+	b, c := arriveAll(a, "b/b", 50), arriveAll(a, "c/c", 1)
+	for range 5 {
+		pass(turnPatience)
+	}
+	if x, y := readyOf(b), readyOf(c); x != 2 || y != 1 || a.charged != 9 {
+		t.Errorf("%d and %d forwarded and %d slots taken, want 2, 1 and 9", x, y, a.charged)
+	}
+	if n := a.shares["a/a"].charged; n != 6 {
+		t.Errorf("the tenant with all slots has %d now", n)
+	}
+	// An executor comes: the limit is 12, and a share 4. The free slots go by turns, and nobody is above it.
+	a.setMachines(2)
+	pass(turnPatience)
+	if x, y := readyOf(b), a.shares["a/a"].charged; x != 5 || y != 6 || a.charged != 12 {
+		t.Errorf("with two machines: %d, %d, and %d slots taken", x, y, a.charged)
+	}
+	// It goes again. Nothing is taken back, and nothing added.
+	a.setMachines(1)
+	pass(turnPatience)
+	if a.charged != 12 {
+		t.Errorf("%d slots taken after the executor has gone", a.charged)
+	}
+}
+
+// Slots that come free, if slowly, go by turns. Nobody is overdue while its tenant has its share.
+func TestAFullMachineKeepsItsOrder(t *testing.T) {
+	a, pass := clocked(t, "4")
+	calls := arriveAll(a, "a/a", 20)
+	for range 10 {
+		pass(turnPatience)
+		if a.charged != 4 {
+			t.Fatalf("%d forwarded for a tenant alone, want 4", a.charged)
+		}
+		calls = endOldest(t, a, calls)
+	}
+	b := arriveAll(a, "b/b", 2)
+	for i := range b {
+		pass(turnPatience * 9 / 10 / 2)
+		calls = endOldest(t, a, calls)
+		if readyOf(b) != i+1 || a.charged != 4 {
+			t.Fatalf("%d of the second tenant forwarded, %d in all", readyOf(b), a.charged)
+		}
+	}
+}
+
 func TestHeldOperation(t *testing.T) {
 	frame := heldOperation()
 	if frame[0] != 0 || int(binary.BigEndian.Uint32(frame[1:])) != len(frame)-5 {
@@ -405,6 +559,7 @@ type fairRig struct {
 	clock    atomic.Int64       // nanoseconds
 	waiting  chan time.Duration // a held call has begun to wait for the next keepalive
 	tick     chan time.Time     // ends one such wait
+	overdue  chan time.Time     // ends a held call's wait for its turn
 	release  chan struct{}      // lets one "slow" action end
 	started  chan string        // the digest of an Execute that reached Buildfarm
 	encoding chan string        // its grpc-accept-encoding
@@ -436,11 +591,15 @@ func newFairRig(t *testing.T) *fairRig {
 	t.Helper()
 	rig := &fairRig{
 		a: testAdmission(t, "1"), waiting: make(chan time.Duration, 100), tick: make(chan time.Time),
+		overdue: make(chan time.Time),
 		release: make(chan struct{}), started: make(chan string, 100), encoding: make(chan string, 100),
 		watch: newWatcher(t.TempDir(), t.TempDir()), lines: &bufferCloser{},
 	}
 	rig.a.now = func() time.Time { return time.Unix(1000, rig.clock.Load()) }
 	rig.a.after = func(d time.Duration) <-chan time.Time {
+		if d == turnPatience {
+			return rig.overdue
+		}
 		rig.waiting <- d
 		return rig.tick
 	}
@@ -706,6 +865,25 @@ func TestAnErrorAfterTheHold(t *testing.T) {
 				t.Errorf("status %q, message %q, details %q", s, m, d)
 			}
 		})
+	}
+}
+
+// The slow action never ends, and the call that waits for its slot goes on without it.
+func TestAnOverdueCallIsForwarded(t *testing.T) {
+	rig := newFairRig(t)
+	rig.occupy(t)
+	held := rig.call(context.Background(), "Execute", "b/b", executeRequest("quick"))
+	rig.keepalives(t, 1)
+	rig.clock.Add(int64(turnPatience - heldKeepalive))
+	select {
+	case rig.overdue <- time.Time{}:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held call has no timer for its turn")
+	}
+	got := within(t, "answer", held)
+	checkHeldMessages(t, got, 1)
+	if got.err != nil || got.status("Grpc-Status") != "0" {
+		t.Errorf("status %q, %v", got.status("Grpc-Status"), got.err)
 	}
 }
 

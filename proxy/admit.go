@@ -7,6 +7,11 @@ package main
 // from the one whose last turn is longest ago, and of one tenant the oldest goes first. A tenant alone gets
 // every slot.
 //
+// A slot says that Buildfarm has a call, not that there is work behind it: an action that no machine can run
+// waits there for ever. So a tenant's even share doesn't depend on others giving theirs back. Once one of its
+// calls has waited for turnPatience, every tenant gets its share at once, above the limit, until a slot is
+// free again. Those calls wait in Buildfarm's queue behind all that it has, so they take nothing from it.
+//
 // To Bazel a held call looks like one in Buildfarm's queue: it gets an Operation in the stage QUEUED now
 // and then. Bazel takes the name of the last Operation it saw for the call's, so the name may change once
 // Buildfarm answers. If the call breaks off before that, Bazel asks for the made-up name with
@@ -19,6 +24,7 @@ package main
 //   - When many connections break at once, their slots go to held calls. Then Bazel comes back with
 //     WaitExecution, which is never held, and more than the limit is forwarded until enough calls end.
 //   - A call that breaks off while it is held has lost its place, and goes to the back of its tenant's line.
+//   - A tenant whose own calls keep all of its share without working waits for them like before.
 
 import (
 	"bufio"
@@ -56,6 +62,9 @@ const (
 	maxPeek = 4 << 10
 	// A client that takes none of its answer for this long loses the call, which would keep its slot.
 	answerPatience = 30 * time.Second
+	// A call that has waited this long for its turn, with its tenant below its even share, waits no more. On a
+	// machine with enough to do, slots come free all the time, and the line keeps its order.
+	turnPatience = 30 * time.Second
 )
 
 // ticket is an Execute or WaitExecution call, from its arrival to its end.
@@ -64,6 +73,7 @@ type ticket struct {
 	// work names what Buildfarm does for the call. Calls for the same work take one slot together.
 	work      string
 	number    uint64        // in order of arrival
+	since     time.Time     // its arrival
 	ready     chan struct{} // closed when the call may be forwarded
 	forwarded bool
 	charged   bool // it takes a slot
@@ -83,6 +93,7 @@ type admission struct {
 	mu       sync.Mutex
 	machines int
 	charged  int
+	jammed   bool // a call waited for turnPatience, and no slot has come free since
 	arrived  uint64
 	shares   map[string]*share
 	turns    uint64
@@ -173,7 +184,7 @@ func (a *admission) resume(tenant, work string) *ticket {
 // ticket makes one. The caller has a.mu, as for the methods below.
 func (a *admission) ticket(tenant, work string) *ticket {
 	a.arrived++
-	return &ticket{tenant: tenant, work: work, number: a.arrived, ready: make(chan struct{})}
+	return &ticket{tenant: tenant, work: work, number: a.arrived, since: a.now(), ready: make(chan struct{})}
 }
 
 // leave ends a call, forwarded or not.
@@ -246,13 +257,28 @@ func (a *admission) forward(t *ticket, charged bool) {
 // dispatch fills the free slots: each goes to the tenant that has the fewest. Between equals it goes to
 // the one whose last turn is longest ago, a new tenant first: if the oldest call decided, a single call would
 // wait behind all those of as many busy tenants as there are slots. Between new ones the oldest call decides.
+// With no slot free, it gives the tenants their even share if they have waited long enough for it.
 func (a *admission) dispatch() {
-	for a.charged < a.slots*a.machines {
+	for {
+		limit, tenants := a.slots*a.machines, 0
+		for _, s := range a.shares {
+			if s.charged > 0 || len(s.waiting) > 0 {
+				tenants++
+			}
+		}
+		even := max(1, limit/max(1, tenants))
+		free := a.charged < limit
+		if free {
+			a.jammed = false
+		}
 		var next *share
 		tenant := ""
 		for name, s := range a.shares {
 			if len(s.waiting) == 0 {
 				continue
+			}
+			if !free && s.charged < even && a.now().Sub(s.waiting[0].since) >= turnPatience {
+				a.jammed = true
 			}
 			if next == nil || cmp.Or(
 				cmp.Compare(s.charged, next.charged),
@@ -261,7 +287,7 @@ func (a *admission) dispatch() {
 				next, tenant = s, name
 			}
 		}
-		if next == nil {
+		if next == nil || !free && (!a.jammed || next.charged >= even) {
 			return
 		}
 		a.turns++
@@ -272,6 +298,13 @@ func (a *admission) dispatch() {
 		a.forward(t, true)
 		a.join(t.work)
 	}
+}
+
+// overdue is for a call that has waited for turnPatience.
+func (a *admission) overdue() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.dispatch()
 }
 
 // join forwards the calls that wait for work that was just forwarded. Buildfarm runs an action that several
@@ -378,6 +411,7 @@ func (a *admission) hold(t *ticket, w http.ResponseWriter, r *http.Request) (*he
 	}
 	var h *heldWriter
 	var frame []byte
+	overdue := a.after(turnPatience)
 	for {
 		select {
 		case <-t.ready:
@@ -392,6 +426,8 @@ func (a *admission) hold(t *ticket, w http.ResponseWriter, r *http.Request) (*he
 				h.finish()
 			}
 			return h, false
+		case <-overdue:
+			a.overdue()
 		case <-a.after(heldKeepalive):
 			if h == nil {
 				frame = heldOperation()

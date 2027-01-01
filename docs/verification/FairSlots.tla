@@ -5,7 +5,8 @@
 (* (proxy/admit.go). When a slot is free, it goes to the tenant that has   *)
 (* the fewest, and between equals to the one that was served least         *)
 (* recently. The scaler (proxy/scale.go) wakes executors, counting held    *)
-(* calls as queued.                                                        *)
+(* calls as queued. Once a call has waited too long, every tenant gets its *)
+(* even share above the cap, until a slot is free again.                   *)
 (* docs/verification.md says what is claimed and what is left out.         *)
 (*                                                                         *)
 (* As in the code, calls for the same action take one slot together, a     *)
@@ -13,8 +14,8 @@
 (* Buildfarm still works on its action, and everything that the code does  *)
 (* under its mutex is one step. Time isn't modeled.                        *)
 (*                                                                         *)
-(* A config with HandsOver, FreesUnseen or CountsHeld FALSE, or another    *)
-(* Rule, shows what that guard is for.                                     *)
+(* A config with HandsOver, FreesUnseen, CountsHeld or GivesShare FALSE,   *)
+(* or another Rule, shows what that guard is for.                          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -27,7 +28,8 @@ CONSTANTS
     HandsOver,    \* a slot goes to another call for the same action when the call that has it ends
     FreesUnseen,  \* a call that leaves just as it is let through gives its slot back
     KeepsCap,     \* the cap is Slots for each machine; otherwise one more once there are two
-    CountsHeld    \* the scaler counts held calls as queued
+    CountsHeld,   \* the scaler counts held calls as queued
+    GivesShare    \* a tenant gets its even share though no slot comes free
 
 \* What the configs use: tenant a has two calls for one action and one for another, tenant b has two.
 TwoTenants == {<<"a", 1, 1>>, <<"a", 1, 2>>, <<"a", 2, 1>>, <<"b", 1, 1>>, <<"b", 2, 1>>}
@@ -47,13 +49,14 @@ VARIABLES
     held,      \* the waiting calls, oldest first
     charged,   \* the calls that take a slot
     served,    \* the tenants that were given a slot from the line, the latest one last
+    jammed,    \* a call has waited too long, and no slot has come free since
     answered,  \* forwarded calls whose action is done: they are about to end
     broken,    \* calls that broke off while Buildfarm had their action: they know its operation's name
     running,   \* the actions that Buildfarm has
     awake,     \* machines that are awake
     counted    \* as the proxy knows it from the metrics, late
 
-vars == <<state, held, charged, served, answered, broken, running, awake, counted>>
+vars == <<state, held, charged, served, jammed, answered, broken, running, awake, counted>>
 buildfarm == <<running, awake, counted>>
 
 States == {
@@ -80,11 +83,12 @@ TypeOK ==
     /\ Len(served) <= Cardinality(Tenants) /\ \A i \in 1..Len(served) : served[i] \in Tenants
     /\ charged \subseteq Calls /\ answered \subseteq InFlight(state) /\ broken \subseteq Calls
     /\ running \subseteq Actions
+    /\ jammed \in BOOLEAN
     /\ awake \in 1..1 + Executors /\ counted \in 1..1 + Executors
 
 Init ==
     /\ state = [c \in Calls |-> "away"]
-    /\ held = <<>> /\ charged = {} /\ served = <<>> /\ answered = {} /\ broken = {} /\ running = {}
+    /\ held = <<>> /\ charged = {} /\ served = <<>> /\ jammed = FALSE /\ answered = {} /\ broken = {} /\ running = {}
     /\ awake = 1 /\ counted = 1
 
 -----------------------------------------------------------------------------
@@ -107,20 +111,31 @@ Chosen(queue, slots, log) ==
 
 Cap(machines) == Slots * machines + IF KeepsCap \/ machines = 1 THEN 0 ELSE 1
 
-RECURSIVE Filled(_, _, _, _, _)
-Filled(s, queue, slots, log, machines) ==
-    IF Cardinality(slots) >= Cap(machines) \/ queue = <<>>
-    THEN [state |-> s, held |-> queue, charged |-> slots, served |-> log]
-    ELSE LET n == Chosen(queue, slots, log)
-         IN  Filled([c \in Calls |-> IF s[c] = "waiting" /\ Action(c) = Action(n) THEN "ready" ELSE s[c]],
+Max(a, b) == IF a > b THEN a ELSE b
+
+\* The even share: of the cap, for each tenant that waits or has a slot.
+Even(queue, slots, machines) ==
+    Max(1, Cap(machines) \div Max(1, Cardinality({Tenant(c) : c \in Waiting(queue) \cup slots})))
+Below(t, queue, slots, machines) == Has(slots, t) < Even(queue, slots, machines)
+
+RECURSIVE Filled(_, _, _, _, _, _)
+Filled(s, queue, slots, log, machines, late) ==
+    LET free == Cardinality(slots) < Cap(machines)
+        still == late /\ ~free
+        n == Chosen(queue, slots, log)
+    IN  IF queue = <<>> \/ ~(free \/ (still /\ Below(Tenant(n), queue, slots, machines)))
+        THEN [state |-> s, held |-> queue, charged |-> slots, served |-> log, jammed |-> still]
+        ELSE Filled([c \in Calls |-> IF s[c] = "waiting" /\ Action(c) = Action(n) THEN "ready" ELSE s[c]],
                     SelectSeq(queue, LAMBDA c : Action(c) # Action(n)),
-                    slots \cup {n}, Logged(log, Tenant(n)), machines)
+                    slots \cup {n}, Logged(log, Tenant(n)), machines, still)
+
+Fill(s, queue, slots, machines, late) ==
+    LET filled == Filled(s, queue, slots, served, machines, late)
+    IN  state' = filled.state /\ held' = filled.held /\ charged' = filled.charged
+        /\ served' = filled.served /\ jammed' = filled.jammed
 
 \* Fills the free slots. The calls that wait for the same action go along for nothing.
-Dispatch(s, queue, slots, machines) ==
-    LET filled == Filled(s, queue, slots, served, machines)
-    IN  state' = filled.state /\ held' = filled.held /\ charged' = filled.charged
-        /\ served' = filled.served
+Dispatch(s, queue, slots, machines) == Fill(s, queue, slots, machines, jammed)
 
 \* admit.go: leave. The call is in the state `to` afterwards.
 Leave(c, to) ==
@@ -139,7 +154,7 @@ Arrive(c) ==
     /\ state[c] \in {"away", "asks"}
     /\ LET s == [state EXCEPT ![c] = "ready"]
        IN  IF Mates(s, c) # {}
-           THEN state' = s /\ UNCHANGED <<held, charged, served>>
+           THEN state' = s /\ UNCHANGED <<held, charged, served, jammed>>
            ELSE Dispatch([state EXCEPT ![c] = "waiting"], Append(held, c), charged, counted)
     /\ broken' = broken \ {c}
     /\ UNCHANGED <<answered, buildfarm>>
@@ -150,7 +165,7 @@ Resume(c) ==
     /\ LET s == [state EXCEPT ![c] = "resumed"]
        IN  state' = s /\ charged' = IF Mates(s, c) = {} THEN charged \cup {c} ELSE charged
     /\ broken' = broken \ {c}
-    /\ UNCHANGED <<held, served, answered, buildfarm>>
+    /\ UNCHANGED <<held, served, jammed, answered, buildfarm>>
 
 \* The client leaves, or its connection breaks, at any moment.
 Break(c) ==
@@ -167,7 +182,16 @@ Forward(c) ==
     /\ state[c] = "ready"
     /\ state' = [state EXCEPT ![c] = "forwarded"]
     /\ running' = running \cup {Action(c)}
-    /\ UNCHANGED <<held, charged, served, answered, broken, awake, counted>>
+    /\ UNCHANGED <<held, charged, served, jammed, answered, broken, awake, counted>>
+
+\* A call has waited too long, and its tenant has less than its share. Any wait may be too long. The code looks
+\* at the time in every dispatch, which is this step right after another.
+Overdue ==
+    /\ GivesShare /\ ~jammed
+    /\ \E c \in Waiting(held) : Below(Tenant(c), held, charged, counted)
+    /\ Cardinality(charged) >= Cap(counted)
+    /\ Fill(state, held, charged, counted, TRUE)
+    /\ UNCHANGED <<answered, broken, buildfarm>>
 
 \* An action ends, and all calls that wait for it are answered.
 Finish(a) ==
@@ -175,7 +199,7 @@ Finish(a) ==
     /\ running' = running \ {a}
     /\ answered' = answered \cup {c \in Calls : Action(c) = a /\ state[c] \in {"forwarded", "resumed"}}
     /\ broken' = {c \in broken : Action(c) # a}
-    /\ UNCHANGED <<state, held, charged, served, awake, counted>>
+    /\ UNCHANGED <<state, held, charged, served, jammed, awake, counted>>
 
 End(c) ==
     /\ c \in answered
@@ -188,13 +212,13 @@ Wake ==
     /\ awake < 1 + Executors
     /\ (held # <<>> /\ CountsHeld) \/ Cardinality(running) > Slots * awake
     /\ awake' = awake + 1
-    /\ UNCHANGED <<state, held, charged, served, answered, broken, running, counted>>
+    /\ UNCHANGED <<state, held, charged, served, jammed, answered, broken, running, counted>>
 
 \* An executor with nothing to do stops, at any time: how long it waits first isn't modeled.
 Stop ==
     /\ awake > 1 /\ Cardinality(running) <= Slots * (awake - 1)
     /\ awake' = awake - 1
-    /\ UNCHANGED <<state, held, charged, served, answered, broken, running, counted>>
+    /\ UNCHANGED <<state, held, charged, served, jammed, answered, broken, running, counted>>
 
 \* admit.go: setMachines.
 Count ==
@@ -203,15 +227,18 @@ Count ==
     /\ UNCHANGED <<answered, broken, running, awake>>
 
 Next ==
-    \/ Wake \/ Stop \/ Count
+    \/ Wake \/ Stop \/ Count \/ Overdue
     \/ \E a \in Actions : Finish(a)
     \/ \E c \in Calls : Arrive(c) \/ Resume(c) \/ Break(c) \/ Forward(c) \/ End(c)
+
+\* The proxy goes on. Actions need not end, clients need not take their answers, and no executor need wake.
+NothingEnds == Init /\ [][Next]_vars /\ WF_vars(Count) /\ WF_vars(Overdue)
 
 \* Every action ends, and the proxy and the scaler go on. Of the clients only one is sure of anything: one
 \* that broke off while it was held asks again.
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(Wake) /\ WF_vars(Count)
+    /\ WF_vars(Wake) /\ WF_vars(Count) /\ WF_vars(Overdue)
     /\ \A a \in Actions : WF_vars(Finish(a))
     /\ \A c \in Calls : WF_vars(Forward(c)) /\ WF_vars(End(c)) /\ WF_vars(state[c] = "asks" /\ Arrive(c))
 
@@ -225,11 +252,23 @@ OneSlotEach ==
     /\ charged \subseteq InFlight(state)
     /\ \A c \in InFlight(state) : Cardinality(charged \cap ({c} \cup Mates(state, c))) = 1
 
-\* No Execute call is let through above the cap. The cap falls under what is forwarded when an executor
-\* stops, and WaitExecution is let through always.
+\* Above the cap an Execute call is let through only when its tenant has no more than its even share with it.
+\* The cap falls under what is forwarded when an executor stops, and WaitExecution is let through always.
 IsResume == \E c \in Calls : state[c] = "away" /\ state'[c] = "resumed"
 CapKept ==
-    [][Cardinality(charged') > Cardinality(charged) => Cardinality(charged') <= Slots * counted' \/ IsResume]_vars
+    [][Cardinality(charged') > Cardinality(charged) =>
+        \/ Cardinality(charged') <= Slots * counted'
+        \/ IsResume
+        \/ \A c \in charged' \ charged : Has(charged', Tenant(c)) <= Even(held', charged', counted')]_vars
+
+\* While the slots are jammed, nobody waits with less than its share: what a tenant lacks it gets at once.
+ShareAtOnce == jammed => \A c \in Waiting(held) : ~Below(Tenant(c), held, charged, counted)
+
+\* Nobody waits for ever with less than its share, even if no other call ever ends (NothingEnds).
+ShareServed ==
+    \A t \in Tenants :
+        LET lacks == (\E c \in Waiting(held) : Tenant(c) = t) /\ Below(t, held, charged, counted)
+        IN  lacks ~> ~lacks
 
 \* A free slot goes to the tenant with the fewest. One step can fill several, so this asks that nobody who
 \* got one is more than one ahead of somebody who still waits.
@@ -260,9 +299,11 @@ HeldWakes == Executors > 0 => (held # <<>> ~> held = <<>> \/ awake > 1)
 \* What the code does not keep. Configs show how.
 
 \* NobodyWaitsForEver: calls for an action that is forwarded already go along without waiting, and take over
-\* its slot from one another. If they never stop coming, that slot is never free.
+\* its slot from one another. If they never stop coming, that slot is never free. Since ShareServed, only their
+\* own tenant's other calls wait for it.
 
-\* A WaitExecution after a broken connection comes on top of the call that got the slot meanwhile.
+\* A WaitExecution after a broken connection comes on top of the call that got the slot meanwhile,
+\* and so does a tenant's share.
 CapAlways == [][Cardinality(charged') > Cardinality(charged) => Cardinality(charged') <= Slots * counted']_vars
 
 \* Two calls for one action, and one comes back by its operation's name: the action takes two slots.
