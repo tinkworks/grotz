@@ -108,6 +108,9 @@ jobs:
       - name: Two tenants, each with its own results
         run: test/tenants.sh grotz
         timeout-minutes: 10
+      - name: A tenant over its storage limit
+        run: test/limits.sh grotz
+        timeout-minutes: 10
       - name: Two tenants share the machine's slots
         run: test/fair.sh grotz
         timeout-minutes: 10

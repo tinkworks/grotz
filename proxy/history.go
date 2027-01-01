@@ -58,6 +58,7 @@ type record struct {
 	Worker      string    `json:"worker,omitempty"`
 	ExecMillis  *int64    `json:"exec_ms,omitempty"`
 	HeldMillis  *int64    `json:"held_ms,omitempty"`
+	OverLimit   string    `json:"over_limit,omitempty"`
 	requestMetadata
 }
 
@@ -238,6 +239,7 @@ type recorder struct {
 	stop    chan struct{}
 	done    chan struct{}
 	closing sync.Once
+	limits  *usage // marks the calls of a tenant that is over one
 }
 
 func newRecorder(out io.WriteCloser) *recorder {
@@ -270,6 +272,7 @@ func (rec *recorder) serve(next http.Handler, w http.ResponseWriter, r *http.Req
 			Millis:          time.Since(start).Milliseconds(),
 			BytesOut:        out.n,
 			Client:          cleanClient(lastValue(r.Header, clientHeader)),
+			OverLimit:       rec.limits.sideOf(tenantOf(r.Context())),
 			requestMetadata: decodeMetadata(r.Header.Get(metadataHeader)),
 		}
 		if sniff != nil {
@@ -365,7 +368,8 @@ const schema = `create table if not exists calls (
   tenant text,
   worker text,
   exec_ms bigint,
-  held_ms bigint
+  held_ms bigint,
+  over_limit text
 )`
 
 // The table may be older than the columns: create table if not exists leaves it as it is.
@@ -378,6 +382,8 @@ const schemaTenant = `alter table calls add column if not exists tenant text,
   add column if not exists worker text, add column if not exists exec_ms bigint,
   add column if not exists held_ms bigint`
 
+const schemaLimit = `alter table calls add column if not exists over_limit text`
+
 var schemaIndexes = []string{
 	`create index if not exists calls_invocation on calls (invocation)`,
 	`create index if not exists calls_at on calls (at)`,
@@ -385,10 +391,10 @@ var schemaIndexes = []string{
 
 const insert = `insert into calls (at, method, status, millis, bytes_in, bytes_out, tool, tool_version,
   action_id, invocation, correlated, mnemonic, target, configuration, client, queue_ms,
-  tenant, worker, exec_ms, held_ms)
+  tenant, worker, exec_ms, held_ms, over_limit)
 select at, method, status, millis, bytes_in, bytes_out, tool, tool_version,
   action_id, invocation, correlated, mnemonic, target, configuration, client, queue_ms,
-  tenant, worker, exec_ms, held_ms
+  tenant, worker, exec_ms, held_ms, over_limit
 from json_populate_recordset(null::calls, $1::json)`
 
 // neon runs one query at a time through Neon's SQL over HTTP, the way its serverless driver does.
@@ -504,7 +510,7 @@ func (b *batcher) createTable() error {
 	if b.ready {
 		return nil
 	}
-	for _, q := range append([]string{schema, schemaClient, schemaQueue, schemaTenant}, schemaIndexes...) {
+	for _, q := range append([]string{schema, schemaClient, schemaQueue, schemaTenant, schemaLimit}, schemaIndexes...) {
 		if err := b.db.query(q); err != nil {
 			return err
 		}
