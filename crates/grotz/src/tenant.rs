@@ -32,7 +32,12 @@ fn read_app(settings: &Settings, dry: bool) -> Result<Secret> {
             eprintln!("# dry run: no {file}, so the app name is a stand-in");
             "grotz-0123456789ab".to_owned()
         }
-        None => return Err(Error::new(format!("no app name in {file}"))),
+        None => {
+            return Err(Error::new(format!(
+                "no app name in {file}: write the name of the Fly app that runs grotz there ('fly apps list' has it), as the README \
+                 does under \"One for each tenant\""
+            )));
+        }
     };
     let app = app_name(&name).ok_or_else(|| Error::new(format!("{file} does not hold an app name")))?;
     pool::refuse_executors(settings, [&app])?;
@@ -149,7 +154,17 @@ pub(crate) fn change(settings: &Settings, dry: bool, change: Change, tenant: &Te
         }
     }
     match plan.generation {
-        Some(generation) => report(dry, &app, root.as_ref(), tenant, generation),
+        Some(generation) => {
+            report(dry, &app, root.as_ref(), tenant, generation)?;
+            if change == Change::Add {
+                // Not among the lines for user.bazelrc, which a pipe may take.
+                eprintln!(
+                    "grotz: each action must name the tenant too: exec_properties = {{\"grotz-tenant\": \"{tenant}\"}} in the project's execution \
+                     platform (README, \"A key for each repository\")"
+                );
+            }
+            Ok(())
+        }
         None if dry => Ok(()),
         None => say(&format!("grotz: {tenant} is revoked\n")),
     }

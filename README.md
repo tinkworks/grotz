@@ -198,6 +198,8 @@ tenant. What one tenant can see of another's is under "What is and isn't isolate
 
 ```bash
 cargo install --locked --path crates/grotz     # again after an update of the copy
+# once: the app's name, $app under "Set up"
+(umask 077; mkdir -p ~/.config/grotz; printf '%s\n' "$app" > ~/.config/grotz/app)
 
 grotz tenant init-root                    # once: makes the root and sets GROTZ_ROOT on the app
 grotz tenant add owner/repo               # prints the key and the lines for user.bazelrc
