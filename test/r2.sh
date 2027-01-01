@@ -1,6 +1,6 @@
 #!/bin/bash
-# The second tier of the cache, in a bucket (#67): a build fills it, and after the machine and its volume are
-# lost the next build reads from it. A bucket that hangs, loses a blob or gives wrong bytes, and the death
+# The second tier of the cache, in a bucket: a build fills it with files (#67) and results (#94), and after the
+# machine and its volume are lost the next build is all hits. No result gets to another image or tenant. A bucket that hangs, loses a blob or gives wrong bytes, and the death
 # of each process of the tier, cost time and no build. Needs Docker and bazelisk (as `bazel`).
 #
 #   test/r2.sh IMAGE [amd64|arm64]
@@ -19,7 +19,8 @@ cd "$(dirname "$0")/project"
 GROTZ_KEY=$(openssl rand -hex 32)
 R2_ACCESS_KEY_ID=test$(openssl rand -hex 8)
 R2_SECRET_ACCESS_KEY=$(openssl rand -hex 32)
-export GROTZ_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+GROTZ_ROOT=$(openssl rand -hex 32)
+export GROTZ_KEY GROTZ_ROOT R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
 export R2_ENDPOINT=http://$wire:7070 R2_BUCKET=blobs
 tmp=$(mktemp -d)
 log=$tmp/log
@@ -65,10 +66,18 @@ remote() {
 metrics() { curl -fsS --max-time 10 -H "x-grotz-key: $GROTZ_KEY" http://localhost:8083/metrics/store; }
 # metric NAME: its value, a name with its labels.
 metric() { metrics | awk -v name="$1" '$1 == name { print $2 }'; }
-# copied: everything is in the bucket.
+# restored: how many results came back from the bucket, as the proxy counts them.
+restored() {
+  curl -fsS --max-time 10 -H "x-grotz-key: $GROTZ_KEY" http://localhost:8083/metrics/proxy |
+    awk '$1 == "grotz_results_restored_total" { print $2 }'
+}
+# ran: how many actions of the last build ran, by Bazel's own count ("12 processes: 3 remote cache hit, 9 remote.").
+ran() { sed -n 's/^INFO: .* process.*[ :]\([0-9][0-9]*\) remote[,.].*/\1/p' "$log" | tail -1 | grep . || echo 0; }
+# copied: everything is in the bucket, the results too.
 copied() {
   for _ in {1..240}; do
-    if [[ $(metric grotz_store_upload_queue) == 0 && $(metric grotz_store_breaker_open) == 0 ]]; then return; fi
+    if [[ $(metric grotz_store_upload_queue) == 0 && $(metric grotz_store_breaker_open) == 0 &&
+      $(metric grotz_store_results_waiting) == 0 ]]; then return; fi
     sleep 0.5
   done
   fail "$1: the files were not copied"
@@ -168,6 +177,15 @@ socket delegate || fail "the delegate can't reach the store"
 for user in buildfarm action keycheck redis history; do
   if socket "$user"; then fail "$user can reach the store"; fi
 done
+# The other socket, for results: 404 from a store that answers, and 000 from none.
+results_socket() {
+  docker exec "$name" setpriv --reuid "$1" --regid "$1" --clear-groups curl -s --max-time 5 -o /dev/null \
+    -w '%{http_code}' --unix-socket /run/grotz-results/socket http://store/metrics || true
+}
+[[ $(results_socket keycheck) == 404 ]] || fail "the proxy can't reach the store's results"
+for user in buildfarm action delegate redis history; do
+  [[ $(results_socket "$user") == 000 ]] || fail "$user can reach the store's results"
+done
 echo "ok: the key and the socket are kept apart"
 
 files 1 2 9
@@ -177,19 +195,41 @@ remote build //r2:use1 //r2:use2 //r2:use9 || fail "the first build of files"
 copied "the first build"
 [[ $(metric 'grotz_store_uploads_total{result="ok"}') -gt 20 ]] || fail "hardly anything was copied"
 [[ $(metric 'grotz_store_uploads_total{result="corrupt"}') == 0 ]] || fail "files that change while they are copied"
+# The list of results was empty, so a miss was known without a question to the bucket.
+[[ $(metric 'grotz_store_results_asked_total{answer="unlisted"}') -gt 10 && $(metric 'grotz_store_results_asked_total{answer="miss"}') -lt 5 ]] ||
+  fail "the bucket was asked for results that it doesn't have"
 for n in 1 2 9; do
   in_bucket "test -s /bucket/blobs/cas/$(sha "r2/in$n")-$((n * 1000000))" || fail "in$n isn't in the bucket"
 done
 echo "ok: a build fills the bucket"
 
 docker kill "$name" > /dev/null
-# Before the next build asks, one blob is lost, and one has changed.
+start "${with_bucket[@]}"
+remote clean
+remote test //... || fail "a build after the loss of the volume"
+[[ $(ran) == 0 ]] || fail "after the loss of the volume $(ran) actions ran again"
+remote build //r2:use1 //r2:use2 //r2:use9 || fail "a build of files after the loss of the volume"
+[[ $(ran) == 0 ]] || fail "after the loss of the volume $(ran) actions with files ran again"
+[[ $(restored) -gt 10 ]] || fail "only $(restored) results came from the bucket"
+echo "ok: after the loss of the volume the same build is all hits, $(restored) results from the bucket"
+
+# Another image, as far as its name for results goes.
+echo another > "$tmp/image-id"
+chmod 644 "$tmp/image-id"
+start "${with_bucket[@]}" --volume "$tmp/image-id:/etc/image-id:ro"
+remote clean
+remote build //r2:use1 || fail "a build with another image"
+[[ $(ran) == 1 && $(restored) == 0 ]] || fail "another image got a result: $(ran) actions ran"
+echo "ok: another image gets no result"
+
+docker kill "$name" > /dev/null
+# Before the next build asks, one blob is lost, and one has changed. Its actions run, or nothing would read them.
 in_bucket "rm /bucket/blobs/cas/$(sha r2/in1)-1000000 &&
   printf x | dd of=/bucket/blobs/cas/$(sha r2/in2)-2000000 bs=1 seek=1999999 conv=notrunc 2> /dev/null"
 start "${with_bucket[@]}"
 remote clean
-remote test //... || fail "a build after the loss of the volume"
-remote build //r2:use1 //r2:use2 //r2:use9 || fail "a build of files after the loss of the volume"
+remote test --noremote_accept_cached //... || fail "a build after the loss of the volume, without results"
+remote build --noremote_accept_cached //r2:use1 //r2:use2 //r2:use9 || fail "a build of files after the loss of the volume"
 [[ $(metric 'grotz_store_reads_total{result="hit"}') -gt 10 ]] || fail "hardly anything came from the bucket"
 [[ $(metric 'grotz_store_reads_total{result="corrupt"}') -ge 1 ]] || fail "the changed blob wasn't noticed"
 copied "after the loss of the volume"
@@ -318,7 +358,7 @@ bazel --output_base="$tmp/gates" --bazelrc="$tmp/rc" build --config="$arch" --re
 gating=$!
 waits //r2:gate
 remote clean
-remote build //r2:use3 &
+remote build --noremote_accept_cached //r2:use3 & # it can have a result in the bucket
 building=$!
 waits //r2:use3
 in3=$(sha r2/in3)
@@ -337,4 +377,44 @@ copied "after that"
 docker stop -t 120 "$name" > /dev/null
 [[ $(docker inspect --format '{{.State.ExitCode}}' "$name") == 0 ]] || fail "it didn't stop in time"
 [[ $(logged 'store: stopped') -gt 0 ]] || fail "the store didn't end in order"
+
+# Two tenants, each with its own platform (BUILD.bazel).
+tenant_key() { printf 'grotz-key/v1/test/%s' "$1" | openssl dgst -sha256 -hmac "$GROTZ_ROOT" | sed 's/.* //'; }
+# tenant NAME COMMAND...: bazel as that tenant.
+tenant() {
+  printf 'common --remote_header=x-grotz-key=%s --remote_header=x-grotz-tenant=test/%s\n' "$(tenant_key "$1")" "$1" > "$tmp/tenant-rc"
+  bazel --bazelrc="$tmp/tenant-rc" "$2" --config="$arch" --config="tenant-$1-$arch" \
+    --remote_executor=grpc://localhost:8083 "${@:3}" > "$log" 2>&1
+}
+start "${with_bucket[@]}" --env GROTZ_ROOT
+tenant one clean
+tenant one build //:greeting_test || fail "a tenant's build"
+[[ $(ran) -gt 0 ]] || fail "a tenant got the shared key's results"
+copied "a tenant's build"
+start "${with_bucket[@]}" --env GROTZ_ROOT
+tenant two clean
+tenant two build //:greeting_test || fail "the other tenant's build"
+[[ $(ran) -gt 0 && $(restored) == 0 ]] || fail "a tenant got $(restored) results from the bucket that aren't its own"
+# The same by hand, for an action of the first tenant's: GetActionResult with its digest.
+result=$(in_bucket 'cd /bucket/blobs/ac/*/test/one && ls' | head -1)
+hash=${result%-*} size=${result#*-}
+# lookup HEADERS...: the gRPC status.
+lookup() {
+  local varint digest
+  if ((size < 128)); then varint=$(printf '\\x%02x' "$size"); else varint=$(printf '\\x%02x\\x%02x' $((size & 127 | 128)) $((size >> 7))); fi
+  digest="\\x0a\\x40$hash\\x10$varint"
+  local length=$((67 + (size < 128 ? 1 : 2)))
+  printf '%b' "\\0\\0\\0\\0$(printf '\\x%02x' $((length + 2)))\\x12$(printf '\\x%02x' "$length")$digest" |
+    curl -sS --max-time 20 --http2-prior-knowledge -o /dev/null -D - -X POST --data-binary @- \
+      -H 'content-type: application/grpc' -H 'te: trailers' "$@" \
+      http://localhost:8083/build.bazel.remote.execution.v2.ActionCache/GetActionResult |
+    tr -d '\r' | sed -n 's/^grpc-status: //p'
+}
+[[ $(lookup -H "x-grotz-tenant: test/two" -H "x-grotz-key: $(tenant_key two)") == 5 ]] || fail "a tenant got another's result"
+[[ $(lookup -H "x-grotz-key: $GROTZ_KEY") == 5 ]] || fail "the shared key got a tenant's result"
+[[ $(lookup -H "x-grotz-tenant: test/one" -H "x-grotz-key: $(tenant_key one)") == 0 ]] || fail "a tenant didn't get its own result"
+tenant one clean
+tenant one build //:greeting_test || fail "a tenant's build after the loss of the volume"
+[[ $(ran) == 0 ]] || fail "$(ran) of a tenant's actions ran again"
+echo "ok: a tenant gets its own results from the bucket and nobody else's"
 echo "PASSED"
