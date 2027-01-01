@@ -44,6 +44,9 @@ const (
 	leaseAgain = 30 * time.Second
 	// An executor on another image than this machine isn't asked again for this long.
 	refusedFor = 5 * time.Minute
+	// Set on an executor whose MAIN_HOST is one machine and not the app: then another machine of the app, with
+	// another image, may ask it while it works for its own (drain.go).
+	oneMainEnv = "MAIN_IS_ONE_MACHINE"
 	// unknown is the length of a queue that can't be read.
 	unknown = -1
 	// How often the queue and an executor's worker are read.
@@ -437,6 +440,8 @@ func (c *idleClock) over(now time.Time) (time.Duration, bool) {
 // awakeHandler answers wake requests that have the key. One from a main machine with another image gets
 // 409 and is sent to other: that machine was deployed without this one, and a result from here could be
 // wrong there (start-executor.sh only knows the image the main machine had when this one was deployed).
+// Without other, this executor works for one machine and goes on: a new machine asks while it still has
+// actions of the old one. Only its own machine's requests keep it awake.
 func awakeHandler(want [32]byte, image string, clock *idleClock, other chan<- struct{}) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
@@ -448,6 +453,9 @@ func awakeHandler(want [32]byte, image string, clock *idleClock, other chan<- st
 		}
 		if theirs := r.Header.Get(imageHeader); theirs != "" && theirs != image {
 			w.WriteHeader(http.StatusConflict)
+			if other == nil {
+				return
+			}
 			_ = http.NewResponseController(w).Flush() // the process ends next
 			select {
 			case other <- struct{}{}:
@@ -477,7 +485,10 @@ func awake() error {
 		return err
 	}
 	clock := &idleClock{last: time.Now(), wait: time.Duration(minutes) * time.Minute}
-	other := make(chan struct{}, 1)
+	var other chan struct{}
+	if os.Getenv(oneMainEnv) == "" {
+		other = make(chan struct{}, 1)
+	}
 	server := &http.Server{
 		Addr:              ":" + wakePort,
 		Handler:           awakeHandler(want, image, clock, other),

@@ -809,6 +809,9 @@ func (r *resumed) Close() error {
 //	POST /avoid?late          the same, because the store took too long
 //	GET /metrics              counters, in Prometheus's text format
 func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.serveSaved(w, r) {
+		return
+	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/missing":
 		body, err := io.ReadAll(r.Body)

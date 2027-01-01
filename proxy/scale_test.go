@@ -227,6 +227,25 @@ func TestWakeRequests(t *testing.T) {
 	}
 }
 
+// While one machine takes over from another, both ask this executor, which works for one of them.
+func TestAnExecutorOfOneMachineGoesOn(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	clock := &idleClock{last: time.Unix(0, 0), wait: idleDefault}
+	server := httptest.NewServer(awakeHandler(sha256.Sum256([]byte(key)), "blue", clock, nil))
+	defer server.Close()
+	for range 2 {
+		if err := wakeOne(server.Client(), server.URL+wakePath+"?idle=240", key, "green"); !errors.Is(err, errOtherImage) {
+			t.Fatalf("the other machine: %v", err)
+		}
+		if _, over := clock.over(time.Now()); !over {
+			t.Fatal("the other machine keeps it awake")
+		}
+	}
+	if err := wakeOne(server.Client(), server.URL+wakePath+"?idle=240", key, "blue"); err != nil {
+		t.Fatalf("its own machine, after that: %v", err)
+	}
+}
+
 func TestExecutorNames(t *testing.T) {
 	if got := executorNames(" a.flycast, ,b.flycast,"); !slices.Equal(got, []string{"a.flycast", "b.flycast"}) {
 		t.Fatalf("%v", got)
