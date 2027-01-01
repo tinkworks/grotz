@@ -91,14 +91,14 @@ jobs:
           else
             docker build --tag grotz .
           fi
-      - if: matrix.group == 'serving' && github.event_name == 'push' && steps.jars.outputs.cache-hit != 'true'
+      - if: matrix.group == 'serving' && steps.jars.outputs.cache-hit != 'true'
         run: |
           rm -rf "$JARS"
           mkdir -p "$JARS/out"
           docker build --target jars --tag jars .
           docker run --rm --entrypoint tar jars -C /out -c . | tar -x -C "$JARS/out"
           cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"
-      - if: matrix.group == 'serving' && github.event_name == 'push' && steps.jars.outputs.cache-hit != 'true'
+      - if: matrix.group == 'serving' && steps.jars.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.JARS }}
