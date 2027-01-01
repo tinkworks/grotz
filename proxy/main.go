@@ -295,6 +295,11 @@ func serve() error {
 	transport := newTransport()
 	// What a tenant may not do is refused before it waits for a slot.
 	forward := fair.handler(newBuildfarmProxy(buildfarmServer, transport))
+	// Inside the namespaces, so that it only sees what a tenant may do.
+	keeper := newResultKeeper(forward, transport, buildfarmServer)
+	if keeper != nil {
+		forward = keeper
+	}
 	if who.root != nil {
 		forward = &namespaces{next: forward, transport: transport, buildfarm: "http://" + buildfarmServer}
 	}
@@ -351,6 +356,7 @@ func serve() error {
 			fair.serveMetrics(w, r)
 			if r.Method == http.MethodGet {
 				limits.writeMetrics(w)
+				keeper.writeMetrics(w)
 			}
 			return
 		case "/records":

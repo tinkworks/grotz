@@ -349,8 +349,8 @@ needed all the same.
 The cache is one volume, and it starts empty after a crash or with an image that changes Buildfarm, its
 settings, the packages or the sandbox. With a [Cloudflare R2](https://developers.cloudflare.com/r2/) bucket
 behind it, every file that enters the cache is also copied there, and what the volume doesn't have is read
-from there. Results (the action cache) are not in the bucket: after such a start the actions run again, and
-only their inputs needn't be uploaded again.
+from there. The results of actions (the action cache) are there too, so after a crash, or on a new machine with
+the same image, the same build is all hits.
 
 It is off, and not even a process more runs, until four secrets are set: `R2_ENDPOINT`
 (`https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, of
@@ -370,8 +370,29 @@ file that the rule deletes before it is read; Bazel then has to upload it again.
 - `proxy store` runs outside the network namespace, as its own user, and is the only process with the
   bucket's key. It copies new files, 16 at once and at most 64 MB a second together.
 - `proxy delegate` runs inside it, without the key, and is Buildfarm's read-only storage behind the cache. Only
-  its user can reach the store's socket. It is started again when it ends. If the store ends, its blobs are
+  its user can reach the store's socket for files, and only `proxy serve` the one for results. It is started again when it ends. If the store ends, its blobs are
   missing until the next start.
+
+**Results.** When an action has run, or Bazel has uploaded a result, a copy goes to the bucket as
+`ac/<image>/<tenant>/<action>`. At the start grotz lists the names of this image's results. When Buildfarm has no
+result and the list has its name, grotz asks R2 once, for 300 ms at most, gives what it finds to Buildfarm and asks it
+again. Buildfarm looks for the files before it gives the result out.
+
+- A result is copied only when all its files are in the bucket, and counts there for no longer than the oldest
+  of them (`R2_EXPIRE_DAYS`). It waits for them up to 30 minutes. A stop waits 12 s for it, as for files.
+- Another image starts without results, as before: the compiler in `/usr/bin` may be another. Each tenant has its
+  own, and so does the shared key. An action that is marked as not to be cached isn't copied.
+- `GROTZ_ROOT` or not, the shared key keeps no result in the bucket for an action with the property `grotz-tenant`.
+- A result that Buildfarm still has isn't copied again. So with a lifecycle rule, one that is older than the rule is a
+  hit only until the disk is lost. Nor is one copied that a stop left waiting, or whose caller lost its
+  connection while the action ran.
+
+- Results of earlier images stay in the bucket if no lifecycle rule deletes them.
+
+A miss costs a build no time, but in the first moments after a start, while the list isn't whole. Without the list, each
+miss would wait for R2, and actions wait for one another: in a build of rust-build's `rb-core`, 37 deep, that was 4% of
+the time with an R2 that takes 40 ms, and 7% with 80 ms. Each action that runs costs one PUT more, and each start one
+for every 1000 results. After 5 lookups in a row that took too long there are none for 30 s.
 
 **R2 can cost hits and a little time, not builds.** A file counts as present only if R2 said so in the last 30
 s, and if it can arrive, at the speed seen lately, in the minute that the worker has for all inputs of an
@@ -405,7 +426,8 @@ $9 a month. `grotz_store_upload_size_bytes` counts them by size.
 
 The counters are at `/metrics/store`, with the key as for the others below: reads (`hit`, `miss`, `error`,
 `corrupt`), uploads, drops, the queue, bytes, how long calls take, and `grotz_store_breaker_open`, 1 while R2
-isn't asked.
+isn't asked. `grotz_store_results_asked_total` has the lookups of results, and `grotz_results_restored_total` in
+`/metrics/proxy` those that became a hit.
 
 Don't use Bazel's `--remote_cache_compression` with it: Buildfarm can't read a file compressed that is only in
 R2. The read fails, and for the next minute the file is missing, so that Bazel uploads it or makes it again.

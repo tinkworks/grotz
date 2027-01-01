@@ -1,6 +1,6 @@
 package main
 
-// A small client for S3's protocol, which Cloudflare R2 speaks: Put, Get, Head and Delete on one bucket,
+// A small client for S3's protocol, which Cloudflare R2 speaks: Put, Get, Head, Delete and List on one bucket,
 // signed with AWS Signature Version 4. It knows nothing of what is stored. It doesn't try again; its
 // callers do that, because only they know how long there is.
 
@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -159,6 +160,42 @@ func (b *s3Bucket) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// List returns the names that begin with prefix, at most 1000 of them, and what to ask the next part with: "" is
+// the first part, and after the last.
+func (b *s3Bucket) List(ctx context.Context, prefix, part string) (names []string, next string, err error) {
+	request, err := b.request(ctx, http.MethodGet, "")
+	if err != nil {
+		return nil, "", err
+	}
+	request.URL.Path, request.URL.RawPath = "/"+b.Bucket, ""
+	// Sorted by name, and escaped as the signature wants it.
+	request.URL.RawQuery = "list-type=2&prefix=" + escapeQuery(prefix)
+	if part != "" {
+		request.URL.RawQuery = "continuation-token=" + escapeQuery(part) + "&" + request.URL.RawQuery
+	}
+	response, err := b.do(request, emptySum)
+	if err != nil {
+		return nil, "", err
+	}
+	defer response.Body.Close()
+	var list struct {
+		XMLName     xml.Name `xml:"ListBucketResult"`
+		IsTruncated bool
+		Next        string `xml:"NextContinuationToken"`
+		Contents    []struct{ Key string }
+	}
+	if err := xml.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&list); err != nil {
+		return nil, "", fmt.Errorf("a list that can't be read: %w", b.redact(err))
+	}
+	if list.IsTruncated == (list.Next == "") {
+		return nil, "", errors.New("a list that doesn't say how it goes on")
+	}
+	for _, object := range list.Contents {
+		names = append(names, object.Key)
+	}
+	return names, list.Next, nil
+}
+
 func describe(response *http.Response) s3Object {
 	modified, _ := http.ParseTime(response.Header.Get("Last-Modified"))
 	return s3Object{Size: response.ContentLength, Modified: modified}
@@ -255,7 +292,7 @@ func (b *s3Bucket) sign(request *http.Request, payload string) {
 	signed := strings.Join(names, ";")
 
 	var canonical strings.Builder
-	canonical.WriteString(request.Method + "\n" + escapePath(request.URL.Path) + "\n\n") // no query
+	canonical.WriteString(request.Method + "\n" + escapePath(request.URL.Path) + "\n" + request.URL.RawQuery + "\n")
 	for _, name := range names {
 		canonical.WriteString(name + ":" + headers[name] + "\n")
 	}
@@ -286,3 +323,5 @@ func escapePath(path string) string {
 	}
 	return out.String()
 }
+
+func escapeQuery(value string) string { return strings.ReplaceAll(escapePath(value), "/", "%2F") }
