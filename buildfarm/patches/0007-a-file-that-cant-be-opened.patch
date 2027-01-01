@@ -8,10 +8,15 @@ A cached file that can't be opened (#126).
   an executor's read try again after a pause. UNKNOWN, INTERNAL and ABORTED would make the server ask the
   worker again at once, without an end, and UNAVAILABLE would make it drop the worker; an executor's read
   doesn't try RESOURCE_EXHAUSTED again.
+- A fetch (copyExternalInput) tries again after 0.1 to 1.6 s, about 3 s in all, and not at once. An input
+  whose read still ends with DEADLINE_EXCEEDED is a MISSING violation, as before this patch, and not an
+  INVALID one: Bazel then runs the action again.
 - A file that still can't be opened a minute after the first failure, with no success between, is deleted
-  and counts as missing, if nothing uses it and the worker has descriptors left. Otherwise it would be
-  reported as present, and no client would upload it again. While actions use it, it stays, and reads of
-  it fail. This is about opening: a file that opens and then fails to read stays too.
+  and counts as missing, if nothing uses it and the worker has descriptors left. Just before, under the
+  monitor, it is opened once more, and stays if that works. A failure counts for 10 minutes, and until the
+  file is stored again. Without this rule it would be reported as present, and no client would upload it
+  again. While actions use it, it stays, and reads of it fail. This is about opening: a file that opens
+  and then fails to read stays too.
 - A missing file of an entry that nothing uses: as before, the entry goes and the index is told, once.
 - A missing file of an entry in use: the read is "not found" and the index is told, once. The entry stays,
   marked as lost, until the actions that hold it have released it. Before, it was removed, unlinking it met
@@ -29,7 +34,7 @@ A cached file that can't be opened (#126).
 newInputRemovesNonExistentEntry used an entry with a reference; it now has none, which is what it tests.
 
 diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
-index 172634b..dc55264 100644
+index 172634b..716adc5 100644
 --- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
 +++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
 @@ -110,6 +110,7 @@ import java.net.URISyntaxException;
@@ -157,23 +162,33 @@ index 172634b..dc55264 100644
      }
      return entriesDereferenced;
    }
-@@ -1747,6 +1778,62 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -1747,6 +1778,74 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      // but we're only called in contexts where it doesn't exist...
    }
  
 +  /**
 +   * Deletes a file that could not be opened for a minute, if nothing uses it and there are
-+   * descriptors left. It would be reported as present, and so never be uploaded again.
++   * descriptors left. It would be reported as present, and so never be uploaded again. A failure
++   * counts for 10 minutes, and the file gets a last look: it can have been restored since.
 +   */
 +  @SuppressWarnings("PMD.CompareObjectsWithEquals")
 +  private synchronized boolean deleteUnreadable(Entry e, Path path) {
 +    Deadline unreadable = e.unreadable;
-+    if (unreadable == null) {
++    if (unreadable == null || unreadable.timeRemaining(MINUTES) <= -9) {
 +      e.unreadable = Deadline.after(1, MINUTES);
 +      return false;
 +    }
 +    if (!unreadable.isExpired() || e.referenceCount != 0 || storage.get(e.key) != e) {
 +      return false;
++    }
++    try (InputStream in = Files.newInputStream(path)) {
++      e.unreadable = null;
++      return false;
++    } catch (IOException openEx) {
++      // The probe below can get a descriptor that was freed after this.
++      if (String.valueOf(openEx.getMessage()).contains("Too many open files")) {
++        return false;
++      }
 +    }
 +    try (DirectoryStream<Path> descriptor = Files.newDirectoryStream(getRoot())) {
 +      return Files.deleteIfExists(path);
@@ -208,7 +223,9 @@ index 172634b..dc55264 100644
 +  /** References an entry that was there before its file was moved into place. */
 +  @GuardedBy("this")
 +  protected void referenceRestored(String key) throws IOException {
-+    storage.get(key).lost = false;
++    Entry e = storage.get(key);
++    e.lost = false;
++    e.unreadable = null;
 +    checkState(referenceIfExists(key), "storage conflict with key %s", key);
 +  }
 +
@@ -220,7 +237,7 @@ index 172634b..dc55264 100644
    protected String getDirectoryKey(Digest digest) {
      return digestFilename(digest) + "_dir";
    }
-@@ -2023,7 +2110,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2023,7 +2122,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
            } catch (IOException ioEx) {
              interrupted = causedByInterrupted(ioEx);
            }
@@ -231,7 +248,26 @@ index 172634b..dc55264 100644
          }
        }
        // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
-@@ -2505,10 +2594,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2349,7 +2450,17 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+ 
+   private void copyExternalInput(Digest digest, CancellableOutputStream out)
+       throws IOException, InterruptedException {
+-    Retrier retrier = new Retrier(Backoff.sequential(5), Retrier.DEFAULT_IS_RETRIABLE);
++    // About 3 s in all. This holds an input fetch, which has inputFetchDeadline (60 s), and a read
++    // that another worker fails has already waited for about 6 s in each try.
++    Retrier retrier =
++        new Retrier(
++            Backoff.exponential(
++                Duration.ofMillis(100),
++                Duration.ofSeconds(2),
++                /* multiplier= */ 2,
++                /* jitter= */ 0.1,
++                /* maxAttempts= */ 5),
++            Retrier.DEFAULT_IS_RETRIABLE);
+     log.log(Level.FINER, format("downloading %s", DigestUtil.toString(digest)));
+     try {
+       retrier.execute(
+@@ -2505,10 +2616,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      }
  
      if (!entryExists(e)) {
@@ -243,7 +279,7 @@ index 172634b..dc55264 100644
        return false;
      }
  
-@@ -2572,7 +2658,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2572,7 +2680,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      boolean interrupted = false;
      CacheFullException cacheFull = null;
      Iterable<ListenableFuture<Digest>> expiredDigestsFutures;
@@ -253,7 +289,7 @@ index 172634b..dc55264 100644
        if (referenceIfExists(key)) {
          return false;
        }
-@@ -2603,7 +2691,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2603,7 +2713,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                        }
                        FileEntryKey fileEntryKey = parseFileEntryKey(expiredKey, expiredEntry.size);
                        if (fileEntryKey != null
@@ -263,7 +299,7 @@ index 172634b..dc55264 100644
                          return immediateFuture(null);
                        }
                        expiredKeyCounter.inc();
-@@ -2633,6 +2722,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2633,6 +2744,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
          builder.add(digest);
        }
      }
@@ -273,7 +309,7 @@ index 172634b..dc55264 100644
      Set<Digest> expiredDigests = builder.build();
      if (!expiredDigests.isEmpty()) {
        onExpire.accept(expiredDigests);
-@@ -2800,6 +2892,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2800,6 +2914,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
          // of the same key deletes it, and the entry then inserted for a file that isn't there, or
          // the entry that was found could be gone before it is referenced.
          boolean inserted = false;
@@ -281,7 +317,7 @@ index 172634b..dc55264 100644
          try {
            synchronized (CASFileCache.this) {
              Path path = CASFileCache.this.getPath(actual, key);
-@@ -2809,7 +2902,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2809,7 +2924,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                fileStoreMover.move(writePath, path);
              }
              if (listed) {
@@ -291,7 +327,7 @@ index 172634b..dc55264 100644
              } else {
                checkState(
                    safeStorageInsertion(key, entry) == null, "storage conflict with key %s", key);
-@@ -2823,7 +2917,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2823,7 +2939,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
            }
          }
  
@@ -300,7 +336,7 @@ index 172634b..dc55264 100644
            log.log(Level.FINER, "lost the race to insert " + key);
          } else if (writeWinner.get()) {
            log.log(Level.FINER, "won the race to insert " + key);
-@@ -2847,6 +2941,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2847,6 +2963,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      final long size;
      int referenceCount;
      Deadline existsDeadline;
@@ -338,6 +374,24 @@ index 9f57d7c..9ceeb44 100644
          },
          service);
    }
+diff --git a/src/main/java/build/buildfarm/worker/ExecDirException.java b/src/main/java/build/buildfarm/worker/ExecDirException.java
+index 84f6544..9d1d760 100644
+--- a/src/main/java/build/buildfarm/worker/ExecDirException.java
++++ b/src/main/java/build/buildfarm/worker/ExecDirException.java
+@@ -65,7 +65,12 @@ public class ExecDirException extends IOException {
+       // reporting exceptions (e.g. an IOException from a rejected retry). Seek it in the cause
+       // chain rather than relying on the immediate type, so the violation is reported as MISSING
+       // rather than as an INVALID precondition failure.
+-      if (cause instanceof NoSuchFileException || hasBlobNotFoundCause(cause)) {
++      // So is a read that the worker with the blob could not serve in time (WorkerInstance): the
++      // client then tries again, and doesn't for INVALID.
++      if (cause instanceof NoSuchFileException
++          || hasBlobNotFoundCause(cause)
++          || io.grpc.Status.fromThrowable(cause).getCode()
++              == io.grpc.Status.Code.DEADLINE_EXCEEDED) {
+         violation
+             .setType(VIOLATION_TYPE_MISSING)
+             .setDescription(getDescription(path, isExecutable));
 diff --git a/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java b/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java
 index 2da4d8e..8efb08b 100644
 --- a/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java
@@ -372,7 +426,7 @@ index 2da4d8e..8efb08b 100644
                blobObserver.onError(t);
              }
 diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
-index b88c5aa..f71b509 100644
+index b88c5aa..8fb0b7c 100644
 --- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
 +++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
 @@ -1066,6 +1066,7 @@ class CASFileCacheTest {
@@ -383,7 +437,7 @@ index b88c5aa..f71b509 100644
      entry.before = entry;
      entry.after = entry;
      storage.put(nonexistentKey, entry);
-@@ -1722,6 +1723,319 @@ class CASFileCacheTest {
+@@ -1722,6 +1723,403 @@ class CASFileCacheTest {
      verify(onExpire, times(1)).accept(ImmutableList.of(blob.getDigest()));
    }
  
@@ -483,6 +537,88 @@ index b88c5aa..f71b509 100644
 +    }
 +  }
 +
++  // The file is back after the read that is to give it up, and before that has the lock.
++  @Test
++  public void aFileThatOpensAtTheLastLookStays() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("opens again");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Path path = putReferenced(content);
++    decrementReference(path);
++    Entry entry = storage.get(digest.getHash());
++    replaceWithALinkToItself(path);
++    entry.unreadable = Deadline.after(0, SECONDS);
++
++    Thread reader =
++        new Thread(
++            () -> {
++              try {
++                fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0).close();
++              } catch (IOException e) {
++                // only what it does to the cache matters
++              }
++            });
++    synchronized (fileCache) {
++      reader.start();
++      while (reader.getState() != Thread.State.BLOCKED) {
++        Thread.sleep(1);
++      }
++      Files.delete(path);
++      Files.write(path, content.toByteArray());
++    }
++    reader.join();
++
++    assertThat(Files.exists(path)).isTrue();
++    assertThat(storage.get(digest.getHash())).isSameInstanceAs(entry);
++    assertThat(entry.unreadable).isNull();
++    verifyNoInteractions(onExpire);
++  }
++
++  @Test
++  public void anOldFailureToOpenAFileStartsANewPeriod() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("failed long ago");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Path path = putReferenced(content);
++    decrementReference(path);
++    Entry entry = storage.get(digest.getHash());
++    replaceWithALinkToItself(path);
++    entry.unreadable = Deadline.after(-10, TimeUnit.MINUTES);
++
++    IOException e =
++        assertThrows(
++            IOException.class,
++            () -> fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0));
++
++    assertThat(e).isNotInstanceOf(NoSuchFileException.class);
++    assertThat(Files.isSymbolicLink(path)).isTrue();
++    assertThat(entry.unreadable.isExpired()).isFalse();
++  }
++
++  @Test
++  public void fetchWaitsForAWorkerThatCannotReadNow() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("can be read soon");
++    Digest digest = DIGEST_UTIL.compute(content);
++    long readable = System.nanoTime() + MILLISECONDS.toNanos(500);
++    blobs =
++        new AbstractMap<>() {
++          @Override
++          public ByteString get(Object requested) {
++            if (System.nanoTime() - readable < 0) {
++              throw Status.DEADLINE_EXCEEDED.asRuntimeException();
++            }
++            return content;
++          }
++
++          @Override
++          public Set<Map.Entry<Digest, ByteString>> entrySet() {
++            throw new UnsupportedOperationException();
++          }
++        };
++
++    Path path = fileCache.put(digest, /* isExecutable= */ false).path();
++
++    assertThat(Files.readAllBytes(path)).isEqualTo(content.toByteArray());
++  }
++
 +  @Test
 +  public void readOfALostFileInUseIsNotFoundAndKeepsTheReferences() throws Exception {
 +    ByteString content = ByteString.copyFromUtf8("lost in use");
@@ -505,7 +641,9 @@ index b88c5aa..f71b509 100644
 +        .containsExactly(DigestUtil.toDigest(digest));
 +
 +    // an upload stores it, and the index hears of it
++    storage.get(digest.getHash()).unreadable = Deadline.after(0, SECONDS);
 +    upload(content);
++    assertThat(storage.get(digest.getHash()).unreadable).isNull();
 +    assertThat(Files.exists(path)).isTrue();
 +    assertThat(fileCache.contains(digest, /* result= */ null)).isTrue();
 +    verify(onPut, times(2)).accept(digest);
@@ -793,6 +931,28 @@ index 49b1109..548bd9c 100644
    @Test
    public void completedDirectoryFetchCanBeRepeatedAfterRemoval() throws Exception {
      ByteString content = ByteString.copyFromUtf8("cached input");
+diff --git a/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java b/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
+index 117d778..51c9b99 100644
+--- a/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
++++ b/src/test/java/build/buildfarm/worker/ExecDirExceptionTest.java
+@@ -77,6 +77,17 @@ public class ExecDirExceptionTest {
+     assertThat(violation.getDescription()).contains("was not found in the CAS");
+   }
+ 
++  @Test
++  public void readThatCouldNotBeServedInTimeIsMissing() {
++    ViolationException e =
++        new ViolationException(
++            DIGEST,
++            Path.of("file"),
++            /* isExecutable= */ false,
++            new IOException(io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException()));
++    assertThat(e.getViolation().getType()).isEqualTo(VIOLATION_TYPE_MISSING);
++  }
++
+   @Test
+   public void unrelatedCauseIsInvalid() {
+     ViolationException e =
 diff --git a/src/test/java/build/buildfarm/worker/shard/BUILD b/src/test/java/build/buildfarm/worker/shard/BUILD
 index 1475a4b..278c5ce 100644
 --- a/src/test/java/build/buildfarm/worker/shard/BUILD
