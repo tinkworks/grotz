@@ -64,7 +64,7 @@ build() {
   cd "$work/project"
   exec bazel --nohome_rc --output_base="$work/base" build --config="$arch" --jobs=12 \
     --remote_executor="grpc://localhost:$port" --remote_header="x-grotz-key=$key" --spawn_strategy=remote \
-    "$@" "${steps[@]}"
+    --subcommands "$@" "${steps[@]}"
 }
 # ready COUNT: waits until the machine has been ready COUNT times.
 ready() {
@@ -92,6 +92,13 @@ for gap in "$@"; do
     echo "test/restart.sh: the build ended before the machine was stopped" >&2
     exit 1
   fi
+  # A long step begins once the first one before it is done, so there is something to lose.
+  begun=$(grep -oE '^SUBCOMMAND: # .*//:step[0-9]+ ' "$work/build.log" | sort -u | wc -l || true)
+  if ((begun != 12)); then
+    cat "$work/build.log" >&2
+    echo "test/restart.sh: only $begun of 12 long steps had begun" >&2
+    exit 1
+  fi
   from=$SECONDS
   docker stop --time 120 "$name" > /dev/null
   sleep "$gap"
@@ -113,8 +120,10 @@ for gap in "$@"; do
   fi
   if wait "$running"; then result=passed; else result=failed failed=1; fi
   running=
+  # Not "remote cache hit". Steps that ran twice count twice.
   ran=$(grep -E ' processes: ' "$work/build.log" | tail -1 || true)
-  if [[ $result == passed ]] && [[ $ran != *' remote'* || $ran =~ sandbox|local|worker ]]; then
+  remote=$(grep -oE '[0-9]+ remote[,.]' <<< "$ran" | grep -oE '[0-9]+' || echo 0)
+  if [[ $result == passed ]] && [[ $remote -lt 12 || $ran =~ sandbox|local|worker ]]; then
     cat "$work/build.log" >&2
     echo "test/restart.sh: not every step ran on the machine" >&2
     exit 1
