@@ -50,7 +50,8 @@ VARIABLES
     shown,    \* the markers in Fly's list of secrets, and whether GROTZ_REVOKED is in it
     runs,     \* what each running machine was started with
     doing,    \* each place's command: None, or how far it is
-    word,     \* how each place's last command ended: "none" yet, "done", "clash", or "unsure" for all else
+    word,     \* how each place's last command ended: "none" yet, "done", "unsure", or blaming another machine:
+              \* "clash" after the list was set, "changing" or "gone" before (see CheckBefore)
     worked,   \* generations whose key has worked
     dead,     \* those that `remove` or `rotate-key` has reported as not working any more
     told,     \* the generation that was last reported as working, or None once a command says that it changes that
@@ -177,10 +178,15 @@ Listed(now) ==
     \/ shown' = [marks |-> now, set |-> app' # None]
     \/ Lags /\ UNCHANGED shown
 
+\* plan.rs: unexpected. Markers that came or went since the command began.
+Unexpected(p, now) == ((now \ doing[p].old) \cup (doing[p].old \ now)) \ doing[p].late
+
+\* The tool says "another machine is changing the app's list" either way: "changing" if a marker came, "gone" if one
+\* only went.
 CheckBefore(p) ==
     /\ At(p, "before")
-    /\ IF shown.marks \ doing[p].late = doing[p].old THEN Go(p, IF Has("setfirst") THEN "set" ELSE "unset") /\ UNCHANGED word
-                                     ELSE Halt(p, "unsure")
+    /\ IF Unexpected(p, shown.marks) = {} THEN Go(p, IF Has("setfirst") THEN "set" ELSE "unset") /\ UNCHANGED word
+       ELSE Halt(p, IF Unexpected(p, shown.marks) \cap shown.marks # {} THEN "changing" ELSE "gone")
     /\ UNCHANGED <<list, app, marks, shown, runs, ghosts, commands, faults>>
 
 Put(p) ==
@@ -342,9 +348,15 @@ KeyKept == told # None /\ sure => Works(told)
 EveryKeyKept == told # None => Works(told)
 
 \* Two commands at once can undo what one of them reported. But then the last word of some machine isn't success.
-SomebodyKnows == (DeadStaysDead /\ KeyKept) \/ \E p \in Places : word[p] \in {"clash", "unsure"}
+SomebodyKnows == (DeadStaysDead /\ KeyKept) \/ \E p \in Places : word[p] \notin {"none", "done"}
 
-\* A file knows every marker that the app has. With one machine, a command is then never refused for what another did.
+\* With one machine, no command stops because "another machine" changed the list.
+NotBlamed == \A p \in Places : word[p] \notin {"clash", "changing", "gone"}
+
+\* While Fly's list is behind, that can be said, but only for a marker that is gone: its own are never a stranger's.
+NoStranger == \A p \in Places : word[p] \notin {"clash", "changing"}
+
+\* A file knows every marker that the app has. With one machine, it is then never taken for an older copy.
 OwnMarkers == \A p \in Places : list[p].there => marks \subseteq Known(list[p])
 \* (For a file that isn't lost: with an old list of Fly's, a new one can be begun.)
 FileStays == \A p \in Places : list[p].there => list'[p].there

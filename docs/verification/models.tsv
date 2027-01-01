@@ -21,6 +21,7 @@ TenantKeys.tla	TenantKeys.one.cfg	pass	one machine is never told that another ch
 TenantKeys.tla	TenantKeys.lag-unsaid.cfg	invariant SomebodyKnows	known limit: `add` trusts an old list, and nobody is told
 TenantKeys.tla	TenantKeys.lag.cfg	pass	what holds though Fly's list is behind
 TenantKeys.tla	TenantKeys.lag-one.cfg	pass	the same on one machine
+TenantKeys.tla	TenantKeys.lag-gone.cfg	invariant NotBlamed	known flaw: another machine is blamed for a marker that is gone (#108, 10)
 TenantKeys.tla	TenantKeys.lag-key.cfg	invariant KeyKept	known limit: `add` reports a key while Fly's list is behind
 TenantKeys.tla	TenantKeys.merged-halfway.cfg	invariant EveryKeyKept	known limit: a stopped change in a merged file is finished unnamed
 TenantKeys.tla	TenantKeys.undone.cfg	invariant DeadStaysDead	known limit: two commands at a time
