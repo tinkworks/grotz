@@ -85,11 +85,24 @@ fn the_root_is_made_once_and_kept() {
 }
 
 #[test]
+fn without_the_apps_name_it_says_where_that_goes() {
+    let fly = Fly::new("tenant-no-app");
+    let home = fly.home("home");
+    let why = "write the name of the Fly app that runs grotz there ('fly apps list' has it)";
+    home.write("app", "\n");
+    assert_eq!(home.fails("tenant init-root", &[], why).log, "");
+    fs::remove_file(home.config("app")).unwrap();
+    assert_eq!(home.fails("tenant init-root", &[], why).log, "");
+    assert!(!home.config("root").exists());
+}
+
+#[test]
 fn a_tenant_from_its_first_key_to_its_third() {
     let fly = Fly::new("tenant-life");
     let home = ready(&fly, "home");
     let ran = home.ok("tenant add o/repo");
     assert_eq!(ran.out, lines(&home, "o/repo", 0));
+    assert!(ran.err.contains(r#"exec_properties = {"grotz-tenant": "o/repo"}"#), "{ran}");
     // It only looks whether the app has a list that is missing here.
     assert_eq!(ran.log, "secrets list --app grotz-main --json\n");
     assert_eq!((home.ok("tenant show o/repo").out, home.ok("tenant add o/repo").out), (ran.out.clone(), ran.out));
