@@ -88,9 +88,12 @@ fn the_root_is_made_once_and_kept() {
 fn without_the_apps_name_it_says_where_that_goes() {
     let fly = Fly::new("tenant-no-app");
     let home = fly.home("home");
+    let why = "write the name of the Fly app that runs grotz there ('fly apps list' has it)";
+    home.write("app", "\n");
+    assert_eq!(home.fails("tenant init-root", &[], why).log, "");
     fs::remove_file(home.config("app")).unwrap();
-    let ran = home.fails("tenant init-root", &[], "write the name of the Fly app that runs grotz there ('fly apps list' has it)");
-    assert!(ran.log.is_empty() && !home.config("root").exists(), "{ran}");
+    assert_eq!(home.fails("tenant init-root", &[], why).log, "");
+    assert!(!home.config("root").exists());
 }
 
 #[test]

@@ -23,6 +23,10 @@ pub(crate) fn parse(name: &str) -> Result<Tenant> {
     name.parse().map_err(|e: grotz_keys::Invalid| Error::new(e.to_string()))
 }
 
+/// What to do without it.
+const NAME_IT: &str =
+    "write the name of the Fly app that runs grotz there ('fly apps list' has it), as the README does under \"One for each tenant\"";
+
 /// The name of the shared app.
 fn read_app(settings: &Settings, dry: bool) -> Result<Secret> {
     let file = settings.app.display();
@@ -33,13 +37,10 @@ fn read_app(settings: &Settings, dry: bool) -> Result<Secret> {
             "grotz-0123456789ab".to_owned()
         }
         None => {
-            return Err(Error::new(format!(
-                "no app name in {file}: write the name of the Fly app that runs grotz there ('fly apps list' has it), as the README \
-                 does under \"One for each tenant\""
-            )));
+            return Err(Error::new(format!("no app name in {file}: {NAME_IT}")));
         }
     };
-    let app = app_name(&name).ok_or_else(|| Error::new(format!("{file} does not hold an app name")))?;
+    let app = app_name(&name).ok_or_else(|| Error::new(format!("{file} does not hold an app name: {NAME_IT}")))?;
     pool::refuse_executors(settings, [&app])?;
     Ok(app)
 }
