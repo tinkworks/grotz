@@ -157,7 +157,7 @@ for _ in {1..60}; do
   sleep 0.5
 done
 docker exec "$server" valkey-cli -h 127.0.0.1 ping > /dev/null || fail "Valkey is not answering"
-docker exec -d "$server" bash -c 'exec setpriv --reuid buildfarm --regid buildfarm --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xmx1g -jar /opt/buildfarm-server.jar /etc/proto-server.yml > /data/logs/server.log 2>&1'
+docker exec -d "$server" bash -c 'exec setpriv --reuid buildfarm --regid buildfarm --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 java -XX:+UseSerialGC -Xmx1g -jar /opt/buildfarm-server.jar /etc/proto-server.yml > /data/logs/server.log 2>&1'
 for _ in {1..120}; do
   if docker exec "$server" bash -c '(: < /dev/tcp/127.0.0.1/8980) 2> /dev/null'; then break; fi
   sleep 0.5
@@ -167,7 +167,7 @@ docker exec "$server" bash -c '(: < /dev/tcp/127.0.0.1/8980) 2> /dev/null' || fa
 # start_worker NAME CONFIG: starts a worker in container NAME, recording its PID in /tmp/worker.pid.
 start_worker() {
   local name=$1 config=$2
-  docker exec -d "$name" bash -c 'echo $$ > /tmp/worker.pid; exec setpriv --reuid buildfarm --regid buildfarm --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xmx1g -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar '"$config"' > /tmp/worker.log 2>&1'
+  docker exec -d "$name" bash -c 'echo $$ > /tmp/worker.pid; exec setpriv --reuid buildfarm --regid buildfarm --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 java -XX:+UseSerialGC -Xmx1g -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar '"$config"' > /tmp/worker.log 2>&1'
 }
 # wait_worker HASH HOSTPORT: waits until the worker is in Workers_<HASH> (storage or execute).
 wait_worker() {

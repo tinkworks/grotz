@@ -56,7 +56,7 @@ There are no releases or version tags. Deploying `main`'s image with `deploy.yml
 that workflow again after a merge to ship it, and sibling repositories pick it up through the app's
 address and key (nothing to migrate).
 
-A deploy stops the one machine, so it waits until the machine sleeps, which is when nobody has called for
+A deploy builds the image first. Then it stops the one machine, so it waits until the machine sleeps, which is when nobody has called for
 `IDLE_MINUTES` (`wait-idle.sh`, for at most 60 minutes, then it deploys nothing and fails: run it again).
 Run it with `now` to deploy at once, the executors too. A call that arrives while the deploy runs can fail, and so
 can a build that starts just then; the `retr` flags below carry a build over a short restart. `grotz pool deploy`
@@ -780,6 +780,7 @@ link aren't watched either.
 Buildfarm's warnings and errors are on the volume too, on the main machine and on each executor, because
 Fly keeps only about the last 100 lines of a machine's log: `/data/jvm/worker-errors.0.log` (the newest),
 and on the main machine `server-errors.0.log`, at most 3 files of 5 MB each. Read them with `fly ssh console`.
+If a JVM crashes, its report is there too, as `hs_err_<pid>.log`.
 A build that failed with `Error creating exec dir` has an entry there with the file and the cause.
 
 ## Limits
