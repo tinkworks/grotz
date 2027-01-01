@@ -18,6 +18,9 @@ BlueGreen.tla	BlueGreen.crash.cfg	invariant EveryFileFollows	known limit: files 
 TenantKeys.tla	TenantKeys.cfg	pass	the tool, one command at a time on two machines
 TenantKeys.tla	TenantKeys.overlap.cfg	pass	the tool, two commands at a time: somebody is told
 TenantKeys.tla	TenantKeys.one.cfg	pass	one machine is never told that another changed tenants
+TenantKeys.tla	TenantKeys.removed-fixed.cfg	pass	with the proposed rule "setagain"
+TenantKeys.tla	TenantKeys.removed.cfg	invariant RemovedStaysRemoved	known flaw: "is revoked already", and an earlier `add` is finished later
+TenantKeys.tla	TenantKeys.overlap-lag.cfg	invariant SomebodyKnows	known limit: `add` trusts an old list, with the proposed rules too
 TenantKeys.tla	TenantKeys.lag-fixed.cfg	pass	Fly's list is behind, with the two proposed rules
 TenantKeys.tla	TenantKeys.lag-fixed-one.cfg	pass	the same on one machine
 TenantKeys.tla	TenantKeys.lag-marker.cfg	invariant OwnMarkers	known flaw: a marker is dropped while Fly's list is behind (#108, 1)

@@ -40,7 +40,8 @@ Rules == {
 
 Proposals == {
     "keepnext",   \* the file keeps the markers of earlier changes that weren't finished (#108, 1)
-    "setagain" }  \* `remove` sets the list also if the file has the tenant as revoked
+    "setagain" }  \* `remove` sets the list also if the file has the tenant as revoked. Its marker then shuts out
+                  \* every file with an `add` from before it
 
 ASSUME Without \subseteq Rules /\ Proposed \subseteq Proposals /\ Unmanaged \subseteq Servers /\ Lags \in BOOLEAN
 Has(rule) == rule \notin Without
@@ -56,11 +57,12 @@ VARIABLES
     worked,   \* generations whose key has worked
     dead,     \* those that `remove` or `rotate-key` has reported as not working any more
     told,     \* the generation that was last reported as working, or None once a command changes that
+    removed,  \* `remove` has reported success, and no `add` or `rotate-key` was asked for since
     sure,     \* no other file that the tool would take said otherwise of this tenant when that was reported
     commands, faults
 
-vars == <<list, app, marks, shown, runs, doing, word, worked, dead, told, sure, commands, faults>>
-ghosts == <<worked, dead, told, sure>>
+vars == <<list, app, marks, shown, runs, doing, word, worked, dead, told, removed, sure, commands, faults>>
+ghosts == <<worked, dead, told, removed, sure>>
 
 NoKey == MaxGen + 1     \* what the app says of a revoked tenant
 Fresh == [there |-> TRUE, state |-> "unlisted", gen |-> 0, unfinished |-> None, onapp |-> {}, next |-> {}]
@@ -74,7 +76,7 @@ Init ==
     /\ runs = [s \in Servers |-> 0]
     /\ doing = [p \in Places |-> None]
     /\ word = [p \in Places |-> "none"]
-    /\ worked = {0} /\ dead = {} /\ told = None /\ sure = TRUE
+    /\ worked = {0} /\ dead = {} /\ told = None /\ removed = FALSE /\ sure = TRUE
     /\ commands = 0 /\ faults = 0
 
 Value(l) == IF l.state = "revoked" THEN NoKey ELSE l.gen
@@ -109,6 +111,7 @@ Begin(p, what, state, gen, unfinished) ==
     /\ doing' = [doing EXCEPT ![p] = [what |-> what, at |-> "before", old |-> shown.marks, new |-> Marker]]
     /\ word' = [word EXCEPT ![p] = "unsure"]
     /\ told' = IF what = None THEN told ELSE None
+    /\ removed' = (removed /\ what = None)
     /\ UNCHANGED <<app, marks, shown, runs, worked, dead, sure, faults>>
 
 Undisputed(p, gen) == \A q \in Places \ {p} : list[q].there /\ Fits(list[q], marks) => Value(list[q]) = gen
@@ -120,6 +123,7 @@ Report(p, state, newdead, works) ==
     /\ word' = [word EXCEPT ![p] = "done"]
     /\ dead' = dead \cup newdead
     /\ told' = works
+    /\ removed' = (works = None)
     /\ sure' = Undisputed(p, works)
     /\ UNCHANGED <<app, marks, shown, runs, doing, worked, faults>>
 
@@ -188,7 +192,7 @@ Set(p) ==
     /\ Put(p)
     /\ runs' = [s \in Servers |-> IF s \in Unmanaged THEN runs[s] ELSE app']
     /\ Go(p, IF Has("after") THEN "after" ELSE "live")
-    /\ UNCHANGED <<list, word, dead, told, sure, commands, faults>>
+    /\ UNCHANGED <<list, word, dead, told, removed, sure, commands, faults>>
 
 \* It fails: with nothing set, or set and no machine restarted. The look that follows only changes the words.
 \* A machine that restarted all the same is Reboot.
@@ -197,7 +201,7 @@ SetFails(p) ==
     /\ At(p, "set") /\ Fault
     /\ Put(p) \/ UNCHANGED <<app, marks, shown, worked>>
     /\ Halt(p, What(p, shown'.marks))
-    /\ UNCHANGED <<list, runs, dead, told, sure, commands>>
+    /\ UNCHANGED <<list, runs, dead, told, removed, sure, commands>>
 
 CheckAfter(p) ==
     /\ At(p, "after")
@@ -215,6 +219,7 @@ Success(p) ==
     /\ told' = CASE doing[p].what \in {"add", "rotate"} -> list[p].gen
                  [] doing[p].what = "remove" -> None
                  [] OTHER -> told
+    /\ removed' = (removed \/ doing[p].what = "remove")
     /\ sure' = IF doing[p].what = None THEN sure ELSE Undisputed(p, list[p].gen)
 
 Finished(p, onapp) == list' = [list EXCEPT ![p].unfinished = None, ![p].onapp = onapp, ![p].next = {}]
@@ -224,7 +229,7 @@ Live(p) ==
     /\ At(p, "live")
     /\ IF doing[p].old = {} \/ ~Has("setfirst")
          THEN Finished(p, {doing[p].new}) /\ Success(p)
-         ELSE Finished(p, doing[p].old \cup {doing[p].new}) /\ Go(p, "unset") /\ UNCHANGED <<word, dead, told, sure>>
+         ELSE Finished(p, doing[p].old \cup {doing[p].new}) /\ Go(p, "unset") /\ UNCHANGED <<word, dead, told, removed, sure>>
     /\ UNCHANGED <<app, marks, shown, runs, worked, commands, faults>>
 
 Unset(p) ==
@@ -261,13 +266,13 @@ Lose(p) ==
     /\ list' = [list EXCEPT ![p] = Missing]
     /\ UNCHANGED <<app, marks, shown, runs, doing, word, ghosts, commands>>
 
-\* Over what is there: a backup, a second laptop.
+\* Over what is there: a backup, a second laptop. Only while no command runs on either machine.
 Copy(p, q) ==
     /\ p # q /\ doing[p] = None /\ doing[q] = None /\ list[p].there /\ Fault
     /\ list' = [list EXCEPT ![q] = list[p]]
     /\ UNCHANGED <<app, marks, shown, runs, doing, word, ghosts, commands>>
 
-\* tenant.rs: merge. One file of both, made by hand as the message says, at any time.
+\* tenant.rs: merge. One file of both, made by hand as the message says, while no command runs on either machine.
 Merge(p, q) ==
     LET a == list[p]
         b == list[q]
@@ -286,7 +291,7 @@ Merge(p, q) ==
     \* Not silent: the message says that a tenant with a new key may be revoked again by this. It doesn't say that
     \* it also takes in a rotation that had stopped in one of the files, which ends the key of today.
     /\ told' = IF Value(list'[p]) = told THEN told ELSE None
-    /\ UNCHANGED <<app, marks, shown, runs, doing, word, worked, dead, sure, commands>>
+    /\ UNCHANGED <<app, marks, shown, runs, doing, word, worked, dead, removed, sure, commands>>
 
 CatchUp ==
     /\ shown # [marks |-> marks, set |-> app # None]
@@ -315,6 +320,10 @@ Spec == Init /\ [][Next]_vars
 
 \* Once `remove` or `rotate-key` has reported success, the old key never works again, on any machine.
 DeadStaysDead == \A s \in Servers : runs[s] \notin dead
+
+\* Once `remove` has reported success, no key of the tenant works until an `add` or `rotate-key` that comes after it.
+\* This is more than DeadStaysDead: an `add` from before it can have stopped, with a key that never worked yet.
+RemovedStaysRemoved == removed => \A s \in Servers : runs[s] = NoKey
 
 \* A key that `add` or `rotate-key` has reported works until a command for that tenant changes it. But for one that
 \* was reported while a change of the tenant that had stopped halfway was in another file: see EveryKeyKept.
