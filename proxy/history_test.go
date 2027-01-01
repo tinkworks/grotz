@@ -401,9 +401,9 @@ func TestBatcherSizesAndEnd(t *testing.T) {
 	if f.inserts[2][0]["millis"] != 6.0 {
 		t.Errorf("last row %v", f.inserts[2][0])
 	}
-	// The table, its three statements that add columns and its two indexes once, then the three
+	// The table, its four statements that add columns and its two indexes once, then the three
 	// inserts.
-	if f.queries != 9 {
+	if f.queries != 10 {
 		t.Errorf("%d queries", f.queries)
 	}
 	for _, h := range f.headers {
@@ -494,7 +494,7 @@ func TestBatcherAddsTenantColumns(t *testing.T) {
 	if !found {
 		t.Fatalf("no insert: %q", queries)
 	}
-	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint"} {
+	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint", "over_limit text"} {
 		if !strings.Contains(before, "add column if not exists "+column) {
 			t.Errorf("%s is not added to an old table", column)
 		}
@@ -502,7 +502,7 @@ func TestBatcherAddsTenantColumns(t *testing.T) {
 			t.Errorf("%s must be nullable", column)
 		}
 	}
-	if strings.Count(after, "tenant, worker, exec_ms") != 2 {
+	if strings.Count(after, "tenant, worker, exec_ms, over_limit") != 2 {
 		t.Errorf("the insert doesn't name the columns: %s", after)
 	}
 }

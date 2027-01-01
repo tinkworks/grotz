@@ -25,6 +25,8 @@ type queueSniffer struct {
 	queueMs  *int64
 	worker   string
 	execMs   *int64
+	// onResponse, if set, gets each ExecuteResponse (usage.go).
+	onResponse func(executeResponse []byte)
 }
 
 func newQueueSniffer(path string) *queueSniffer {
@@ -87,6 +89,9 @@ func (w *sniffWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // names the run that made it, so its worker and run time aren't this call's.
 func (s *queueSniffer) read(operation []byte) {
 	executeResponse := lengthField(lengthField(operation, 5), 2)
+	if s.onResponse != nil && executeResponse != nil {
+		s.onResponse(executeResponse)
+	}
 	metadata := lengthField(lengthField(executeResponse, 1), 9)
 	if metadata == nil {
 		return

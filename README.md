@@ -450,6 +450,41 @@ Fly keeps only about the last 100 lines of a machine's log: `/data/jvm/worker-er
 and on the main machine `server-errors.0.log`, at most 3 files of 5 MB each. Read them with `fly ssh console`.
 A build that failed with `Error creating exec dir` has an entry there with the file and the cause.
 
+## Limits
+
+The cache drops the files used longest ago, whosever they are, so a tenant that writes a lot pushes out the
+others'. `GROTZ_LIMITS` limits what a tenant may write in 24 hours, as `owner/repo=SOFT:HARD` in GB (10⁹
+bytes), with commas and no spaces. `*` is for every tenant that isn't named. The old shared key is never
+limited, unless it is named `legacy`. Without the variable nothing is counted or refused, and with a list the
+proxy can't read, the machine doesn't start.
+
+```bash
+printf 'GROTZ_LIMITS=%s\n' 'YOUR_NAME/big=70:280,*=35:140' | fly secrets import --app "$app"
+```
+
+- Over the soft limit, the log gets one line. Nothing is refused.
+- Over the hard limit, the tenant can only read until enough of what it wrote is more than 24 hours old: uploads,
+  new results and remote actions fail at once with `PERMISSION_DENIED`, which says how much it was and until about
+  when. An upload is cut off where it passes the limit. A build whose results are all in the cache passes. One
+  that runs its actions locally and only uses the cache passes too, with a warning.
+
+So a hard limit stops remote execution. Set it against a runaway, not as a budget: the cache holds about 140 GB.
+
+What counts is the bytes of uploads, also of those that fail, and the sizes of what remote actions made,
+for the tenant that asked. It is a little less than what is written: of a directory that an action made, only
+the list of its files counts; compressed uploads count as they are sent; and an action whose caller left before
+it ended isn't counted. Actions that run when the limit is passed still finish. The window moves on by whole
+hours. What was counted is saved each minute and when the machine stops, in `/data/records/usage.json`; if that
+file is damaged, the log says so and everybody starts at 0.
+
+It doesn't reserve room: a tenant under its limit still pushes out others' files. It can't say how much a
+tenant has stored either, because files are shared by content and nobody owns one.
+
+`/metrics/proxy` has each tenant's last 24 hours (`grotz_tenant_uploaded_bytes`, `grotz_tenant_output_bytes`,
+`grotz_tenant_result_updates`, `grotz_tenant_executions`), its limits, and the calls refused since the start
+(`grotz_tenant_refused_calls_total`). In the history, `over_limit` is `soft` or `hard` for the calls of a
+tenant that was over one.
+
 ## What is and isn't isolated
 
 **Whoever has the key can run any program on the machine.** That is what remote execution is. Each
