@@ -517,6 +517,8 @@ slow or failing bucket shows only in the machine's log.
 | Numbers: actions, where they ran, times | Everything else that Bazel sends |
 | Errors (32 KB each, 50 at most) and the last 256 KB of the terminal's output | |
 
+Of more than 320 KB of output at once, the middle is left out, and errors in it too.
+
 The terminal's output is text that programs print, so secrets can be in it. Before it leaves the proxy's
 network namespace, grotz removes its own keys, what looks like a secret (`password=`, `Authorization:`,
 GitHub and AWS keys, private keys and others), the options that `--announce_rc` prints, the commands and

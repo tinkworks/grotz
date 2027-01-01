@@ -39,6 +39,8 @@ type secretPattern struct {
 	words   []string
 	pattern *regexp.Regexp
 	digit   bool // what it finds is a secret only with a digit or a =, which words of prose don't have
+	// If set, the pattern ends where a value begins, and this says where the value ends, or -1 if it is none.
+	end func(l *scrubbed, name string, from int) int
 }
 
 func words(w ...string) []string       { return w }
@@ -46,55 +48,56 @@ func re(pattern string) *regexp.Regexp { return regexp.MustCompile(pattern) }
 
 var secretWords = words("key", "token", "secret", "passw", "passphrase", "pwd", "credential", "_auth")
 
+// A quote after a name, with backslashes before it if the text is JSON within a string.
+const nameEnd = `(?:\\*["'])?`
+
 var (
 	// Terminal control: CSI, OSC, other strings, and what else begins with ESC.
 	terminalCodes = regexp.MustCompile("(?:\x1b\\[|\u009b)[0-?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|\x1b[PX^_][^\x1b]*(?:\x1b\\\\)?|\x1b[ -/]*[0-~]?")
 
-	// The last group of each pattern's match is removed, or the whole match without one. A pattern is tried
+	// The last group of each pattern's match is removed, or the whole match without one, or what end finds. A pattern is tried
 	// only on a line that has one of its words, in lower case: a long log would take seconds otherwise.
 	secretPatterns = []secretPattern{
-		{words("authorization"), re(`(?i)(?:proxy-)?authorization["']?\s*[:=]\s*(.+)`), false},
-		{words("cookie"), re(`(?i)\b(?:set-)?cookie["']?\s*:\s*(.+)`), false},
-		{words("x-grotz-key"), re(`(?i)x-grotz-key["']?\s*[:=]\s*["']?([^\s"']+)`), false},
+		{words("authorization"), re(`(?i)(?:proxy-)?authorization` + nameEnd + `\s*[:=]\s*(.+)`), false, nil},
+		{words("cookie"), re(`(?i)\b(?:set-)?cookie` + nameEnd + `\s*:\s*(.+)`), false, nil},
+		{words("x-grotz-key"), re(`(?i)x-grotz-key` + nameEnd + `\s*[:=]\s*` + nameEnd + `([^\s"'\\]+)`), false, nil},
 		// Bazel's flags that carry headers and environment.
-		{words("--"), re(`--[a-z_]*(?:header|_env|credential_helper)[= ]("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s]+)`), false},
+		{words("--"), re(`--[a-z_]*(?:header|_env|credential_helper)[= ]`), false, optionEnd},
 
 		// By name. NAME=value:
-		{secretWords, re(`(?i)[a-z0-9_.-]*(?:key|token|secret|passwd|password|passphrase|pwd|credential|_auth)[a-z0-9_.-]*["']?=("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s=]\S*)`), false},
-		{words("pass"), re(`(?i)(?:\b|[a-z0-9]_)pass["']?=("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s=]\S*)`), false},
-		{words("pass"), re(`(?i)[a-z0-9][_-]pass["']?\s*[:=]\s*("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s:=]\S*)`), false},
+		{secretWords, re(`(?i)(?:key|token|secret|passwd|password|passphrase|pwd|credential|_auth)[a-z0-9_.-]*` + nameEnd + `=`), false, valueEnd},
+		{words("pass"), re(`(?i)(?:\b|[a-z0-9]_)pass` + nameEnd + `=`), false, valueEnd},
+		{words("pass"), re(`(?i)[a-z0-9][_-]pass` + nameEnd + `\s*[:=]\s*`), false, valueEnd},
 		// With spaces, or a colon. These names are seldom anything else:
-		{secretWords, re(`(?i)(?:secret|passwd|password|passphrase|pwd|(?:api|access|private|secret|auth)[_-]?(?:key|token)(?:[_-]id)?)["']?\s*[:=]\s*("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s:=]\S*)`), false},
+		{secretWords, re(`(?i)(?:secret|passwd|password|passphrase|pwd|(?:api|access|private|secret|auth)[_-]?(?:key|token)(?:[_-]id)?)` + nameEnd + `\s*[:=]\s*`), false, valueEnd},
 		// and these are, in programs, so the value has to look like a secret.
-		{secretWords, re(`(?i)[a-z0-9_.-]*(?:key|token|secret|credential)[a-z0-9_.-]*["']?\s*[:=]\s*("[^"]{4,}(?:"|$)|'[^']{4,}(?:'|$))`), false},
-		{secretWords, re(`(?i)[a-z0-9_.-]*(?:key|token|secret|credential)[a-z0-9_.-]*["']?\s*[:=]\s+([a-z0-9+/_=.-]{16,})`), false},
-		{secretWords, re(`(?i)[a-z0-9_.-]*(?:key|token|secret|credential)[a-z0-9_.-]*["']?\s*[:=]\s+([a-z0-9+/_=-]{8,})(?:[\s,;]|$)`), true},
+		{secretWords, re(`(?i)(?:key|token|secret|credential)[a-z0-9_.-]*` + nameEnd + `\s*[:=]\s*`), false, likelyEnd},
 		// As a flag's own word, and curl's.
-		{words("--"), re(`(?i)--[a-z0-9_-]*(?:password|passphrase|token|secret|api-?key)\s+("[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s-]\S*)`), false},
-		{words(" -u", "--user"), re(`\s(?:-u|--user)[= ]*["']?([^\s:"']+:[^\s"']+)`), false},
+		{words("--"), re(`(?i)--[a-z0-9_-]*(?:password|passphrase|token|secret|api-?key)\s+`), false, flagEnd},
+		{words(" -u", "--user"), re(`\s(?:-u|--user)[= ]*["']?([^\s:"']+:[^\s"']+)`), false, nil},
 		// In an address.
-		{words("://"), re(`(?i)[a-z][a-z0-9+.-]*://([^\s/@]+)@`), false},
-		{words("sig", "code=", "auth="), re(`(?i)[?&](?:sig|signature|x-(?:amz|goog)-(?:signature|credential)|code|auth)=([^\s&"']+)`), false},
-		{words("hooks.slack.com", "discord"), re(`(?:hooks\.slack\.com/(?:services|workflows|triggers)|discord(?:app)?\.com/api/webhooks)/([^\s"']+)`), false},
+		{words("://"), re(`(?i)[a-z0-9]://`), false, loginEnd},
+		{words("sig", "code=", "auth="), re(`(?i)[?&](?:sig|signature|x-(?:amz|goog)-(?:signature|credential)|code|auth)=([^\s&"']+)`), false, nil},
+		{words("hooks.slack.com", "discord"), re(`(?:hooks\.slack\.com/(?:services|workflows|triggers)|discord(?:app)?\.com/api/webhooks)/([^\s"']+)`), false, nil},
 
 		// By form.
-		{words("bearer"), re(`(?i)\bbearer\s+([a-z0-9+/_=.~-]{8,})`), false},
-		{words("basic"), re(`(?i)\bbasic\s+([a-z0-9+/]{8,}={0,2})(?:[\s"']|$)`), true},
-		{words("gh"), re(`gh[pousr]_[A-Za-z0-9]{16,}`), false},
-		{words("github_pat_"), re(`github_pat_[A-Za-z0-9_]{16,}`), false},
-		{words("gl"), re(`\bgl[a-z]{2,8}-[A-Za-z0-9_.-]{16,}`), true},
-		{words("npm_", "pypi-", "dckr_", "hf_", "dop_v1_", "npg_", "shp", "lin_api_", "nvapi-"), re(`(?:npm_|pypi-|dckr_[a-z]+_|hf_|dop_v1_|npg_|shp[a-z]{2}_|lin_api_|nvapi-)[A-Za-z0-9_-]{12,}`), true},
-		{words("akia", "asia", "abia", "acca"), re(`\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{12,}`), false},
-		{words("sk-", "sk_", "rk_", "whsec_"), re(`\b(?:sk-|[sr]k_(?:live|test)_|whsec_)[A-Za-z0-9_-]{16,}`), true},
-		{words("xox", "xapp-"), re(`\b(?:xox[a-z](?:\.[a-z]+)?|xapp)-[A-Za-z0-9-]{8,}`), false},
-		{words("aiza", "gocspx-", "ya29."), re(`\b(?:AIza|GOCSPX-|ya29\.)[A-Za-z0-9_.-]{16,}`), false},
+		{words("bearer"), re(`(?i)\bbearer\s+([a-z0-9+/_=.~-]{8,})`), false, nil},
+		{words("basic"), re(`(?i)\bbasic\s+`), false, basicEnd},
+		{words("gh"), re(`gh[pousr]_[A-Za-z0-9]{16,}`), false, nil},
+		{words("github_pat_"), re(`github_pat_[A-Za-z0-9_]{16,}`), false, nil},
+		{words("gl"), re(`\bgl[a-z]{2,8}-[A-Za-z0-9_.-]{16,}`), true, nil},
+		{words("npm_", "pypi-", "dckr_", "hf_", "dop_v1_", "npg_", "shp", "lin_api_", "nvapi-"), re(`(?:npm_|pypi-|dckr_[a-z]+_|hf_|dop_v1_|npg_|shp[a-z]{2}_|lin_api_|nvapi-)[A-Za-z0-9_-]{12,}`), true, nil},
+		{words("akia", "asia", "abia", "acca"), re(`\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{12,}`), false, nil},
+		{words("sk-", "sk_", "rk_", "whsec_"), re(`\b(?:sk-|[sr]k_(?:live|test)_|whsec_)[A-Za-z0-9_-]{16,}`), true, nil},
+		{words("xox", "xapp-"), re(`\b(?:xox[a-z](?:\.[a-z]+)?|xapp)-[A-Za-z0-9-]{8,}`), false, nil},
+		{words("aiza", "gocspx-", "ya29."), re(`\b(?:AIza|GOCSPX-|ya29\.)[A-Za-z0-9_.-]{16,}`), false, nil},
 		// Cloudflare: user, account and global keys, and the key of an origin's certificate.
-		{words("cf", "v1.0-"), re(`\b(?:cf(?:ut|at|k)_[A-Za-z0-9_-]{16,}|v1\.0-[0-9a-f]{16,}-[0-9a-f]{32,})`), false},
-		{words("flyv1", "fo1_", "fm1", "fm2_"), re(`(?:\bFlyV1 \S+|\b(?:fo1|fm1[a-z]?|fm2)_[A-Za-z0-9+/_=,-]{16,})`), false},
-		{words("hvs.", "hvb.", "sg."), re(`\b(?:hv[sb]\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})`), false},
-		{words("age-secret-key-"), re(`AGE-SECRET-KEY-[A-Z0-9-]+`), false},
-		{words("eyj"), re(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*`), false},
-		{words("private key"), re(keyBegin + `.*?(?:` + keyEnd + `|$)`), false},
+		{words("cf", "v1.0-"), re(`\b(?:cf(?:ut|at|k)_[A-Za-z0-9_-]{16,}|v1\.0-[0-9a-f]{16,}-[0-9a-f]{32,})`), false, nil},
+		{words("flyv1", "fo1_", "fm1", "fm2_"), re(`(?:\bFlyV1 \S+|\b(?:fo1|fm1[a-z]?|fm2)_[A-Za-z0-9+/_=,-]{16,})`), false, nil},
+		{words("hvs.", "hvb.", "sg."), re(`\b(?:hv[sb]\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})`), false, nil},
+		{words("age-secret-key-"), re(`AGE-SECRET-KEY-[A-Z0-9-]+`), false, nil},
+		{words("eyj"), re(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*`), false, nil},
+		{words("private key"), re(keyBegin + `.*?(?:` + keyEnd + `|$)`), false, nil},
 	}
 	beginsKey = re(keyBegin)
 	endsKey   = re(keyEnd)
@@ -141,10 +144,20 @@ func (s *scrubber) line(line string) string {
 		}
 		var out strings.Builder
 		at := 0
+		text := scrubbed{line: line}
 		for _, m := range matches {
 			from, to := m[len(m)-2], m[len(m)-1]
-			if from < 0 || strings.HasPrefix(line[from:to], removed) ||
-				secret.digit && !strings.ContainsAny(line[from:to], "0123456789=") || line[from:to] == "git" { // git@host
+			if secret.end != nil {
+				from = to
+				// Within what the last match hid, nothing is looked at again: that could take a time that
+				// grows with the square of the line.
+				if from < at || from == len(line) {
+					continue
+				}
+				to = secret.end(&text, line[m[0]:from], from)
+			}
+			if from < 0 || to <= from || strings.HasPrefix(line[from:to], removed) ||
+				secret.digit && !strings.ContainsAny(line[from:to], "0123456789=") {
 				continue
 			}
 			out.WriteString(line[at:from])
@@ -156,6 +169,183 @@ func (s *scrubber) line(line string) string {
 	}
 	return line
 }
+
+// scrubbed is a line while one pattern goes over it.
+type scrubbed struct {
+	line string
+	// The end of the last word that loginEnd looked at, and its last @.
+	wordEnd, lastAt int
+}
+
+// quotedEnd is the end of the quoted text that begins at from, maybe with backslashes before its quotes, and
+// how many of those there are. Without an end, it is the line's. -1: no quote is there.
+func quotedEnd(line string, from int) (end, slashes int) {
+	i := from
+	for i < len(line) && line[i] == '\\' {
+		i++
+	}
+	if slashes = i - from; i == len(line) || line[i] != '"' && line[i] != '\'' {
+		return -1, 0
+	}
+	quote, run := line[i], 0
+	for i++; i < len(line); i++ {
+		switch {
+		case line[i] == '\\':
+			run++
+			continue
+		// A quote within the text has more backslashes than the ones around it.
+		case line[i] == quote && (slashes == 0 && run%2 == 0 || slashes > 0 && run <= slashes):
+			return i + 1, slashes
+		}
+		run = 0
+	}
+	return len(line), slashes
+}
+
+// wordEnd is the end of a value: quoted text, or a word as a shell reads it, like it\'s or 'it'\”s.
+func wordEnd(line string, from int) int {
+	quoted := false
+	for i := from; i < len(line); i++ {
+		if i == from || line[i-1] == '=' || quoted && (line[i] == '"' || line[i] == '\'') {
+			if end, slashes := quotedEnd(line, i); end >= 0 {
+				if slashes > 0 || end == len(line) || !isLetterOrDigit(line[end]) && !strings.ContainsRune(`\"'`, rune(line[end])) {
+					return end
+				}
+				i, quoted = end, true
+				if line[i] == '"' || line[i] == '\'' {
+					i-- // one more quoted part
+					continue
+				}
+			}
+		}
+		if line[i] == '\\' {
+			i++ // what comes after it belongs to the word, a space too
+		} else if isSpace(line[i]) {
+			return i
+		}
+	}
+	return len(line)
+}
+
+// valueEnd is the end of any value, but the second character of == and :: begins none.
+func valueEnd(l *scrubbed, name string, from int) int {
+	if l.line[from] == '=' || l.line[from] == ':' && !strings.HasSuffix(name, "=") {
+		return -1
+	}
+	return wordEnd(l.line, from)
+}
+
+// flagEnd is the end of a flag's value in the next word, which is none if it is a flag too.
+func flagEnd(l *scrubbed, _ string, from int) int {
+	if l.line[from] == '-' {
+		return -1
+	}
+	return wordEnd(l.line, from)
+}
+
+// optionEnd is the end of a flag's value, whatever it begins with.
+func optionEnd(l *scrubbed, _ string, from int) int { return wordEnd(l.line, from) }
+
+// likelyEnd is the end of a value that looks like a secret. Compilers print "expected token: identifier1"
+// and "token: 'identifier'", so after a colon, a short plain word is none, except in JSON.
+func likelyEnd(l *scrubbed, name string, from int) int {
+	line := l.line
+	name, colon := strings.CutSuffix(strings.TrimRight(name, spaces), ":")
+	prose := colon && !strings.HasSuffix(name, `"`) && !strings.HasSuffix(name, "'")
+	if end, _ := quotedEnd(line, from); end >= 0 {
+		text := strings.Trim(line[from:end], `\"'`)
+		if len(text) < 4 || prose && len(text) < 16 && plainWord.MatchString(text) && !strings.ContainsAny(text, "0123456789") {
+			return -1
+		}
+		return wordEnd(line, from)
+	}
+	if !isSpace(line[from-1]) {
+		return -1
+	}
+	end := from
+	for end < len(line) && (isLetterOrDigit(line[end]) || strings.IndexByte("+/_=.-", line[end]) >= 0) {
+		end++
+	}
+	text := line[from:end]
+	if len(text) >= 16 {
+		return end
+	}
+	if len(text) < 8 || !strings.ContainsAny(text, "0123456789=") || strings.Contains(text, ".") ||
+		end < len(line) && !isSpace(line[end]) && line[end] != ',' && line[end] != ';' ||
+		prose && plainWord.MatchString(text) {
+		return -1
+	}
+	return end
+}
+
+// basicEnd is the end of what comes after "basic" if it is a login, and not a word like "configuration2".
+func basicEnd(l *scrubbed, _ string, from int) int {
+	line, end := l.line, from
+	for end < len(line) && (isLetterOrDigit(line[end]) || line[end] == '+' || line[end] == '/') {
+		end++
+	}
+	text := line[from:end]
+	for range 2 {
+		if end < len(line) && line[end] == '=' {
+			end++
+		}
+	}
+	if len(text) < 8 || end < len(line) && !isSpace(line[end]) && strings.IndexByte(`\"'`, line[end]) < 0 {
+		return -1
+	}
+	login, err := base64.RawStdEncoding.DecodeString(text)
+	if err == nil && utf8.Valid(login) && strings.Contains(string(login), ":") ||
+		strings.ContainsAny(line[from:end], "0123456789=") && !plainWord.MatchString(line[from:end]) {
+		return end
+	}
+	return -1
+}
+
+// loginEnd is the end of the login in an address. A password can have an @ or a / that should have been
+// escaped, so with one, all is hidden up to the word's last @. What looks like a port is no password:
+// https://host:8080/a@b stays.
+func loginEnd(l *scrubbed, _ string, from int) int {
+	rest := l.line[from:]
+	host := rest
+	if i := strings.IndexAny(rest, "/?#"+spaces); i >= 0 {
+		host = rest[:i]
+	}
+	login, end := host, -1
+	if at := strings.LastIndexByte(host, '@'); at >= 0 {
+		login, end = host[:at], from+at
+	}
+	if login == "git" { // git@host
+		return -1
+	}
+	_, password, found := strings.Cut(login, ":")
+	if !found || end < 0 && (host[0] == '[' || portOnly.MatchString(password)) {
+		return end
+	}
+	if from >= l.wordEnd {
+		word := rest
+		if i := strings.IndexAny(rest, spaces+`"`); i >= 0 {
+			word = rest[:i]
+		}
+		l.wordEnd, l.lastAt = from+len(word), from+strings.LastIndexByte(word, '@')
+	}
+	if l.lastAt < from {
+		return end
+	}
+	return max(end, l.lastAt)
+}
+
+const spaces = " \t\n\f\r"
+
+func isSpace(c byte) bool { return strings.IndexByte(spaces, c) >= 0 }
+func isLetterOrDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+var (
+	// A name or a word of prose: identifier, parseError2, BAD_NAME.
+	plainWord = regexp.MustCompile(`^(?:[A-Z]{3,}(?:_[A-Z]{2,})*|[A-Za-z][a-z]{2,}(?:_?[A-Za-z][a-z]{2,})*)[0-9]?$`)
+	portOnly  = regexp.MustCompile(`^[0-9]{0,5}(?:$|["'),;\]}>\\])`)
+)
 
 // plain removes terminal control codes and characters that can't be seen: one in the middle of a key
 // would hide it from the scrubber, and one that turns the text around would mislead a reader.

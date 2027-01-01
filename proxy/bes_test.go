@@ -635,9 +635,80 @@ func TestScrubKnowsSecrets(t *testing.T) {
 		{"x pypi-" + x + " x", "x [removed] x"},
 		{"x eyJ" + x + "." + x + "." + x + " x", "x [removed] x"},
 		{"-----BEGIN PRIVATE " + `KEY-----\nabc\n-----END PRIVATE KEY----- x`, "[removed] x"},
+		// JSON within a string, and within another.
+		{`{\"password\":\"hunter2xyz\"}`, `{\"password\":[removed]}`},
+		{`{\"token\": \"` + x + `\", \"a\": 1}`, `{\"token\": [removed], \"a\": 1}`},
+		{`{\\\"password\\\":\\\"hun\\\\\\\"ter2\\\",\\\"a\\\":1}`, `{\\\"password\\\":[removed],\\\"a\\\":1}`},
+		{`{\"Authorization\":\"Bearer hunter2\"}`, `{\"Authorization\":[removed]`},
+		// A quote, a space, an @ or a / within the secret.
+		{`PASSWORD="a\"hunter2xyz"`, `PASSWORD=[removed]`},
+		{`PASSWORD="a\"hunter2 xyz" b`, `PASSWORD=[removed] b`},
+		{`{"password":"a\"hunter2 xyz","a":1}`, `{"password":[removed],"a":1}`},
+		{`password: "a\"hunter2 xyz" b`, `password: [removed] b`},
+		{`PASSWORD='a'\''hunter2 xyz'\''c d' b`, `PASSWORD=[removed] b`},
+		{`PASSWORD=a\ hunter2 b`, `PASSWORD=[removed] b`},
+		{`--test_env=A="a\"b hunter2" b`, `--test_env=[removed] b`},
+		{`x --token "a\"b hunter2" b`, `x --token [removed] b`},
+		{"https://me:hun@ter2@host", "https://[removed]@host"},
+		{"https://me:hun/ter2@host", "https://[removed]@host"},
+		{"https://me:h/u@n/ter2@host/a b@c", "https://[removed]@host/a b@c"},
+		{"https://me:hun?t#er2@host", "https://[removed]@host"},
+		{"https://git:hunter2@host/a", "https://[removed]@host/a"},
+		// What could be a word is hidden where it's likely no prose.
+		{`{"token": "identifier"}`, `{"token": [removed]}`},
+		{"token: abcd1efgh2", "token: [removed]"},
+		{"token: abcdefghijklmnop", "token: [removed]"},
+		{"token: 'hunter22'", "token: [removed]"},
+		{"got Basic bWU6aHVudGVy", "got Basic [removed]"}, // me:hunter, without a digit
 	} {
 		if got := scrub.line(test.line); got != test.want {
 			t.Errorf("%q became %q, want %q", test.line, got, test.want)
+		}
+		// However the output is cut into events, the page is the same.
+		if strings.Contains(test.line, "PRIVATE KEY") {
+			continue // what comes before its end is dropped there, and its own test has it
+		}
+		for cut := range len(test.line) + 1 {
+			var got []string
+			l := lineScrubber{scrub: &scrub, out: func(line string) { got = append(got, line) }}
+			l.write([]byte(test.line[:cut]))
+			l.write([]byte(test.line[cut:] + "\n"))
+			if !reflect.DeepEqual(got, []string{test.want}) {
+				t.Errorf("%q, cut at %d, became %q", test.line, cut, got)
+			}
+		}
+	}
+}
+
+// What a test prints can be made to be slow to scrub. Each of these lines takes some milliseconds; where the
+// time grows with the square of the length, it's many seconds.
+func TestScrubHostileLines(t *testing.T) {
+	scrub := newScrubber(nil)
+	for _, part := range []string{
+		`password="`, `password=\"`, `token: '`, `token: \"`, `token: 'a' `, `token: "" `, "key", "key=", "key ", "token: ", "token: a.b ",
+		"http://", "http://a:b", "http://a:b/", "http://a:1/", "http://a:b@", "http://a:b/\"", "a@", "a:b@", `\`, `\"`, `'a'\"`, `="`, `=\"`, "basic ", "--token ", "--a_env=",
+	} {
+		for _, start := range []string{"", "password=", "password='a'", `token: \\"`, "http://a:b", "basic "} {
+			line := start + strings.Repeat(part, maxScrubLine/len(part))
+			began := time.Now()
+			scrub.line(line)
+			if took := time.Since(began); took > 2*time.Second {
+				t.Errorf("%q and many %q: %v", start, part, took)
+			}
+		}
+	}
+}
+
+// A name that is too long to be scrubbed whole isn't shown: its beginning could end within a key.
+func TestLongNames(t *testing.T) {
+	b := newBesBuild(&besConn{secrets: []string{fixtureKey}}, fixtureID, time.Now())
+	for _, limit := range []int{maxPageLabel, 4 * maxPageLabel, maxScrubName} {
+		for off := range len(fixtureKey) + 2 {
+			// The spaces are dropped, so what is left of the name is short enough to be shown.
+			name := "//a:" + strings.Repeat(" ", limit-off-4) + fixtureKey + strings.Repeat("y", 100)
+			if got := b.short([]byte(name)); strings.Contains(got, "not-") {
+				t.Fatalf("%d before byte %d: %q", off, limit, got)
+			}
 		}
 	}
 }
@@ -674,6 +745,14 @@ func TestScrubLeavesErrorsReadable(t *testing.T) {
 		"glibc-compatibility-layer-for-everyone",
 		"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 		"user: the name is missing",
+		"a.cc:1:2: error: expected token: identifier1",
+		"expected token: 'identifier'",
+		"unexpected token: 'parseError', wanted key: 'some_name'",
+		"Basic configuration2",
+		"https://host/@scope/pkg",
+		"https://host:8080/a@b",
+		"see (https://host:8080), or https://[::1]:80/a@b",
+		`{"url":"https://host","x":"a/b","mail":"c@d"}`,
 	} {
 		if got := scrub.line(line); got != line {
 			t.Errorf("%q became %q", line, got)
