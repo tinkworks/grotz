@@ -5,8 +5,11 @@ COPY go.mod ./
 COPY netns netns
 COPY proxy proxy
 COPY sandbox sandbox
+# `no` leaves the checks out: only for CI's jobs that test the image, as one job there runs them for all (ci.yml).
+ARG GO_CHECKS=yes
+RUN [ "$GO_CHECKS" = no ] || { CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...; }
 # Static: see sandbox/main.go.
-RUN CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/ ./proxy ./sandbox
+RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/ ./proxy ./sandbox
 
 # The server and the worker, built from the 2.18.1 source with buildfarm/patches: a full cache whose
 # every file is in use fails the action with RESOURCE_EXHAUSTED after a time, instead of waiting for room
