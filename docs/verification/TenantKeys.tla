@@ -22,7 +22,6 @@ CONSTANTS
     MaxGen, MaxCommands, MaxFaults,
     Lags,       \* Fly's list of secrets can be behind
     Without,    \* rules left out
-    Proposed,   \* rules that the tool doesn't have, added
     None
 
 Rules == {
@@ -36,14 +35,12 @@ Rules == {
     "revokedwins",\* in a merged file a tenant is revoked if it is in either
     "highergen",  \* and it has the higher of its two generations
     "mergednext", \* a merged file counts as not finished, so that the next command sets it
+    "keepnext",   \* the file keeps the markers of changes that weren't finished, until Fly's list shows them
+    "setagain",   \* `remove` always sets the list, also if the file has the tenant as revoked
+    "named",      \* a command that finishes another tenant's change says whose, and what becomes of its key
     "single" }    \* one command at a time on all machines. The tool can't see to it: a person does
 
-Proposals == {
-    "keepnext",   \* the file keeps the markers of earlier changes that weren't finished (#108, 1)
-    "setagain" }  \* `remove` sets the list also if the file has the tenant as revoked. Its marker then shuts out
-                  \* every file with an `add` from before it
-
-ASSUME Without \subseteq Rules /\ Proposed \subseteq Proposals /\ Unmanaged \subseteq Servers /\ Lags \in BOOLEAN
+ASSUME Without \subseteq Rules /\ Unmanaged \subseteq Servers /\ Lags \in BOOLEAN
 Has(rule) == rule \notin Without
 
 VARIABLES
@@ -53,12 +50,13 @@ VARIABLES
     shown,    \* the markers in Fly's list of secrets, and whether GROTZ_REVOKED is in it
     runs,     \* what each running machine was started with
     doing,    \* each place's command: None, or how far it is
-    word,     \* how each place's last command ended: "none" yet, "done", "clash", or "unsure" for all else
+    word,     \* how each place's last command ended: "none" yet, "done", "unsure", or blaming another machine:
+              \* "clash" after the list was set, "changing" or "gone" before (see CheckBefore)
     worked,   \* generations whose key has worked
     dead,     \* those that `remove` or `rotate-key` has reported as not working any more
-    told,     \* the generation that was last reported as working, or None once a command changes that
+    told,     \* the generation that was last reported as working, or None once a command says that it changes that
     removed,  \* `remove` has reported success, and no `add` or `rotate-key` was asked for since
-    sure,     \* no other file that the tool would take said otherwise of this tenant when that was reported
+    sure,     \* when that was reported, no other file said otherwise: see Undisputed
     commands, faults
 
 vars == <<list, app, marks, shown, runs, doing, word, worked, dead, told, removed, sure, commands, faults>>
@@ -94,9 +92,13 @@ Accepted(p) ==
     /\ IF list[p].there THEN ~Has("fits") \/ Fits(list[p], shown.marks)
                         ELSE ~Has("needfile") \/ (~shown.set /\ shown.marks = {})
 
-\* One above the highest on the app. The file isn't asked.
-Marker ==
-    LET number == IF shown.marks = {} THEN 1 ELSE 1 + (CHOOSE m \in shown.marks : \A o \in shown.marks : o[1] <= m[1])[1]
+\* tenants.rs: unseen. The markers of changes that weren't finished which Fly's list doesn't show.
+Unseen(p) == IF Has("keepnext") THEN list[p].next \ shown.marks ELSE {}
+
+\* One above all of these.
+Marker(p) ==
+    LET known == shown.marks \cup Unseen(p)
+        number == IF known = {} THEN 1 ELSE 1 + (CHOOSE m \in known : \A o \in known : o[1] <= m[1])[1]
     IN  <<number, IF Has("unique") THEN commands + 1 ELSE 0>>
 
 -----------------------------------------------------------------------------
@@ -106,15 +108,17 @@ Begin(p, what, state, gen, unfinished) ==
     /\ commands' = commands + 1
     /\ list' = [list EXCEPT ![p] =
          [there |-> TRUE, state |-> state, gen |-> gen, unfinished |-> unfinished,
-          onapp |-> shown.marks, next |-> (IF "keepnext" \in Proposed THEN list[p].next ELSE {})
-                      \cup (IF Has("nextfirst") THEN {Marker} ELSE {})]]
-    /\ doing' = [doing EXCEPT ![p] = [what |-> what, at |-> "before", old |-> shown.marks, new |-> Marker]]
+          onapp |-> shown.marks, next |-> Unseen(p) \cup (IF Has("nextfirst") THEN {Marker(p)} ELSE {})]]
+    /\ doing' = [doing EXCEPT ![p] = [what |-> what, at |-> "before", old |-> shown.marks, late |-> Unseen(p), new |-> Marker(p)]]
     /\ word' = [word EXCEPT ![p] = "unsure"]
-    /\ told' = IF what = None THEN told ELSE None
+    /\ told' = IF what = None /\ (unfinished = None \/ ~Has("named")) THEN told ELSE None
     /\ removed' = (removed /\ what = None)
     /\ UNCHANGED <<app, marks, shown, runs, worked, dead, sure, faults>>
 
-Undisputed(p, gen) == \A q \in Places \ {p} : list[q].there /\ Fits(list[q], marks) => Value(list[q]) = gen
+\* No other file that the tool would take says otherwise, but for one with a change that stopped: the next command there
+\* names the tenant. A merged file has lost that word. And a command that runs there now has said it already.
+Undisputed(p, gen) == \A q \in Places \ {p} :
+    list[q].there /\ Fits(list[q], marks) /\ (list[q].unfinished = None \/ doing[q] # None) => Value(list[q]) = gen
 
 \* A command with nothing to set: it reports at once.
 Report(p, state, newdead, works) ==
@@ -149,7 +153,7 @@ Rotate(p) ==
 
 Remove(p) ==
     /\ Accepted(p)
-    /\ IF list[p].state = "revoked" /\ Settled(list[p]) /\ "setagain" \notin Proposed
+    /\ IF list[p].state = "revoked" /\ Settled(list[p]) /\ ~Has("setagain")
          THEN Report(p, "revoked", worked, None)
          ELSE Begin(p, "remove", "revoked", list[p].gen, "remove")
 
@@ -174,10 +178,15 @@ Listed(now) ==
     \/ shown' = [marks |-> now, set |-> app' # None]
     \/ Lags /\ UNCHANGED shown
 
+\* plan.rs: unexpected. Markers that came or went since the command began.
+Unexpected(p, now) == ((now \ doing[p].old) \cup (doing[p].old \ now)) \ doing[p].late
+
+\* The tool says "another machine is changing the app's list" either way: "changing" if a marker came, "gone" if one
+\* only went.
 CheckBefore(p) ==
     /\ At(p, "before")
-    /\ IF shown.marks = doing[p].old THEN Go(p, IF Has("setfirst") THEN "set" ELSE "unset") /\ UNCHANGED word
-                                     ELSE Halt(p, "unsure")
+    /\ IF Unexpected(p, shown.marks) = {} THEN Go(p, IF Has("setfirst") THEN "set" ELSE "unset") /\ UNCHANGED word
+       ELSE Halt(p, IF Unexpected(p, shown.marks) \cap shown.marks # {} THEN "changing" ELSE "gone")
     /\ UNCHANGED <<list, app, marks, shown, runs, ghosts, commands, faults>>
 
 Put(p) ==
@@ -196,7 +205,8 @@ Set(p) ==
 
 \* It fails: with nothing set, or set and no machine restarted. The look that follows only changes the words.
 \* A machine that restarted all the same is Reboot.
-What(p, now) == IF now \ (doing[p].old \cup {doing[p].new}) # {} THEN "clash" ELSE "unsure"
+Ours(p) == doing[p].old \cup doing[p].late \cup {doing[p].new}
+What(p, now) == IF now \ Ours(p) # {} THEN "clash" ELSE "unsure"
 SetFails(p) ==
     /\ At(p, "set") /\ Fault
     /\ Put(p) \/ UNCHANGED <<app, marks, shown, worked>>
@@ -205,7 +215,7 @@ SetFails(p) ==
 
 CheckAfter(p) ==
     /\ At(p, "after")
-    /\ IF shown.marks \subseteq doing[p].old \cup {doing[p].new} /\ doing[p].new \in shown.marks
+    /\ IF shown.marks \subseteq Ours(p) /\ doing[p].new \in shown.marks
          THEN Go(p, "live") /\ UNCHANGED word
          ELSE Halt(p, What(p, shown.marks))
     /\ UNCHANGED <<list, app, marks, shown, runs, ghosts, commands, faults>>
@@ -227,14 +237,16 @@ Finished(p, onapp) == list' = [list EXCEPT ![p].unfinished = None, ![p].onapp = 
 \* The file says that all is live. It knows the older markers as long as they are there.
 Live(p) ==
     /\ At(p, "live")
-    /\ IF doing[p].old = {} \/ ~Has("setfirst")
+    /\ IF doing[p].old \cup doing[p].late = {} \/ ~Has("setfirst")
          THEN Finished(p, {doing[p].new}) /\ Success(p)
-         ELSE Finished(p, doing[p].old \cup {doing[p].new}) /\ Go(p, "unset") /\ UNCHANGED <<word, dead, told, removed, sure>>
+         ELSE Finished(p, Ours(p)) /\ Go(p, "unset") /\ UNCHANGED <<word, dead, told, removed, sure>>
     /\ UNCHANGED <<app, marks, shown, runs, worked, commands, faults>>
 
+\* Of the late ones, those that Fly's list shows by now.
+Older(p) == doing[p].old \cup (doing[p].late \cap shown.marks)
 Unset(p) ==
     /\ At(p, "unset")
-    /\ marks' = marks \ doing[p].old
+    /\ marks' = marks \ Older(p)
     /\ UNCHANGED app /\ Listed(marks')
     /\ IF Has("setfirst") THEN Go(p, "last") ELSE Go(p, "set")
     /\ UNCHANGED <<list, runs, word, ghosts, commands, faults>>
@@ -243,7 +255,7 @@ Unset(p) ==
 UnsetFails(p) ==
     /\ At(p, "unset") /\ Has("setfirst") /\ Fault
     /\ UNCHANGED app
-    /\ (marks' = marks \ doing[p].old /\ Listed(marks')) \/ UNCHANGED <<marks, shown>>
+    /\ (marks' = marks \ Older(p) /\ Listed(marks')) \/ UNCHANGED <<marks, shown>>
     /\ Success(p)
     /\ UNCHANGED <<list, runs, worked, commands>>
 
@@ -325,19 +337,26 @@ DeadStaysDead == \A s \in Servers : runs[s] \notin dead
 \* This is more than DeadStaysDead: an `add` from before it can have stopped, with a key that never worked yet.
 RemovedStaysRemoved == removed => \A s \in Servers : runs[s] = NoKey
 
-\* A key that `add` or `rotate-key` has reported works until a command for that tenant changes it. But for one that
-\* was reported while a change of the tenant that had stopped halfway was in another file: see EveryKeyKept.
+\* A key that `add` or `rotate-key` has reported works until a command for that tenant, or one that names it, changes it.
+\* But for one that was reported while a merged file said otherwise: see EveryKeyKept.
 Works(gen) == \A s \in Servers : runs[s] = gen
 KeyKept == told # None /\ sure => Works(told)
 
-\* Not kept: `remove` stops on one machine before it sets anything, and `add` on another says that the key works, as it
-\* does. The next command on the first, for any tenant, sets what is in its file, and the key is gone.
+\* Not kept: `remove` stops on one machine before it sets anything. Its file is merged with the other's, which leaves the
+\* tenant revoked there but no longer says that this isn't finished. `add` on the other machine says that the key works,
+\* as it does. The next command on the first, for any tenant, sets what is in its file, and the key is gone unnamed.
 EveryKeyKept == told # None => Works(told)
 
 \* Two commands at once can undo what one of them reported. But then the last word of some machine isn't success.
-SomebodyKnows == (DeadStaysDead /\ KeyKept) \/ \E p \in Places : word[p] \in {"clash", "unsure"}
+SomebodyKnows == (DeadStaysDead /\ KeyKept) \/ \E p \in Places : word[p] \notin {"none", "done"}
 
-\* A file knows every marker that the app has. With one machine, a command is then never refused for what another did.
+\* With one machine, no command stops because "another machine" changed the list.
+NotBlamed == \A p \in Places : word[p] \notin {"clash", "changing", "gone"}
+
+\* While Fly's list is behind, that can be said, but only for a marker that is gone: its own are never a stranger's.
+NoStranger == \A p \in Places : word[p] \notin {"clash", "changing"}
+
+\* A file knows every marker that the app has. With one machine, it is then never taken for an older copy.
 OwnMarkers == \A p \in Places : list[p].there => marks \subseteq Known(list[p])
 \* (For a file that isn't lost: with an old list of Fly's, a new one can be begun.)
 FileStays == \A p \in Places : list[p].there => list'[p].there

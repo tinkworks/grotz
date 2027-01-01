@@ -17,7 +17,7 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 | Spec | What it is of | What it claims | State of the code |
 | --- | --- | --- | --- |
 | [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | not written yet ([#95](https://github.com/tinkworks/grotz/issues/95)) |
-| [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers` | as the code is, with two known flaws: `.removed`, and `.lag-marker` while Fly's list of secrets is behind ([#108](https://github.com/tinkworks/grotz/issues/108)) |
+| [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers`, `NotBlamed` | as the code is, with one known flaw: `.lag-gone` ([#108](https://github.com/tinkworks/grotz/issues/108), 10) |
 | [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
 | [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `CapKept`, `FewestFirst`, `TakeTurns`, `EveryCallServed`, `HeldWakes` | in review ([#91](https://github.com/tinkworks/grotz/issues/91)) |
 
@@ -90,36 +90,32 @@ A command can stop before any step, and a call to Fly can fail whether or not it
 - `DeadStaysDead`: once `remove` or `rotate-key` has reported success, a key that worked before never works
   again, on any machine of the app.
 - `RemovedStaysRemoved`: once `remove` has reported success, no key of the tenant works until an `add` or `rotate-key`
-  that comes after it. This is more: an earlier `add` can have stopped with a key that never worked yet. The tool
-  doesn't keep it (`.removed`).
-- `KeyKept`: a key that `add` or `rotate-key` has reported works until a command for that tenant, or a merge, changes it.
-  Left out are keys that were reported while the other machine's file said otherwise of the tenant and would still be
-  accepted (`sure` in the spec): it has a change that stopped halfway, and any command there finishes it. Without that
-  exception the sentence is false, as `.halfway` shows.
+  that comes after it. This is more: an earlier `add` can have stopped with a key that never worked yet.
+- `KeyKept`: a key that `add` or `rotate-key` has reported works until a command changes it that is for that tenant or
+  names it, or until a merge. Every command sets the whole list, so it also finishes other tenants' changes that had
+  stopped, and it names those tenants. Left out are keys that were reported while a merged file on the other machine said
+  otherwise of the tenant (`sure` in the spec): see `.merged-halfway`. With two commands at a time, so are keys that were reported while a command
+  that changes the tenant ran on the other machine: that one has the last word.
 - `SomebodyKnows`: two commands at the same time can undo what one of them reported. Then the last word of at least one
-  machine isn't success. Only while Fly's list is up to date: see `.overlap-lag`.
-- `OwnMarkers`: with one machine, no command is refused for what "another machine" did.
+  machine isn't success. Only while Fly's list is up to date: see `.lag-unsaid`.
+- `OwnMarkers`: a file knows every marker that the app has, so with one machine it is never taken for an older copy.
+- `NotBlamed`: with one machine, no command stops because "another machine" changed the list. Only while Fly's list is
+  up to date: see `.lag-gone`. `NoStranger` is what holds without that: it is said only of a marker that is gone,
+  never of one that came.
 
-With one command at a time, and a list of secrets from Fly that is up to date, `TenantKeys.cfg` shows `DeadStaysDead`
-and `KeyKept`, and `.one` these and `OwnMarkers`. `.overlap` shows `SomebodyKnows`. The main config has two machines of the
-app; the others have one, as `fly secrets import` restarts all alike, but for `.unmanaged`. What the tool doesn't keep:
+With one command at a time, and a list of secrets from Fly that is up to date, `TenantKeys.cfg` shows the first three,
+and `.one` these, `OwnMarkers` and `NotBlamed`. `.overlap` shows `SomebodyKnows`. While Fly's list is behind, `DeadStaysDead`,
+`RemovedStaysRemoved`, `OwnMarkers` and `NoStranger` still hold (`.lag`, `.lag-one`). The main config has two machines of the app; the
+others have one, as `fly secrets import` restarts all alike, but for `.unmanaged`. What the tool doesn't keep:
 
 | Config | What happens |
 | --- | --- |
-| `.lag-marker` | Known flaw ([#108](https://github.com/tinkworks/grotz/issues/108), 1). A change is set, but `fly` fails and its list doesn't show the marker yet. The rerun drops that marker from the file, and once Fly's list is up to date, `grotz` blames another machine |
-| `.removed` | Known flaw, whether or not Fly's list is behind. A tenant is removed, and the file copied to a second machine. On the first, `add` stops before it sets anything. On the second, `remove` says "is revoked already". The next command on the first, for any tenant, sets its whole file, and the tenant's new key works |
-| `.lag-revoked` | The same flaw while Fly's list is behind. On one machine `add` sets a new key, and Fly's list doesn't show it yet, so `add` says that it may not be live. On the other, whose file has the tenant as revoked, `remove` looks at the old list and says "is revoked already". The new key works |
-| `.lag-key` | The same for `add`: by an old list it reports a key that doesn't work |
-| `.overlap-lag` | `remove` sets the list and says that it may not be live, as Fly's list doesn't show it yet. An older file is copied over that machine's, and `add` there, by Fly's old list, reports that the key works. Nobody's last word tells of it, with the two rules below too |
-| `.halfway` | `remove` stops on one machine before it sets anything. `add` on the other reports that the key works. The next command on the first, for any tenant, sets its whole file, and the key is gone |
+| `.lag-gone` | Known flaw ([#108](https://github.com/tinkworks/grotz/issues/108), 10), with one machine. A change is live, but the call that removes the older marker fails after it did so, and Fly's list still shows that marker. The next command begins with that list, which catches up before the command sets anything. It stops and says that another machine is changing the app's list. Run again, it works |
+| `.lag-key` | `add` of a tenant that the file has as live sets nothing. With an older file, or a new one, and an old list of Fly's, it reports a key that doesn't work |
+| `.lag-unsaid` | The same with nobody told, and with one command at a time too. `remove` sets the list and says that it may not be live, as Fly's list doesn't show it yet. An older file is copied over that machine's, and `add` there reports that the key works |
+| `.merged-halfway` | `remove` stops on one machine before it sets anything, and that file is merged with the other machine's. The tenant is revoked in it, but the merged line doesn't say that this isn't finished. Before the file is copied over, `add` on the other machine reports that the key works. The next command on the first, for any tenant, ends the key and doesn't name the tenant. Without the merge it does |
 | `.undone`, `.undone-key` | Two commands at the same time: a revoked key works again, or a tenant loses its key. Hence one machine at a time |
 | `.unmanaged` | `fly secrets import` passes over machines that lack Fly Launch's metadata. On such a one a revoked key goes on working |
-
-Two small rules would close `.lag-marker`, `.removed` and `.lag-revoked`: the file keeps the markers of earlier changes that weren't finished
-(`keepnext`), and `remove` sets the list even if the file has the tenant as revoked (`setagain`). The second is enough for `.removed`, merges included (`.removed-fixed`): the marker that `remove`
-sets is unknown to the file with the unfinished `add`, which is then refused. `.lag-fixed` and `.lag-fixed-one` show
-what then holds though Fly's list is behind. Once the tool has a rule, move it from `Proposals`
-to `Rules`.
 
 The tool's own rules, each left out once (`.no-<rule>`):
 
@@ -133,7 +129,10 @@ The tool's own rules, each left out once (`.no-<rule>`):
 | `nextfirst`: the file knows a marker before the app has it | After a stop, the file doesn't know its own marker |
 | `after`: success only after a look at the app's markers | Two commands at once both report success |
 | `revokedwins`, `highergen`: how two files are merged | The merge brings a revoked key back |
-| `mergednext`: a merged file counts as not finished | `remove` says "is revoked already", and nothing was set |
+| `mergednext`: a merged file counts as not finished | `rotate-key` sets the list, but `fly` fails and the machine doesn't restart. After a merge, `add` reports the new key, which doesn't work yet |
+| `keepnext`: the file keeps the markers of changes that weren't finished, until Fly's list shows them | A change is set, but `fly` fails and its list doesn't show the marker yet. The rerun drops that marker, and later `grotz` blames another machine |
+| `setagain`: `remove` always sets the list | On one machine `add` stops before it sets anything. On another, `remove` says "is revoked already". The next command on the first makes the new key work |
+| `named`: a command names the other tenants whose change it finishes | It ends a key that was reported as working, and doesn't say so |
 
 The look right before the list is set (`CheckBefore`) is in the model, but no claim needs it: it makes a clash rarer.
 
@@ -141,10 +140,9 @@ Not in it: a copy or a merge while a command runs. A file copied in the middle o
 a command with the copy doesn't look like a stranger's, and both can report success though one undid the other. Nor
 is an answer of Fly's that is older than one it gave before (the model's list is behind for everybody, and then
 up to date for everybody; otherwise an older copy could pass, and only the look afterwards would tell); a change that Fly
-makes only after it said that it failed; the first change on an app whose list `tenant.sh` set, which takes the file for the newest;
-what the messages say beyond success, clash and "may not be live"; `show` and `list`; `GROTZ_ROOT` and `init-root`; how the
-proxy reads the list (its Go tests); changes by hand, but for a merge. `tenant.sh` is no longer modeled: it knows
-no markers, so with an older copy it brings keys back, as in `.no-fits`.
+makes only after it said that it failed; the first change
+on an app that has a list but no marker, which takes the file for the newest; what the messages say beyond success, clash and "may not be live"; `show` and `list`; `GROTZ_ROOT` and `init-root`; how the
+proxy reads the list (its Go tests); changes by hand, but for a merge.
 
 ## R2Tier
 
