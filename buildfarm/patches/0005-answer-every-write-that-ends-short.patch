@@ -1,0 +1,206 @@
+diff --git a/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java b/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
+index 9f399e599e5e26b8a8b900720d844041bb6d974b..049da37feb3e68463b3ab4475d6c74ce1fce0d14 100644
+--- a/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
++++ b/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
+@@ -30,6 +30,7 @@ import build.buildfarm.cas.DigestMismatchException;
+ import build.buildfarm.common.EntryLimitException;
+ import build.buildfarm.common.Write;
+ import build.buildfarm.common.Write.WriteCompleteException;
++import build.buildfarm.common.ZstdDecompressingOutputStream;
+ import build.buildfarm.common.grpc.TracingMetadataUtils;
+ import build.buildfarm.common.io.FeedbackOutputStream;
+ import build.buildfarm.common.resources.UrlPath.InvalidResourceNameException;
+@@ -285,8 +286,9 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+ 
+   private boolean errorResponse(Throwable t) {
+     if (exception.compareAndSet(null, t)) {
+-      if (Status.fromThrowable(t).getCode() == Status.Code.CANCELLED
+-          || Context.current().isCancelled()) {
++      // Only a caller that is gone needs no answer. A write can also be cancelled below, with the
++      // caller still there: it would wait until its own deadline.
++      if (withCancellation.isCancelled() || Context.current().isCancelled()) {
+         return false;
+       }
+       boolean isEntryLimitException = t instanceof EntryLimitException;
+@@ -393,6 +395,13 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+                       "request resource_name %s does not match previous resource_name %s",
+                       resourceName, name))
+               .asException());
++    } else if (finishWrite
++        && compressor == Compressor.Value.IDENTITY
++        && offset + data.size() < expectedCommittedSize) {
++      // The client says that this is all, and it is less than the digest names: the file got
++      // shorter after the client computed its digest, for example. The blob can never be complete,
++      // and nothing else would ever answer this stream. Not ABORTED: a retry sends the same again.
++      errorResponse(endsShort(offset + data.size()));
+     } else {
+       if (earliestOffset < 0 || offset < earliestOffset) {
+         earliestOffset = offset;
+@@ -434,11 +443,26 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+     }
+   }
+ 
++  private Throwable endsShort(long size) {
++    return INVALID_ARGUMENT
++        .withDescription(
++            format("finish_write at %d of %d bytes for %s", size, expectedCommittedSize, name))
++        .asException();
++  }
++
+   @GuardedBy("this")
+   private void close() {
+     log.log(Level.FINEST, format("closing stream due to finishWrite for %s", name));
+     try {
+-      getOutput(Math.max(earliestOffset, 0l)).close();
++      FeedbackOutputStream finished = getOutput(Math.max(earliestOffset, 0l));
++      finished.close();
++      // As in handleWrite, for a compressed blob: only where it is decompressed is its size known.
++      if (finished instanceof ZstdDecompressingOutputStream && !write.getFuture().isDone()) {
++        long committedSize = write.getCommittedSize();
++        if (committedSize < expectedCommittedSize) {
++          errorResponse(endsShort(committedSize));
++        }
++      }
+     } catch (DigestMismatchException e) {
+       errorResponse(
+           Status.INVALID_ARGUMENT.withDescription(e.getMessage()).withCause(e).asException());
+diff --git a/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java b/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
+index 01cf4bbdec5f99f1f404aa046509891e01d4f2d6..f8923c1fcb2b4533e1c6577b4b66a2073fe82339 100644
+--- a/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
++++ b/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
+@@ -35,6 +35,8 @@ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.HashFunction;
+ import build.buildfarm.common.Write;
+ import build.buildfarm.common.Write.WriteCompleteException;
++import build.buildfarm.common.ZstdDecompressingOutputStream;
++import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
+ import build.buildfarm.common.io.FeedbackOutputStream;
+ import build.buildfarm.common.resources.BlobInformation;
+ import build.buildfarm.common.resources.UploadBlobRequest;
+@@ -46,7 +48,9 @@ import com.google.common.util.concurrent.SettableFuture;
+ import com.google.protobuf.ByteString;
+ import io.grpc.Context;
+ import io.grpc.Context.CancellableContext;
++import io.grpc.Status;
+ import io.grpc.stub.StreamObserver;
++import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+ import java.util.UUID;
+ import java.util.concurrent.TimeUnit;
+@@ -56,6 +60,7 @@ import java.util.function.Function;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.junit.runners.JUnit4;
++import org.mockito.ArgumentCaptor;
+ import org.mockito.stubbing.Answer;
+ 
+ @RunWith(JUnit4.class)
+@@ -356,4 +361,108 @@ public class WriteStreamObserverTest {
+     assertThat(looks.get()).isEqualTo(2);
+     assertThat(requests).isEqualTo(1);
+   }
++
++  /** Sends one request for a blob to a write that never completes by itself. */
++  private static void sendOnly(
++      ByteString blob,
++      ByteString data,
++      SettableFuture<Long> future,
++      StreamObserver<WriteResponse> responseObserver)
++      throws Exception {
++    Digest digest = DIGEST_UTIL.compute(blob);
++    UUID uuid = UUID.randomUUID();
++    Instance instance = mock(Instance.class);
++    Write write = mock(Write.class);
++    when(write.getFuture()).thenReturn(future);
++    when(write.getOutput(
++            any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
++        .thenReturn(mock(FeedbackOutputStream.class));
++    when(instance.getBlobWrite(
++            eq(Compressor.Value.IDENTITY), eq(digest), eq(uuid), any(RequestMetadata.class)))
++        .thenReturn(write);
++    new WriteStreamObserver(instance, 1, SECONDS, () -> {}, responseObserver)
++        .onNext(
++            WriteRequest.newBuilder()
++                .setResourceName(
++                    uploadResourceName(
++                        UploadBlobRequest.newBuilder()
++                            .setBlob(BlobInformation.newBuilder().setDigest(digest))
++                            .setUuid(uuid.toString())
++                            .build()))
++                .setData(data)
++                .setFinishWrite(true)
++                .build());
++  }
++
++  private static Status.Code answeredError(StreamObserver<WriteResponse> responseObserver) {
++    ArgumentCaptor<Throwable> error = ArgumentCaptor.forClass(Throwable.class);
++    verify(responseObserver, times(1)).onError(error.capture());
++    verifyNoMoreInteractions(responseObserver);
++    return Status.fromThrowable(error.getValue()).getCode();
++  }
++
++  @Test
++  public void finishWriteBeforeTheEndOfTheBlobIsRefused() throws Exception {
++    ByteString blob = ByteString.copyFromUtf8("a file that got shorter");
++    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++
++    sendOnly(blob, blob.substring(0, 6), SettableFuture.create(), responseObserver);
++
++    assertThat(answeredError(responseObserver)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++  }
++
++  @Test
++  public void writeCancelledBelowIsAnswered() throws Exception {
++    ByteString blob = ByteString.copyFromUtf8("the caller is still there");
++    SettableFuture<Long> future = SettableFuture.create();
++    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++
++    sendOnly(blob, blob, future, responseObserver);
++    verifyNoInteractions(responseObserver);
++    future.setException(Status.CANCELLED.asException());
++
++    assertThat(answeredError(responseObserver)).isEqualTo(Status.Code.CANCELLED);
++  }
++
++  @Test
++  public void finishWriteBeforeTheEndOfACompressedBlobIsRefused() throws Exception {
++    Digest digest = DIGEST_UTIL.compute(ByteString.copyFromUtf8("a file that got shorter"));
++    // a zstd frame with one raw block, which holds "a file"
++    ByteString data =
++        ByteString.copyFrom(
++                new byte[] {0x28, (byte) 0xb5, 0x2f, (byte) 0xfd, 0x20, 6, 6 << 3 | 1, 0, 0})
++            .concat(ByteString.copyFromUtf8("a file"));
++    UUID uuid = UUID.randomUUID();
++    Instance instance = mock(Instance.class);
++    Write write = mock(Write.class);
++    ByteArrayOutputStream decompressed = new ByteArrayOutputStream();
++    when(write.getFuture()).thenReturn(SettableFuture.create());
++    when(write.getCommittedSize()).thenAnswer(invocation -> (long) decompressed.size());
++    when(write.getOutput(
++            any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
++        .thenReturn(new ZstdDecompressingOutputStream(decompressed, new FixedBufferPool(1)));
++    when(instance.getBlobWrite(
++            eq(Compressor.Value.ZSTD), eq(digest), eq(uuid), any(RequestMetadata.class)))
++        .thenReturn(write);
++    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++
++    new WriteStreamObserver(instance, 1, SECONDS, () -> {}, responseObserver)
++        .onNext(
++            WriteRequest.newBuilder()
++                .setResourceName(
++                    uploadResourceName(
++                        UploadBlobRequest.newBuilder()
++                            .setBlob(
++                                BlobInformation.newBuilder()
++                                    .setCompressor(Compressor.Value.ZSTD)
++                                    .setDigest(digest))
++                            .setUuid(uuid.toString())
++                            .build()))
++                .setData(data)
++                .setFinishWrite(true)
++                .build());
++
++    assertThat(decompressed.toString()).isEqualTo("a file");
++    assertThat(answeredError(responseObserver)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++  }
+ }

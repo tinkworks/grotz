@@ -352,7 +352,7 @@ func wake() error {
 	return lines.Err()
 }
 
-var errOtherImage = errors.New("it has another image than this machine: redeploy it (pool.sh deploy)")
+var errOtherImage = errors.New("it has another image than this machine: redeploy it (grotz pool deploy)")
 
 // imageID is the sha256 of an image's /etc/image-id, which names all that can change a result.
 func imageID(path string) (string, error) {
@@ -492,6 +492,7 @@ func awake() error {
 		case err := <-done:
 			return err
 		case <-other:
+			time.Sleep(time.Second) // the machine stops after this, and the answer must be out by then
 			return errors.New("awake: the main machine has another image than this one; stopping")
 		case now := <-ticker.C:
 			if busy(scrape(context.Background(), workerMetrics)) {

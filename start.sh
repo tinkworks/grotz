@@ -55,6 +55,12 @@ fi
 rm -rf /data/worker/shard
 install -d -o redis -g redis -m 700 /data/redis
 install -d -o buildfarm -g buildfarm -m 755 /data/worker
+# The worker's list of its files. The worker deletes it when it has read it, and writes it again only when
+# it stops. This is for a stop before that (save).
+list=/data/worker/cache/lru.txt
+last_list=/data/lru.txt
+rm -f "$last_list"
+if [[ -f $list ]]; then ln "$list" "$last_list"; fi
 # Records of calls that stood still (proxy/watch.go), and what Buildfarm's threads did then. They
 # explain a failure, so they stay when the cache goes.
 install -d -o keycheck -g keycheck -m 700 /data/records
@@ -85,6 +91,8 @@ save() {
   # The server, the worker and, because it would wait for them, its running actions: the sandbox
   # keeps the worker as its real user.
   while pkill -"$end_buildfarm" -U buildfarm; do sleep 0.5; done
+  # A worker that was still starting has written no list, but the last one is still right.
+  if [[ $end_buildfarm == KILL && ! -f $list && -f $last_list ]]; then mv "$last_list" "$list"; fi
   # Keep only results. What was queued or running belongs to builds that are gone, and the worker
   # lists its files again when it starts.
   redis --scan | { grep -v '^ActionCache:' || true; } | xargs -r -d '\n' valkey-cli -h 127.0.0.1 unlink | tail -1
@@ -92,7 +100,9 @@ save() {
   # this save worked.
   rm -f /data/redis/dump.rdb
   redis shutdown save
-  [[ -f /data/redis/dump.rdb ]] && sync -f /data && mark_clean
+  # Without the list, the next start would have to read every file to know that it is whole. That takes
+  # longer than a start may for a big cache, and an empty one costs less.
+  [[ -f /data/redis/dump.rdb && -f $list ]] && sync -f /data && mark_clean
 }
 # alive PID: it runs (a zombie has ended).
 alive() {
@@ -216,6 +226,7 @@ until ready; do
   sleep 0.1
 done
 end_buildfarm=TERM
+rm -f "$last_list" # from here on the cache changes
 GROTZ_ROOT=${GROTZ_ROOT:-} GROTZ_REVOKED=${GROTZ_REVOKED:-} \
   setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve &
 proxy_pid=$!
