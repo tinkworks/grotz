@@ -75,6 +75,19 @@ remote test //... --noremote_accept_cached
 grep -Eq 'processes?: (.* )?[0-9]+ remote[,.]' "$log" || fail "nothing ran remotely"
 all_cached
 
+# One file for each digest, for inputs that can be run and for the others (#123). Only where the server is a
+# container here: from outside, the cache can't be seen.
+container=
+if [[ $endpoint == grpc://localhost:* ]] && command -v docker > /dev/null; then
+  container=$(docker ps --quiet --filter "publish=${endpoint##*:}")
+fi
+if [[ -n $container ]]; then
+  files=$(docker exec "$container" find /data/worker/cache -name '*_dir' -prune -o -type f ! -name '*.*' ! -name '*_removed' -printf '%m %f\n')
+  [[ -n $files ]] || fail "the cache is empty"
+  if grep -v '^555 [0-9a-f]*$' <<< "$files"; then fail "a second copy in the cache, or a file that can't be run"; fi
+  echo "ok: one file for each digest"
+fi
+
 refused steals_key "$out"
 refused tmpdir_out 'TEST_TMPDIR: .*path escapes'
 refused link_out "$out"
