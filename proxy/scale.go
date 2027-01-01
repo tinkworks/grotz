@@ -475,6 +475,7 @@ func awake() error {
 		case err := <-done:
 			return err
 		case <-other:
+			time.Sleep(time.Second) // the machine stops after this, and the answer must be out by then
 			return errors.New("awake: the main machine has another image than this one; stopping")
 		case now := <-ticker.C:
 			if busy(scrape(context.Background(), workerMetrics)) {
