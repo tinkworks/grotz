@@ -1,0 +1,23 @@
+# Every config, and what its check must say (scripts/verify.sh). A tab between the fields.
+# spec	config	result	note
+BlueGreen.tla	BlueGreen.cfg	pass	every rule holds
+BlueGreen.tla	BlueGreen.liveness.cfg	pass	every rule holds
+BlueGreen.tla	BlueGreen.no-closed.cfg	invariant OnlyTestedServe	green made, then closed
+BlueGreen.tla	BlueGreen.no-test.cfg	invariant OnlyTestedServe	no self-test
+BlueGreen.tla	BlueGreen.no-hold.cfg	invariant FilesFollow	results are held back only while draining
+BlueGreen.tla	BlueGreen.no-flush.cfg	invariant FilesFollow	green opens before earlier uploads are done
+BlueGreen.tla	BlueGreen.no-durable.cfg	invariant FilesFollow	a restart forgets to hold results back
+BlueGreen.tla	BlueGreen.no-overlap.cfg	invariant SomebodyServes	blue closes first
+BlueGreen.tla	BlueGreen.no-reopen.cfg	invariant SomebodyServes	a rollback opens a machine that still drains
+BlueGreen.tla	BlueGreen.no-lease.cfg	invariant SomebodyServes	two commands at once
+BlueGreen.tla	BlueGreen.no-byname.cfg	invariant OneImage	executors use the app's name
+BlueGreen.tla	BlueGreen.no-proven.cfg	property RemovedSafely	blue goes before green has proven itself
+BlueGreen.tla	BlueGreen.no-limit.cfg	property Ends	a call that never ends
+BlueGreen.tla	BlueGreen.no-volumes.cfg	property Ends	a volume whose machine was never made
+TenantKeys.tla	TenantKeys.cfg	pass	every rule, two copies of the list
+TenantKeys.tla	TenantKeys.today.cfg	pass	tenant.sh as it is, one copy of the list
+TenantKeys.tla	TenantKeys.older-copy.cfg	invariant DeadStaysDead	an older copy of the list, never at the same time
+TenantKeys.tla	TenantKeys.no-needlist.cfg	invariant DeadStaysDead	a lost list is begun anew
+TenantKeys.tla	TenantKeys.no-unique.cfg	invariant DeadStaysDead	a change number without a random part
+TenantKeys.tla	TenantKeys.no-lease.cfg	invariant DeadStaysDead	two commands at once
+TenantKeys.tla	TenantKeys.unmanaged.cfg	invariant DeadStaysDead	a machine that the secret's change passes over
