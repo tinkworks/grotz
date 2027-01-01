@@ -3,15 +3,30 @@ package main
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 // oneMinute is the wait of every tenant, for tests about other things.
 func oneMinute([]lease) time.Duration { return time.Minute }
+
+// over is stop without its effect.
+func (c *idleClock) over(now time.Time) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wait, now.Sub(c.last) >= c.wait
+}
 
 // numbers are the executors asked.
 func numbers(asks []ask) []int {
@@ -97,7 +112,7 @@ func TestAnExecutorStaysForTheBuildsItWasWokenFor(t *testing.T) {
 		if now < 60 {
 			clock.worked(atSecond(now))
 		}
-		if _, over := clock.over(atSecond(now)); over {
+		if _, over := clock.stop(atSecond(now)); over {
 			stopped = now
 		}
 	}
@@ -263,6 +278,177 @@ func TestWakeIdleStaysWithinBounds(t *testing.T) {
 	} {
 		if got := wakeIdle(seconds); got != want {
 			t.Errorf("wakeIdle(%d) = %v, want %v", seconds, got, want)
+		}
+	}
+}
+
+// Requests come while the executor decides to stop: each is answered with 204 and the executor stays, or
+// is refused.
+func TestAWakeRequestIsNeverLostToTheStop(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	for range 200 {
+		clock := &idleClock{last: time.Unix(0, 0), wait: idleDefault}
+		handler := awakeHandler(sha256.Sum256([]byte(key)), "image", clock, nil)
+		answer := make(chan int)
+		go func() { answer <- askHandler(handler, key) }()
+		_, stops := clock.stop(time.Now())
+		if got := <-answer; stops != (got == http.StatusServiceUnavailable) || !stops && got != http.StatusNoContent {
+			t.Fatalf("answered %d, and the executor stops: %v", got, stops)
+		}
+		if got := askHandler(handler, key); stops && got != http.StatusServiceUnavailable {
+			t.Fatalf("answered %d after the decision to stop", got)
+		}
+	}
+}
+
+func askHandler(handler http.Handler, key string) int {
+	r := httptest.NewRequest(http.MethodPost, wakePath+"?idle=240", nil)
+	r.Header.Set(keyHeader, key)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	return w.Code
+}
+
+// fakeExecutors answers proxy wake, in a bubble's time: each name by its function, given the seconds since
+// the start.
+type fakeExecutors struct {
+	mu     sync.Mutex
+	start  time.Time
+	answer map[string]func(second int) (status int, err error)
+	tries  map[string][]string // "SECOND idle=N" of each request
+}
+
+func (f *fakeExecutors) RoundTrip(r *http.Request) (*http.Response, error) {
+	second, name := int(time.Since(f.start)/time.Second), r.URL.Hostname()
+	f.mu.Lock()
+	f.tries[name] = append(f.tries[name], fmt.Sprintf("%d %s", second, r.URL.RawQuery))
+	f.mu.Unlock()
+	status, err := f.answer[name](second)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: status, Status: strconv.Itoa(status), Body: http.NoBody, Request: r}, nil
+}
+
+// wakeWith sends lines, each "SECOND LINE", to proxy wake and returns each executor's requests and the log.
+func wakeWith(t *testing.T, answer map[string]func(int) (int, error), lines ...string) (map[string][]string, string) {
+	t.Helper()
+	var logged strings.Builder
+	f := &fakeExecutors{answer: answer, tries: map[string][]string{}}
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	synctest.Test(t, func(t *testing.T) {
+		f.start = time.Now()
+		read, write := io.Pipe()
+		done := make(chan error)
+		go func() {
+			done <- wakeFrom(read, &http.Client{Transport: f, Timeout: wakeTimeout}, []string{"a", "b"}, "key", "image")
+		}()
+		for _, line := range lines {
+			at, line, _ := strings.Cut(line, " ")
+			second, _ := strconv.Atoi(at)
+			time.Sleep(time.Until(f.start.Add(time.Duration(second) * time.Second)))
+			_, _ = io.WriteString(write, line+"\n")
+		}
+		time.Sleep(10 * time.Minute)
+		write.Close()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	return f.tries, logged.String()
+}
+
+// stopsFor refuses until the machine has stopped, as Fly's proxy may: the next request starts it.
+func stopsFor(seconds int) func(int) (int, error) {
+	return func(second int) (int, error) {
+		switch {
+		case second == 0:
+			return http.StatusServiceUnavailable, nil
+		case second < seconds:
+			return 0, io.ErrUnexpectedEOF
+		}
+		return http.StatusNoContent, nil
+	}
+}
+
+func always(status int) func(int) (int, error) { return func(int) (int, error) { return status, nil } }
+
+func TestAStoppingExecutorIsAskedAgain(t *testing.T) {
+	tries, logged := wakeWith(t, map[string]func(int) (int, error){"a": stopsFor(18), "b": always(204)},
+		"0 waiting true", "0 0 60", "1 1 60", "12 0 90")
+	want := []string{"0 idle=60", "5 idle=60", "10 idle=60", "15 idle=90", "20 idle=90"}
+	if !slices.Equal(tries["a"], want) {
+		t.Errorf("asked at %v, want %v: one line of requests, with the newest wait", tries["a"], want)
+	}
+	if !slices.Equal(tries["b"], []string{"1 idle=60"}) {
+		t.Errorf("the other executor was asked at %v, want at once, and once", tries["b"])
+	}
+	if logged != "" {
+		t.Errorf("logged %q, though it woke", logged)
+	}
+}
+
+func TestAnExecutorThatNeverAnswersIsGivenUp(t *testing.T) {
+	tries, logged := wakeWith(t, map[string]func(int) (int, error){"a": stopsFor(3600)}, "0 waiting true", "0 0 60", "60 0 60")
+	if n := len(tries["a"]); n != 25 || !strings.HasPrefix(tries["a"][n-1], "120 ") {
+		t.Errorf("asked %d times: %v, want every 5 s until 120 s", n, tries["a"])
+	}
+	if strings.Count(logged, "wake a: ") != 1 {
+		t.Errorf("logged %q, want one line", logged)
+	}
+}
+
+func TestAnExecutorIsNotAskedAgainForNothing(t *testing.T) {
+	// The queue is empty from second 7 to 31: no request then, but one the scaler makes for a build that runs.
+	tries, _ := wakeWith(t, map[string]func(int) (int, error){"a": stopsFor(33)},
+		"0 waiting true", "0 0 60", "7 waiting false", "22 0 60", "31 waiting true")
+	if want := []string{"0 idle=60", "5 idle=60", "25 idle=60", "35 idle=60"}; !slices.Equal(tries["a"], want) {
+		t.Errorf("asked at %v, want %v", tries["a"], want)
+	}
+}
+
+func TestAnExecutorWithAnotherImageIsNotAskedAgain(t *testing.T) {
+	tries, logged := wakeWith(t, map[string]func(int) (int, error){"a": always(http.StatusConflict)},
+		"0 waiting true", "0 0 60", "60 0 60", "301 0 60")
+	if want := []string{"0 idle=60", "301 idle=60"}; !slices.Equal(tries["a"], want) {
+		t.Errorf("asked at %v, want %v", tries["a"], want)
+	}
+	if strings.Count(logged, "another image") != 2 {
+		t.Errorf("logged %q", logged)
+	}
+}
+
+// proxy wake hears whether actions are queued when that changes, held ones too, and not from metrics that
+// can't be read.
+func TestTheScalerSaysWhetherActionsWait(t *testing.T) {
+	seen := newBuilds()
+	s := newScaler(1, oneMinute)
+	var pipe strings.Builder
+	empty, queued := `queue_size{queue_name="cpu",} 0.0`, `queue_size{queue_name="cpu",} 3.0`
+	for i, round := range []struct {
+		text string
+		err  error
+		held int64
+		want string
+	}{
+		{empty, nil, 0, ""},
+		{queued, nil, 0, ""}, // from 4 s
+		{"", io.EOF, 0, ""},
+		{empty, nil, 2, ""},
+		{empty, nil, 2, "waiting true\n0 60\n"}, // at 16 s
+		{"", io.EOF, 0, ""},
+		{empty, nil, 0, "waiting false\n"},
+		{queued, nil, 0, ""}, // from 28 s
+		{queued, nil, 0, ""},
+		{queued, nil, 0, ""},
+		{queued, nil, 0, "waiting true\n"}, // and the executor was asked less than a minute ago
+	} {
+		pipe.Reset()
+		seen.held.Store(round.held)
+		scaleOnce(s, atSecond(4*i), round.text, round.err, seen, testAdmission(t, "2"), &pipe)
+		if pipe.String() != round.want {
+			t.Errorf("round %d: wrote %q, want %q", i, pipe.String(), round.want)
 		}
 	}
 }

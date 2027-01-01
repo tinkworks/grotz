@@ -23,8 +23,7 @@ volume and stays.
 Asleep all month it is $30.21. A single build costs at least 10 minutes awake, 12 cents. History in
 Neon from 13–15 December 2026: 18.8 hours awake over three active days (6.27 hours per active day;
 12.98 hours on the busiest day). Projected from that real usage, 30 days is about 188 hours awake:
-$137.92 machine + $30.00 volume + $0.21 image + ~$0.20 traffic ≈ **$168 a month** (the 40-hour table's
-total is $51.49). Per hour awake the machine is $0.7332. If something keeps it awake all month, the
+$137.92 machine + $30.00 volume + $0.21 image + ~$0.20 traffic ≈ **$168 a month**. Per hour awake the machine is $0.7332. If something keeps it awake all month, the
 machine is 730 h × $0.7332 = $535.24, so set a spending alert.
 Anyone who knows the address can wake it for 2 minutes at a time, which is why the name below is random
 and kept secret.
@@ -91,7 +90,9 @@ buildbuddy.platform(buildbuddy_container_image = "UBUNTU24_04_IMAGE")
 buildbuddy.gcc_toolchain(gcc_major_version = "13")
 ```
 
-Then `bazel test --config=fly //...`.
+Then `bazel test --config=fly //...`. The first time, run `bazel test --config=fly --remote_retries=0 //...`:
+a wrong address then fails at once, and not after the 105 seconds of waiting below. The flag goes
+after `--config=fly`, which would set it back.
 
 The two `retr` lines keep a build alive while the machine restarts, for example in a deploy. By default Bazel
 tries a failed call again 5 times, with 3 seconds of waiting in all, and then the build fails. With them it

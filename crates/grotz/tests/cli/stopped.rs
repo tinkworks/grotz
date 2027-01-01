@@ -130,7 +130,15 @@ fn without_fly_nothing_is_changed_and_it_says_why() {
     fs::remove_file(home.0.join("fly")).unwrap();
     let output = home.run("add a/b");
     assert!(!output.status.success() && !home.config("revoked").exists());
-    assert!(err(&output).contains("can't be run"), "{}", err(&output));
+    assert!(err(&output).contains("can't be run: it isn't here, or what runs it isn't. Install it"), "{}", err(&output));
+}
+
+#[test]
+fn without_a_tenant_the_list_is_empty_and_it_says_how_to_make_one() {
+    let home = Home::new("no-tenants", ASLEEP, KEEP);
+    let output = home.run("list");
+    assert!(output.status.success() && output.stdout.is_empty());
+    assert!(err(&output).contains("grotz tenant add OWNER/REPO"), "{}", err(&output));
 }
 
 #[test]
