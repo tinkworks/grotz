@@ -780,6 +780,45 @@ again costs a few seconds and waiting costs the machine's hour. A tenant with fe
 without the header, get 5 minutes. The main machine stays awake while a
 build runs, since Bazel's calls are open, and keeps executing actions itself.
 
+## Sharing the machine
+
+Buildfarm runs actions in the order they came, so a build of a thousand actions holds up everybody who comes
+after it. With `GROTZ_FAIR=1` on the main machine, the proxy forwards at most 24 `Execute` calls for each
+machine awake (16 run and 8 fetch their inputs) and holds the rest. When one ends, the next comes from the
+tenant with the fewest forwarded, and between equals from the one whose last turn is longest ago; within a
+tenant the oldest goes first. So two tenants that both have enough
+to do get half each, and one alone gets everything. Nothing that runs is stopped: a tenant that arrives waits
+until an action of the others ends. All calls with the old shared key are one tenant.
+
+- Bazel needs no setting. It sees a held action as queued: after 20 s, and every 20 s from then on, the proxy
+  sends what Buildfarm would. If the connection breaks meanwhile, Bazel sends the action again.
+- A slot can be taken without any work behind it, for example by an action that asks for more cores than any
+  machine has. So once a call has waited 30 s and its tenant has less than its even share (the slots divided by
+  the tenants that wait or have one, at least 1), every tenant gets its share at once, above the limit, until a
+  slot comes free again. Those calls wait in Buildfarm's queue, behind what is there.
+- Calls for an action that is running already take no slot: Buildfarm runs it once for all of them.
+- Held calls wake executors as queued ones do. A new executor gets work once Buildfarm counts it, up to 30 s
+  after it has started.
+- `held_ms` in the history is how long a call was held, 0 if it wasn't, and null without `GROTZ_FAIR`; `queue_ms`
+  doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken` and
+  `grotz_held_calls`.
+- `GROTZ_FAIR_SLOTS` replaces the 24, for machines of another size.
+
+Known limits:
+
+- A slot is free when its call ends. Buildfarm goes on with the actions of a cancelled build, so a tenant that
+  cancels and starts again can have one more share at work for each build it cancelled, until those actions end.
+- When all connections break at once, Bazel asks for the actions that run already, and those calls are never
+  held. Others may have got their slots, so for a while more than the limit is forwarded.
+- A call that breaks off while it is held goes to the back of its tenant's line.
+- A call whose client takes nothing of its answer for 30 seconds is ended, so that it gives its slot back.
+- If a tenant's own calls keep its whole share without working, its other calls wait for them. That goes for all
+  who use the old shared key together.
+- The even share bounds how many actions of a tenant Buildfarm has, not how long they take. Behind actions of an
+  hour each, a tenant's share waits in Buildfarm's queue until one ends or an executor comes.
+- Calls that have just gone above the limit can be missing from the queue's length for up to 30 s, so a second or
+  later executor can wake that much later.
+
 ## Against BuildBuddy
 
 - No results pages and no CI runner. Leave out the `--bes_*` flags.

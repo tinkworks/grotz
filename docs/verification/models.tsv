@@ -53,6 +53,8 @@ R2Tier.tla	R2Tier.forgets.cfg	property Finishes	a blob that can't be read is ask
 R2Tier.tla	R2Tier.breaker.cfg	property Finishes	a read that the open breaker ended is not remembered
 FairSlots.tla	FairSlots.cfg	pass	every rule holds
 FairSlots.tla	FairSlots.liveness.cfg	pass	one slot for each machine
+FairSlots.tla	FairSlots.stuck.cfg	pass	slots that never come free don't keep a tenant from its share
+FairSlots.tla	FairSlots.noshare.cfg	property ShareServed	without the even share above the cap
 FairSlots.tla	FairSlots.arrival.cfg	property TakeTurns	the rule before: a tie goes to the call that came first
 FairSlots.tla	FairSlots.fifo.cfg	property FewestFirst	first in, first out
 FairSlots.tla	FairSlots.tie.cfg	property EveryCallServed	a tie always goes to the same tenant
@@ -62,4 +64,4 @@ FairSlots.tla	FairSlots.nowake.cfg	property HeldWakes	the scaler doesn't count h
 FairSlots.tla	FairSlots.overcap.cfg	property CapKept	one slot too many with two machines
 FairSlots.tla	FairSlots.resume.cfg	property CapAlways	known limit: WaitExecution goes above the cap
 FairSlots.tla	FairSlots.twice.cfg	invariant OneSlotPerAction	known limit: one action takes two slots
-FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop
+FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop hold up their own tenant

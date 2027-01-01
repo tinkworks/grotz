@@ -68,6 +68,9 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/bazel" https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
           echo "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  $RUNNER_TEMP/bazel" | sha256sum --check
           sudo install "$RUNNER_TEMP/bazel" /usr/local/bin/bazel
+      - name: Bazel understands calls that are held back
+        run: GROTZ_TEST_BAZEL=1 go test -count=1 -timeout 9m -run TestBazelWithHeldCalls ./proxy
+        timeout-minutes: 10
       - run: docker build --tag grotz .
       - name: It must not start without a key
         run: |
@@ -104,6 +107,9 @@ jobs:
         timeout-minutes: 10
       - name: Two tenants, each with its own results
         run: test/tenants.sh grotz
+        timeout-minutes: 10
+      - name: Two tenants share the machine's slots
+        run: test/fair.sh grotz
         timeout-minutes: 10
       - name: A full cache fails the action instead of waiting for room
         run: test/full.sh grotz

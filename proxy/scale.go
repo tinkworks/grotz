@@ -215,10 +215,20 @@ func scrape(ctx context.Context, addr string) (string, error) {
 	return string(body), err
 }
 
+// queueLength is the number of actions that wait for a machine: in Buildfarm's queue, from the server's
+// metrics, and held back by the proxy. The held ones are known even when the metrics aren't.
+func queueLength(text string, held int) int {
+	queued, ok := gauge(text, "queue_size", `queue_name="cpu"`)
+	if !ok && held == 0 {
+		return unknown
+	}
+	return int(queued) + held
+}
+
 // scale runs in `proxy serve`: it reads the server's queue and writes the number of each executor to
 // ask and the seconds it should wait idle (idle.go), one per line, to the pipe. It logs which builds
 // each was woken for. It never affects calls.
-func scale(ctx context.Context, executors int, seen *builds, pipe io.Writer) {
+func scale(ctx context.Context, executors int, seen *builds, fair *admission, pipe io.Writer) {
 	s := newScaler(executors, seen.idleFor)
 	ticker := time.NewTicker(scalePoll)
 	defer ticker.Stop()
@@ -228,26 +238,33 @@ func scale(ctx context.Context, executors int, seen *builds, pipe io.Writer) {
 			return
 		case now := <-ticker.C:
 			text, err := scrape(ctx, serverMetrics)
-			if err != nil {
-				text = "" // nothing known is nothing to wake for, but builds still keep theirs awake
-			}
-			queued := unknown
-			if n, ok := gauge(text, "queue_size", `queue_name="cpu"`); ok {
-				queued = int(n) + int(seen.held.Load())
-			}
-			for _, a := range s.step(now, queued, seen.open()) {
-				for _, l := range a.added {
-					log.Printf("wake: executor %d for %q, invocation %q", a.executor, l.builder, l.invocation)
-				}
-				if _, err := fmt.Fprintf(pipe, "%d %d\n", a.executor, int(a.idle/time.Second)); err != nil {
-					// `proxy wake` has ended: no executor wakes until the machine starts again, and
-					// builds go on here.
-					log.Printf("wake: %v; executors won't wake until the next start", err)
-					return
-				}
-			}
+			pipe = scaleOnce(s, now, text, err, seen, fair, pipe)
 		}
 	}
+}
+
+// scaleOnce does one round with the server's metrics, or the error from reading them. It returns the pipe,
+// or nil once that is broken: `proxy wake` has ended, and no executor wakes until the machine starts again.
+// Builds go on here, and those executors that are awake still stop, so fair must still hear of it.
+func scaleOnce(s *scaler, now time.Time, text string, err error, seen *builds, fair *admission, pipe io.Writer) io.Writer {
+	if err != nil {
+		text = "" // nothing known is nothing to wake for, but builds still keep theirs awake
+	} else {
+		fair.setMachines(machinesAwake(text))
+	}
+	if pipe == nil {
+		return nil
+	}
+	for _, a := range s.step(now, queueLength(text, int(seen.held.Load())), seen.open()) {
+		for _, l := range a.added {
+			log.Printf("wake: executor %d for %q, invocation %q", a.executor, l.builder, l.invocation)
+		}
+		if _, err := fmt.Fprintf(pipe, "%d %d\n", a.executor, int(a.idle/time.Second)); err != nil {
+			log.Printf("wake: %v; executors won't wake until the next start", err)
+			return nil
+		}
+	}
+	return pipe
 }
 
 // startWake starts `proxy wake` outside the namespace, as nobody, with the key and the executors'

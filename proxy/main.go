@@ -234,9 +234,14 @@ func serve() error {
 	// Executors to wake when actions queue (scale.go), with each repository's gaps between builds
 	// (idle.go).
 	seen := newBuilds()
+	// With GROTZ_FAIR=1, the calls wait here for their tenant's turn (admit.go).
+	fair, err := newAdmission(os.Getenv(fairEnv), os.Getenv(fairSlotsEnv), &seen.held)
+	if err != nil {
+		return err
+	}
 	if v := os.Getenv(wakeFdEnv); v != "" {
 		if wfd, err := strconv.Atoi(v); err == nil {
-			go scale(context.Background(), len(executorNames(os.Getenv(executorsEnv))), seen, os.NewFile(uintptr(wfd), "wake"))
+			go scale(context.Background(), len(executorNames(os.Getenv(executorsEnv))), seen, fair, os.NewFile(uintptr(wfd), "wake"))
 		}
 	}
 
@@ -259,7 +264,8 @@ func serve() error {
 	}
 
 	transport := newTransport()
-	forward := http.Handler(newBuildfarmProxy(buildfarmServer, transport))
+	// What a tenant may not do is refused before it waits for a slot.
+	forward := fair.handler(newBuildfarmProxy(buildfarmServer, transport))
 	if who.root != nil {
 		forward = &namespaces{next: forward, transport: transport, buildfarm: "http://" + buildfarmServer}
 	}
@@ -302,6 +308,7 @@ func serve() error {
 			return
 		case "/metrics/proxy":
 			watch.serveMetrics(w, r)
+			fair.serveMetrics(w, r)
 			return
 		case "/records":
 			watch.serveRecords(w, r)
@@ -314,6 +321,7 @@ func serve() error {
 	}
 
 	server := newServer(http.HandlerFunc(handler))
+	server.RegisterOnShutdown(fair.close)
 
 	stopped := make(chan struct{})
 	go func() {
