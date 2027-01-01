@@ -249,8 +249,9 @@ Three columns say who called and which machine did the work:
 - `tenant`: whose key the call had, as `owner/repo`. It is null for the old shared key, like every row
   from before tenants; the queries call both `legacy`.
 - `worker`: the machine that ran a remote action: `main` for the main machine, and for an executor the
-  first 12 hex digits of the SHA-256 of its worker's name. That name holds the app's name, which is a
-  secret, so it isn't stored. To find an executor's rows:
+  first 12 hex digits of the SHA-256 of its worker's name. That name holds the app's name, which
+  isn't stored in clear; someone who can read this database could still work it out from the hash. To
+  find an executor's rows:
   `printf %s '<EXECUTOR_NAME>:8982' | shasum -a 256 | cut -c1-12`.
 - `exec_ms`: how long the action's program ran, without the queue and the fetching of inputs.
 
