@@ -274,6 +274,10 @@ pub(crate) fn list(settings: &Settings) -> Result<()> {
         let unfinished = if entry.unfinished.is_some() { " (not live yet)" } else { "" };
         let _ = writeln!(lines, "{tenant} {state}{unfinished}");
     }
+    if lines.is_empty() {
+        // Not on stdout, which has one tenant a line.
+        eprintln!("grotz: no tenants of the shared app yet; 'grotz tenant add OWNER/REPO' makes one");
+    }
     say(&lines)
 }
 

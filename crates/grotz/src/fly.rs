@@ -100,6 +100,12 @@ impl Fly {
     }
 
     fn not_run(&self, error: &std::io::Error) -> Error {
-        Error::new(format!("{} can't be run: {error}", self.program.display()))
+        let program = self.program.display();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Error::new(format!(
+                "{program} can't be run: it isn't here, or what runs it isn't. Install it (https://fly.io/docs/flyctl/install/), then 'fly auth login'"
+            ));
+        }
+        Error::new(format!("{program} can't be run: {error}"))
     }
 }
