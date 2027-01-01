@@ -15,12 +15,31 @@ BlueGreen.tla	BlueGreen.no-proven.cfg	property RemovedSafely	blue goes before gr
 BlueGreen.tla	BlueGreen.no-limit.cfg	property Ends	a call that never ends
 BlueGreen.tla	BlueGreen.no-volumes.cfg	property Ends	a volume whose machine was never made
 BlueGreen.tla	BlueGreen.crash.cfg	invariant EveryFileFollows	known limit: files that a crash took, before they were in R2
-TenantKeys.tla	TenantKeys.cfg	pass	every rule, two copies of the list
-TenantKeys.tla	TenantKeys.today.cfg	pass	tenant.sh as it is, one copy of the list
-TenantKeys.tla	TenantKeys.older-copy.cfg	invariant DeadStaysDead	an older copy of the list, never at the same time
-TenantKeys.tla	TenantKeys.no-needlist.cfg	invariant DeadStaysDead	a lost list is begun anew
-TenantKeys.tla	TenantKeys.no-unique.cfg	invariant DeadStaysDead	a change number without a random part
-TenantKeys.tla	TenantKeys.no-lease.cfg	invariant DeadStaysDead	two commands at once
+TenantKeys.tla	TenantKeys.cfg	pass	the tool, one command at a time on two machines
+TenantKeys.tla	TenantKeys.overlap.cfg	pass	the tool, two commands at a time: somebody is told
+TenantKeys.tla	TenantKeys.one.cfg	pass	one machine is never told that another changed tenants
+TenantKeys.tla	TenantKeys.removed-fixed.cfg	pass	with the proposed rule "setagain"
+TenantKeys.tla	TenantKeys.removed.cfg	invariant RemovedStaysRemoved	known flaw: "is revoked already", and an earlier `add` is finished later
+TenantKeys.tla	TenantKeys.overlap-lag.cfg	invariant SomebodyKnows	known limit: `add` trusts an old list, with the proposed rules too
+TenantKeys.tla	TenantKeys.lag-fixed.cfg	pass	Fly's list is behind, with the two proposed rules
+TenantKeys.tla	TenantKeys.lag-fixed-one.cfg	pass	the same on one machine
+TenantKeys.tla	TenantKeys.lag-marker.cfg	invariant OwnMarkers	known flaw: a marker is dropped while Fly's list is behind (#108, 1)
+TenantKeys.tla	TenantKeys.lag-revoked.cfg	invariant DeadStaysDead	known flaw: "is revoked already", while Fly's list is behind
+TenantKeys.tla	TenantKeys.lag-key.cfg	invariant KeyKept	known limit: `add` reports a key while Fly's list is behind
+TenantKeys.tla	TenantKeys.halfway.cfg	invariant EveryKeyKept	known limit: a change that stopped on one machine is finished later
+TenantKeys.tla	TenantKeys.undone.cfg	invariant DeadStaysDead	known limit: two commands at a time
+TenantKeys.tla	TenantKeys.undone-key.cfg	invariant KeyKept	known limit: two commands at a time
+TenantKeys.tla	TenantKeys.no-needfile.cfg	invariant DeadStaysDead	a lost list is begun anew
+TenantKeys.tla	TenantKeys.no-fits.cfg	invariant DeadStaysDead	an older copy of the list is taken
+TenantKeys.tla	TenantKeys.no-fits-key.cfg	invariant KeyKept	an older copy of the list is taken
+TenantKeys.tla	TenantKeys.no-unique.cfg	invariant DeadStaysDead	a marker without a random part
+TenantKeys.tla	TenantKeys.no-newgen.cfg	invariant DeadStaysDead	a tenant that comes back gets its old key
+TenantKeys.tla	TenantKeys.no-setfirst.cfg	invariant DeadStaysDead	the older markers go before the new one is there
+TenantKeys.tla	TenantKeys.no-nextfirst.cfg	invariant OwnMarkers	the file learns the new marker after the app
+TenantKeys.tla	TenantKeys.no-after.cfg	invariant SomebodyKnows	no look at the app after the change
+TenantKeys.tla	TenantKeys.no-revokedwins.cfg	invariant DeadStaysDead	a merge keeps who is live in either file
+TenantKeys.tla	TenantKeys.no-highergen.cfg	invariant DeadStaysDead	a merge keeps the lower generation
+TenantKeys.tla	TenantKeys.no-mergednext.cfg	invariant DeadStaysDead	a merged file counts as finished
 TenantKeys.tla	TenantKeys.unmanaged.cfg	invariant DeadStaysDead	a machine that the secret's change passes over
 R2Tier.tla	R2Tier.cfg	pass	every rule holds
 R2Tier.tla	R2Tier.liveness.cfg	pass	a build ends, whatever the bucket does
