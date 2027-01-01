@@ -304,6 +304,7 @@ deploy_executor() {
   # The executor takes wake requests with the main machine's key only.
   [[ -n $ci ]] || import "GROTZ_KEY=$key" --stage --app "$app"
   if [[ -n $dry ]]; then echo "# volume $volume, $volume_gb GB: a cache of $((bytes / gib)) GB${drop:+; its first start deletes what it kept as a main machine}"; fi
+  [[ -z $before ]] || wait_idle "$app" # it may be running actions
   fly_do deploy --app "$app" --config "$file" --image "$image" --ha=false --yes
   if [[ -n $dry ]]; then
     address=${before:-ADDRESS}
