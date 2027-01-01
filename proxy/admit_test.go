@@ -655,7 +655,8 @@ func newFairRig(t *testing.T) *fairRig {
 		},
 	}
 	rig.rec = newRecorder(rig.lines)
-	calls := rig.a.handler(forward)
+	limits, _ := newTestUsage(t, "*=35:140")
+	calls := limits.wrap(rig.a.handler(forward)) // as in serve
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rig.rec.serve(calls, w, r) })
 	rig.server = newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(withTenant(r.Context(), r.Header.Get("tenant")))

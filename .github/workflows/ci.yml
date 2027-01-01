@@ -153,6 +153,10 @@ jobs:
       - if: matrix.group == 'stops'
         run: test/evicted.sh grotz
         timeout-minutes: 10
+      - if: matrix.group == 'stops'
+        name: A tenant over its storage limit
+        run: test/limits.sh grotz
+        timeout-minutes: 10
       - if: matrix.group == 'executors'
         name: Bazel understands calls that are held back
         run: GROTZ_TEST_BAZEL=1 go test -count=1 -timeout 9m -run TestBazelWithHeldCalls ./proxy

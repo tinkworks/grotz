@@ -1,0 +1,499 @@
+One file for each digest (#123).
+
+Before, the cache kept a blob twice: HASH for an upload, an output or an input that can't be run, and
+HASH_exec for an input that can. Bazel marks every input as one that can, so the first action that read a
+file copied and hashed it again. Now there is one file and one entry, HASH, with mode 0555, and every input
+is a hard link to it.
+
+- An input whose bit says "not executable" is executable in the action. Nothing changes for Bazel, which
+  sets the bit on all inputs. In a directory that is linked as a whole (linkedInputDirectories) the files are
+  copies and still have the mode that the directory gives them. Outputs keep their bit: it is read from
+  the file that the action made.
+- A file that is found missing, and one that is dropped, is reported (onExpire) once, and not if it was
+  stored again in the meantime. Before, both depended on the other copy.
+- A start deletes an old HASH_exec and doesn't count it. It doesn't change the mode of a plain file that
+  lru.txt lists, so a cache from before this patch must be emptied; start.sh does that for a new image.
+- No action can change the file through its link: it is the worker's, has no write bit, and actions run as
+  another user (sandbox/main.go). That was so before, for both copies.
+
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index 020f3a0..172634b 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -400,18 +400,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   private static @Nullable FileEntryKey parseFileEntryKey(String fileName, long size) {
+     String[] components = fileName.split("_");
+ 
+-    if (components.length > 3) {
++    // "_exec" is a blob's second copy, from before one file served both kinds of input. A start
++    // deletes it, as it does all that isn't a key.
++    if (components.length > 2 || components[components.length - 1].equals("exec")) {
+       return null;
+     }
+ 
+-    // executable if last component of plural is "exec"
+-    boolean isExecutable =
+-        components.length > 1 && components[components.length - 1].equals("exec");
+-    if (!isExecutable && components.length > 2) {
+-      return null;
+-    }
+-
+-    boolean hasDigestFunction = components.length == 3 || (!isExecutable && components.length == 2);
++    boolean hasDigestFunction = components.length == 2;
+     DigestUtil digestUtil;
+     if (hasDigestFunction) {
+       digestUtil = DigestUtil.forHash(components[0]);
+@@ -424,18 +419,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+ 
+     try {
+       Digest digest = digestUtil.build(components[hasDigestFunction ? 1 : 0], size);
+-      return new FileEntryKey(getKey(digest, isExecutable), size, isExecutable, digest);
++      return new FileEntryKey(
++          getKey(digest, /* isExecutable= */ true), size, /* isExecutable= */ true, digest);
+     } catch (NumberFormatException e) {
+       return null;
+     }
+   }
+ 
+-  private boolean contains(
++  boolean containsLocal(
+       Digest digest,
+-      boolean isExecutable,
+       build.bazel.remote.execution.v2.Digest.@Nullable Builder result,
+       Consumer<String> onContains) {
+-    String key = getKey(digest, isExecutable);
++    String key = getKey(digest, /* isExecutable= */ false);
+     Entry entry = getEntry(key);
+     if (entry != null && entry.referenceCount < 0) {
+       try {
+@@ -516,15 +511,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return false;
+   }
+ 
+-  boolean containsLocal(
+-      Digest digest,
+-      build.bazel.remote.execution.v2.Digest.@Nullable Builder result,
+-      Consumer<String> onContains) {
+-    /* maybe swap the order here if we're higher in ratio on one side */
+-    return contains(digest, false, result, onContains)
+-        || contains(digest, true, result, onContains);
+-  }
+-
+   @Override
+   public Iterable<build.bazel.remote.execution.v2.Digest> findMissingBlobs(
+       Iterable<build.bazel.remote.execution.v2.Digest> digests, DigestFunction.Value digestFunction)
+@@ -599,51 +585,47 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+       throws IOException {
+     // branch here or above for STARTING
+     log.log(Level.FINER, format("getting input stream for %s", DigestUtil.toString(digest)));
+-    boolean isExecutable = false;
+-    do {
+-      String key = getKey(digest, isExecutable);
+-      Entry e = getEntry(key);
+-      if (e != null) {
+-        InputStream input = null;
+-        try {
+-          input = compressorInputStream(compressor, Files.newInputStream(getPath(digest, key)));
+-          input.skip(offset);
+-        } catch (IOException ioEx) {
+-          if (!(ioEx instanceof NoSuchFileException)) {
+-            readIOErrors.inc();
+-            log.log(
+-                Level.WARNING,
+-                format("error opening %s at %d", DigestUtil.toString(digest), offset),
+-                ioEx);
+-          }
++    String key = getKey(digest, /* isExecutable= */ false);
++    Entry e = getEntry(key);
++    if (e != null) {
++      InputStream input = null;
++      try {
++        input = compressorInputStream(compressor, Files.newInputStream(getPath(digest, key)));
++        input.skip(offset);
++      } catch (IOException ioEx) {
++        if (!(ioEx instanceof NoSuchFileException)) {
++          readIOErrors.inc();
++          log.log(
++              Level.WARNING,
++              format("error opening %s at %d", DigestUtil.toString(digest), offset),
++              ioEx);
++        }
+ 
+-          if (e.referenceCount >= 0) {
+-            boolean removed = false;
+-            synchronized (this) {
+-              invalidateWrite(digest);
+-              // The entry can have expired since it was found, and its key can be stored again. The
+-              // removal would then delete the new entry's file.
+-              if (storage.get(key) == e) { // Intentional reference comparison
+-                safeStorageRemoval(digest, key);
+-                unlinkEntry(e);
+-                removed = true;
+-              }
+-            }
+-            if (removed && isExecutable) {
+-              onExpire.accept(ImmutableList.of(digest));
++        if (e.referenceCount >= 0) {
++          boolean removed = false;
++          synchronized (this) {
++            invalidateWrite(digest);
++            // The entry can have expired since it was found, and its key can be stored again. The
++            // removal would then delete the new entry's file.
++            if (storage.get(key) == e) { // Intentional reference comparison
++              safeStorageRemoval(digest, key);
++              unlinkEntry(e);
++              removed = true;
+             }
+-            e = null;
+           }
++          if (removed && !storage.containsKey(key)) {
++            onExpire.accept(ImmutableList.of(digest));
++          }
++          e = null;
+         }
+-        if (e != null && e.referenceCount >= 0) {
+-          accessed(ImmutableList.of(key));
+-        }
+-        if (input != null) {
+-          return input;
+-        }
+       }
+-      isExecutable = !isExecutable;
+-    } while (isExecutable);
++      if (e != null && e.referenceCount >= 0) {
++        accessed(ImmutableList.of(key));
++      }
++      if (input != null) {
++        return input;
++      }
++    }
+     throw new NoSuchFileException(DigestUtil.toString(digest));
+   }
+ 
+@@ -1673,8 +1655,12 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return digestFunction.toString().toLowerCase() + "_";
+   }
+ 
++  /**
++   * The key of a blob, and the name of its one file. It is executable, and serves the inputs that
++   * are marked so and those that aren't.
++   */
+   public static String getKey(Digest digest, boolean isExecutable) {
+-    return digestFilename(digest) + (isExecutable ? "_exec" : "");
++    return digestFilename(digest);
+   }
+ 
+   public synchronized void decrementReference(String inputFile) throws IOException {
+@@ -1720,8 +1706,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   /**
+    * Recovers the digest a stored key was computed from, for the bookkeeping paths that only carry
+    * the key string (LRU reconciliation, existence checks, removal). Handles blob keys (bare hex or
+-   * {@code <digestfn>_} prefixed, with an optional {@code _exec} suffix) and {@code _dir} keys.
+-   * Returns null if the key is unparseable.
++   * {@code <digestfn>_} prefixed) and {@code _dir} keys. Returns null if the key is unparseable.
+    */
+   protected static @Nullable Digest entryDigest(String key, long size) {
+     if (key.endsWith("_dir")) {
+@@ -2618,8 +2603,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                       }
+                       FileEntryKey fileEntryKey = parseFileEntryKey(expiredKey, expiredEntry.size);
+                       if (fileEntryKey != null
+-                          && storage.containsKey(
+-                              getKey(fileEntryKey.digest(), !fileEntryKey.isExecutable()))) {
++                          && storage.containsKey(expiredKey)) { // stored again in the meantime
+                         return immediateFuture(null);
+                       }
+                       expiredKeyCounter.inc();
+@@ -2803,7 +2787,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           throw new DigestMismatchException(actual, expectedDigest);
+         }
+         try {
+-          setReadOnlyPerms(writePath, isExecutable, fileStore);
++          setReadOnlyPerms(writePath, /* executable= */ true, fileStore);
+         } catch (IOException e) {
+           dischargeAndNotify(writeKey, blobSizeInBytes);
+           throw e;
+diff --git a/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java b/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java
+index 36d1723..5e5f12b 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java
++++ b/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java
+@@ -343,7 +343,9 @@ public class LegacyDirectoryCFC extends CASFileCache {
+             // inspire directory deletion for mismatched hash
+             return null;
+           }
+-          boolean isExecutable = e.key.endsWith("_exec");
++          // Every file of the cache is executable, so what the directory said of this one is lost.
++          // If it said otherwise, the digest won't match and the directory is fetched again.
++          boolean isExecutable = true;
+           b.addFilesBuilder()
+               .setName(name)
+               .setDigest(DigestUtil.toDigest(digest))
+diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+index 40df771..b88c5aa 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+@@ -38,6 +38,7 @@ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.verifyNoInteractions;
++import static org.mockito.Mockito.verifyNoMoreInteractions;
+ import static org.mockito.Mockito.when;
+ 
+ import build.bazel.remote.execution.v2.Compressor;
+@@ -51,6 +52,7 @@ import build.buildfarm.cas.ContentAddressableStorage.Blob;
+ import build.buildfarm.cas.DigestMismatchException;
+ import build.buildfarm.cas.cfc.CASFileCache.CancellableOutputStream;
+ import build.buildfarm.cas.cfc.CASFileCache.Entry;
++import build.buildfarm.cas.cfc.CASFileCache.PathResult;
+ import build.buildfarm.common.CacheFullException;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.HashFunction;
+@@ -65,6 +67,7 @@ import build.buildfarm.v1test.Digest;
+ import com.github.luben.zstd.Zstd;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Iterables;
+ import com.google.common.collect.Maps;
+ import com.google.common.jimfs.Configuration;
+@@ -468,6 +471,86 @@ class CASFileCacheTest {
+     assertThat(Files.isExecutable(path)).isTrue();
+   }
+ 
++  private void assertOneFile(Digest digest, int referenceCount) throws IOException {
++    String key = fileCache.getKey(digest, /* isExecutable= */ false);
++    assertThat(storage.keySet()).containsExactly(key);
++    assertThat(storage.get(key).referenceCount).isEqualTo(referenceCount);
++    assertThat(fileCache.size()).isEqualTo(estimateSizeOnDisk(digest.getSize()));
++    Path path = fileCache.getPath(digest, key);
++    assertThat(Files.isExecutable(path)).isTrue();
++    List<String> names = new ArrayList<>();
++    try (DirectoryStream<Path> files = Files.newDirectoryStream(path.getParent())) {
++      for (Path file : files) {
++        names.add(file.getFileName().toString());
++      }
++    }
++    assertThat(names).containsExactly(key);
++  }
++
++  @Test
++  public void anUploadServesExecutableInputsAndOthers() throws Exception {
++    Blob blob = new Blob(ByteString.copyFromUtf8("for all inputs"), DIGEST_UTIL);
++    Digest digest = blob.getDigest();
++    fileCache.put(blob);
++
++    PathResult executable = fileCache.put(digest, /* isExecutable= */ true);
++    PathResult plain = fileCache.put(digest, /* isExecutable= */ false);
++
++    assertThat(executable.isMissed()).isFalse();
++    assertThat(plain.isMissed()).isFalse();
++    assertThat(executable.path().equals(plain.path())).isTrue();
++    assertOneFile(digest, /* referenceCount= */ 2);
++  }
++
++  @Test
++  public void fetchThatEndsAfterAnUploadSharesItsFile() throws Exception {
++    Blob blob = new Blob(ByteString.copyFromUtf8("uploaded and fetched"), DIGEST_UTIL);
++    Digest digest = blob.getDigest();
++    CountDownLatch fetches = new CountDownLatch(1);
++    CountDownLatch mayCommit = new CountDownLatch(1);
++    AtomicReference<Thread> fetcher = new AtomicReference<>();
++    blobs =
++        contentsThatHold(ImmutableMap.of(digest, blob.getData()), fetcher, fetches, mayCommit);
++    Future<PathResult> fetched =
++        putService.submit(
++            () -> {
++              fetcher.set(Thread.currentThread());
++              return fileCache.put(digest, /* isExecutable= */ true);
++            });
++    fetches.await();
++    try {
++      fileCache.put(blob);
++    } finally {
++      mayCommit.countDown();
++    }
++    fetched.get();
++
++    assertOneFile(digest, /* referenceCount= */ 1);
++  }
++
++  @Test
++  public void fetchCompletesAnOpenUploadOfTheSameBlob() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("fetched during its upload");
++    Digest digest = DIGEST_UTIL.compute(content);
++    blobs.put(digest, content);
++    Write write =
++        fileCache.getWrite(
++            Compressor.Value.IDENTITY,
++            digest,
++            UUID.randomUUID(),
++            RequestMetadata.getDefaultInstance());
++    OutputStream out = write.getOutput(1, SECONDS, () -> {});
++    content.substring(0, 5).writeTo(out);
++
++    fileCache.put(digest, /* isExecutable= */ true);
++
++    assertThat(write.getFuture().get(1, SECONDS)).isEqualTo(digest.getSize());
++    expireService.submit(() -> {}).get(); // the upload's own file is deleted there
++    out.close();
++    assertThat(write.isComplete()).isTrue();
++    assertOneFile(digest, /* referenceCount= */ 1);
++  }
++
+   @Test
+   public void putDirectoryCreatesTree() throws IOException, InterruptedException {
+     ByteString file = ByteString.copyFromUtf8("Peanut Butter");
+@@ -851,7 +934,8 @@ class CASFileCacheTest {
+     ByteString blob = ByteString.copyFromUtf8("blob");
+     Digest blobDigest = DIGEST_UTIL.compute(blob);
+     Path path = fileCache.getPath(blobDigest, fileCache.getKey(blobDigest, false));
+-    Path execPath = fileCache.getPath(blobDigest, fileCache.getKey(blobDigest, true));
++    Path execPath =
++        fileCache.getPath(blobDigest, fileCache.getKey(blobDigest, false) + "_exec");
+     Files.write(path, blob.toByteArray());
+     EvenMoreFiles.setReadOnlyPerms(path, false, fileStore);
+     Files.write(execPath, blob.toByteArray());
+@@ -859,13 +943,45 @@ class CASFileCacheTest {
+ 
+     fileCache.start(false).get();
+ 
+-    assertThat(storage.size()).isEqualTo(2);
++    // the second copy is from before one file served both, and is neither listed nor counted
++    assertThat(storage.keySet()).containsExactly(fileCache.getKey(blobDigest, false));
++    assertThat(Files.exists(execPath)).isFalse();
++    assertThat(fileCache.size())
++        .isEqualTo(
++            CASFileCache.estimateSizeOnDisk(
++                blob.size(), fileCache.blockSize, /* isHardlink= */ false));
++    assertThat(Files.isExecutable(path)).isTrue();
+ 
+     // explicitly not providing blob via blobs, this would throw if fetched from factory
+     //
+     // FIXME https://github.com/google/truth/issues/285 assertThat(Path) is ambiguous
+     assertThat(fileCache.put(blobDigest, false).path().equals(path)).isTrue();
+-    assertThat(fileCache.put(blobDigest, true).path().equals(execPath)).isTrue();
++    assertThat(fileCache.put(blobDigest, true).path().equals(path)).isTrue();
++  }
++
++  @Test
++  public void startDeletesAListedSecondCopy() throws Exception {
++    ByteString blob = ByteString.copyFromUtf8("listed twice");
++    Digest digest = DIGEST_UTIL.compute(blob);
++    String key = fileCache.getKey(digest, false);
++    Path path = fileCache.getPath(digest, key);
++    Path execPath = fileCache.getPath(digest, key + "_exec");
++    Files.write(path, blob.toByteArray());
++    Files.write(execPath, blob.toByteArray());
++    Files.write(
++        root.resolve("lru.txt"),
++        ImmutableList.of(key + "_exec," + blob.size(), key + "," + blob.size()),
++        StandardCharsets.UTF_8);
++
++    fileCache.start(false).get();
++
++    assertThat(storage.keySet()).containsExactly(key);
++    assertThat(Files.exists(path)).isTrue();
++    assertThat(Files.exists(execPath)).isFalse();
++    assertThat(fileCache.size())
++        .isEqualTo(
++            CASFileCache.estimateSizeOnDisk(
++                blob.size(), fileCache.blockSize, /* isHardlink= */ false));
+   }
+ 
+   @Test
+@@ -906,7 +1022,8 @@ class CASFileCacheTest {
+     ByteString blob = ByteString.copyFromUtf8("blob");
+     Digest blobDigest = DIGEST_UTIL.compute(blob);
+     Path path = fileCache.getPath(blobDigest, fileCache.getKey(blobDigest, false));
+-    Path execPath = fileCache.getPath(blobDigest, fileCache.getKey(blobDigest, true));
++    Path execPath =
++        fileCache.getPath(blobDigest, fileCache.getKey(blobDigest, false) + "_exec");
+     Files.write(path, blob.toByteArray());
+     EvenMoreFiles.setReadOnlyPerms(path, false, fileStore);
+     Files.write(execPath, blob.toByteArray());
+@@ -1598,6 +1715,11 @@ class CASFileCacheTest {
+         NoSuchFileException.class,
+         () -> fileCache.newInput(Compressor.Value.IDENTITY, blob.getDigest(), /* offset= */ 0));
+     assertThat(storage.containsKey(key)).isFalse();
++    // others must not be sent here for it, and hear that once
++    assertThrows(
++        NoSuchFileException.class,
++        () -> fileCache.newInput(Compressor.Value.IDENTITY, blob.getDigest(), /* offset= */ 0));
++    verify(onExpire, times(1)).accept(ImmutableList.of(blob.getDigest()));
+   }
+ 
+   @Test
+@@ -1757,33 +1879,51 @@ class CASFileCacheTest {
+   }
+ 
+   @Test
+-  public void duplicateExpiredEntrySuppressesDigestExpiration()
++  public void expirationOfABlobPutBothWaysIsReportedOnce()
+       throws IOException, InterruptedException {
+-    Blob expiringBlob;
+-    try (ByteString.Output out = ByteString.newOutput(10000)) {
+-      for (int i = 0; i < 10000; i++) {
+-        out.write(0);
++    Blob expiringBlob = new Blob(ByteString.copyFrom(new byte[10000]), DIGEST_UTIL);
++    Digest digest = expiringBlob.getDigest();
++    fileCache.put(expiringBlob);
++    decrementReference(fileCache.put(digest, /* isExecutable= */ false).path());
++    decrementReference(fileCache.put(digest, /* isExecutable= */ true).path());
++    assertThat(storage).hasSize(1);
++
++    // doesn't fit beside it
++    fileCache.put(new Blob(ByteString.copyFrom(new byte[16384]), DIGEST_UTIL));
++
++    verify(onExpire, times(1)).accept(ImmutableSet.of(digest));
++    verifyNoMoreInteractions(onExpire);
++    String expiredKey = fileCache.getKey(digest, /* isExecutable= */ false);
++    assertThat(storage.containsKey(expiredKey)).isFalse();
++    assertThat(Files.exists(fileCache.getPath(digest, expiredKey))).isFalse();
++  }
++
++  @Test
++  public void expirationOfABlobStoredAgainIsNotReported() throws Exception {
++    Blob expiringBlob = new Blob(ByteString.copyFrom(new byte[10000]), DIGEST_UTIL);
++    String key = fileCache.getKey(expiringBlob.getDigest(), /* isExecutable= */ false);
++    fileCache.put(expiringBlob);
++
++    // what follows an expiration runs here, so it waits
++    CountDownLatch storedAgain = new CountDownLatch(1);
++    expireService.execute(() -> awaitUninterruptibly(storedAgain));
++    Future<?> put =
++        putService.submit(
++            () -> {
++              fileCache.put(new Blob(ByteString.copyFrom(new byte[16384]), DIGEST_UTIL));
++              return null;
++            });
++    try {
++      while (storage.containsKey(key)) {
++        Thread.sleep(1);
+       }
+-      expiringBlob = new Blob(out.toByteString(), DIGEST_UTIL);
++      storage.put(key, new Entry(key, 10000, Deadline.after(10, SECONDS)));
++    } finally {
++      storedAgain.countDown();
+     }
+-    blobs.put(expiringBlob.getDigest(), expiringBlob.getData());
+-    decrementReference(
+-        fileCache
+-            .put(expiringBlob.getDigest(), /* isExecutable= */ false)
+-            .path()); // expected eviction
+-    blobs.clear();
+-    decrementReference(
+-        fileCache
+-            .put(expiringBlob.getDigest(), /* isExecutable= */ true)
+-            .path()); // should be fed from storage directly, not through delegate
+-
+-    fileCache.put(new Blob(ByteString.copyFromUtf8("Hello, World"), DIGEST_UTIL));
++    put.get();
+ 
+     verifyNoInteractions(onExpire);
+-    // assert expiration of non-executable digest
+-    String expiringKey = fileCache.getKey(expiringBlob.getDigest(), /* isExecutable= */ false);
+-    assertThat(storage.containsKey(expiringKey)).isFalse();
+-    assertThat(Files.exists(fileCache.getPath(expiringBlob.getDigest(), expiringKey))).isFalse();
+   }
+ 
+   @SuppressWarnings("unchecked")

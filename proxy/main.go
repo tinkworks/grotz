@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -94,6 +95,9 @@ func readKey() ([32]byte, error) {
 // takes over, so the first call after a wake-up waits instead of failing.
 func listen(command []string) error {
 	if _, err := readTenants(); err != nil {
+		return err
+	}
+	if _, err := parseLimits(os.Getenv(limitsEnv)); err != nil {
 		return err
 	}
 	listener, err := net.Listen("tcp", ":8080")
@@ -219,11 +223,18 @@ func serve() error {
 	if err != nil {
 		return err
 	}
+	limits, err := newUsage(os.Getenv(limitsEnv), filepath.Join(recordsDir, usageFileName))
+	if err != nil {
+		return err
+	}
+	defer limits.save()
+	go limits.run()
 	// Without HISTORY_FD (no DATABASE_URL), calls go straight through, unrecorded.
 	var rec *recorder
 	if v := os.Getenv("HISTORY_FD"); v != "" {
 		if hfd, err := strconv.Atoi(v); err == nil {
 			rec = newRecorder(os.NewFile(uintptr(hfd), "history"))
+			rec.limits = limits
 			defer rec.close()
 		}
 	}
@@ -232,12 +243,13 @@ func serve() error {
 	if pages != nil {
 		defer pages.close()
 	}
-	if rec != nil || pages != nil {
+	if rec != nil || pages != nil || limits != nil {
 		// start.sh ends this with TERM before the history and the results: write out what is waiting first.
 		terminated := make(chan os.Signal, 1)
 		signal.Notify(terminated, syscall.SIGTERM)
 		go func() {
 			<-terminated
+			limits.save()
 			if pages != nil {
 				pages.close()
 			}
@@ -292,9 +304,11 @@ func serve() error {
 
 	var active, lastUsed atomic.Int64
 	lastUsed.Store(time.Now().Add(min(wakeGrace, idle) - idle).UnixNano())
-	next := forward
+	// Inside the history, so that it has the refused calls too.
+	limited := limits.wrap(forward)
+	next := limited
 	if rec != nil {
-		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(forward, w, r) })
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(limited, w, r) })
 	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
@@ -335,6 +349,9 @@ func serve() error {
 		case "/metrics/proxy":
 			watch.serveMetrics(w, r)
 			fair.serveMetrics(w, r)
+			if r.Method == http.MethodGet {
+				limits.writeMetrics(w)
+			}
 			return
 		case "/records":
 			watch.serveRecords(w, r)
@@ -389,6 +406,9 @@ func newBuildfarmProxy(address string, transport http.RoundTripper) *httputil.Re
 		// No FlushInterval. Streams are flushed at once without it, and with it an error's headers
 		// are sometimes flushed before its end, which Bazel reports as "unexpected EOS".
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, errOverLimit) {
+				return // usage.go cut the upload off, and answers
+			}
 			if r.Context().Err() == nil {
 				log.Printf("buildfarm: %v", err)
 			}
