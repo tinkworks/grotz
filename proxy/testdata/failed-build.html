@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-7sn8DERPWpct8l/5oWwbrtVe8ZMqxT1f12XNqGUHAj0='; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>Failed: owner/repo test</title>
+<style>:root { color-scheme: light dark; --back: #fff; --text: #1c1e21; --quiet: #5b6067; --line: #d8dbe0; --box: #f5f6f8; --good: #12703a; --bad: #b3261e; --open: #7a5200; }
+@media (prefers-color-scheme: dark) {
+  :root { --back: #15171a; --text: #e6e8eb; --quiet: #a2a8b0; --line: #34383e; --box: #1e2125; --good: #6fd197; --bad: #ff8f86; --open: #e8bb62; }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 64rem; padding: 1.25rem 1rem 3rem; background: var(--back); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; overflow-wrap: anywhere; }
+h1 { margin: 0; font-size: 1.7rem; line-height: 1.25; }
+h2 { margin: 2rem 0 .5rem; font-size: 1.2rem; }
+h3 { margin: 1.25rem 0 .25rem; font: 600 1rem/1.4 ui-monospace, monospace; }
+p { margin: .25rem 0; }
+.good { color: var(--good); }
+.bad { color: var(--bad); }
+.open { color: var(--open); }
+.quiet { color: var(--quiet); }
+.note { margin: 1rem 0; padding: .5rem .75rem; border-left: 4px solid var(--open); background: var(--box); }
+pre { margin: .5rem 0; padding: .75rem; border: 1px solid var(--line); border-radius: 6px; background: var(--box); font: .8125rem/1.45 ui-monospace, monospace; white-space: pre-wrap; tab-size: 4; }
+code { font: .875rem ui-monospace, monospace; }
+ul { margin: .25rem 0; padding-left: 1.25rem; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; margin: .5rem 0; }
+dt { color: var(--quiet); }
+dd { margin: 0; }
+summary { cursor: pointer; margin-top: 2rem; font-size: 1.2rem; font-weight: 600; }
+footer { margin-top: 2.5rem; padding-top: .75rem; border-top: 1px solid var(--line); font-size: .875rem; }
+</style>
+</head>
+<body>
+<header>
+<h1 class="bad">Failed</h1>
+<p><code>bazel test //:greeting_test //:fails //:needs_fails //:failing_test</code></p>
+<p class="quiet">owner/repo · 2027-01-01 14:34:36 UTC · 11 s · exit code 1 (BUILD_FAILURE)</p>
+<p>3 targets with errors. 2 targets built. Tests: 1 passed, 1 failed.</p>
+</header>
+<section>
+<h2>What failed</h2>
+<h3>//:fails</h3>
+<span class="quiet">Wasn't built. Genrule failed with exit code 3. </span>
+<pre>ERROR: /src/BUILD.bazel:114:8: Executing genrule //:fails failed: (Exit 3): bash failed: error executing Genrule command (from genrule rule target //:fails) [command removed]
+the reason it fails
+password=[removed]</pre>
+<h3>//:failing_test</h3>
+<span class="quiet">Test failed, 0.0 s.</span>
+<pre>FAIL: //:failing_test (Exit 1) (see /tmp/out/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-fastbuild/testlogs/failing_test/test.log)</pre>
+<pre>==================== Test output for //:failing_test:
+expected 4, got 5
+================================================================================</pre>
+</section>
+<section>
+<h2>Also failed</h2>
+<ul>
+<li><code>//:needs_fails</code> <span class="quiet">Wasn't built. </span></li>
+</ul>
+</section>
+<section>
+<h2>Metrics</h2>
+<dl>
+<dt>Actions run</dt><dd>19</dd>
+<dt>internal</dt><dd>11</dd>
+<dt>local</dt><dd>10</dd>
+<dt>Time</dt><dd>9.5 s</dd>
+<dt>Critical path</dt><dd>0.2 s</dd>
+<dt>Bazel's CPU time</dt><dd>20 s</dd>
+<dt>Action cache on the client</dt><dd>0 hits, 19 misses</dd>
+</dl>
+</section>
+<details>
+<summary>The terminal's output</summary>
+<pre>ERROR: /src/BUILD.bazel:114:8: Executing genrule //:fails failed: (Exit 3): bash failed: error executing Genrule command (from genrule rule target //:fails) [command removed]
+the reason it fails
+password=[removed]
+INFO: Analyzed 4 targets (96 packages loaded, 953 targets configured).
+FAIL: //:failing_test (Exit 1) (see /tmp/out/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-fastbuild/testlogs/failing_test/test.log)
+INFO: From Testing //:failing_test:
+==================== Test output for //:failing_test:
+expected 4, got 5
+================================================================================
+INFO: Build succeeded for only 2 of 4 top-level targets
+INFO: Found 2 targets and 2 test targets...
+INFO: Elapsed time: 10.972s, Critical Path: 0.21s
+INFO: 19 processes: 11 internal, 10 local.
+ERROR: Build did NOT complete successfully
+FAILED:
+//:greeting_test                                                         PASSED in 0.0s
+//:failing_test                                                          FAILED in 0.0s
+  /tmp/out/f8087e59fd95af1ae29e8fcb7ff1a3dc/execroot/_main/bazel-out/aarch64-fastbuild/testlogs/failing_test/test.log
+
+Executed 2 out of 2 tests: 1 test passes and 1 fails locally.
+There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.
+</pre>
+</details>
+<footer class="quiet">
+<p>Invocation 5b1c0f5e-6d1f-4c39-9a53-0c1f6c7c9a01 · Bazel 9.3.3</p>
+<p>Command lines, options and the environment aren't kept, and what looks like a secret is removed.</p>
+</footer>
+</body>
+</html>
+

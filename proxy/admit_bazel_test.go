@@ -36,14 +36,14 @@ type fakeExecution struct {
 	runs     int
 }
 
-func digestMessage(blob []byte) []byte {
+func resultsDigest(blob []byte) []byte {
 	sum := sha256.Sum256(blob)
 	m := appendField(nil, 1, []byte(hex.EncodeToString(sum[:])))
 	return binary.AppendUvarint(append(m, 2<<3), uint64(len(blob)))
 }
 
 func (f *fakeExecution) store(blob []byte) []byte {
-	d := digestMessage(blob)
+	d := resultsDigest(blob)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.blobs[string(lengthField(d, 1))] = blob

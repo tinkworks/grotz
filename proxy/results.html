@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-{{styleSum}}'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>{{.Outcome}}: {{.Tenant}}{{with .Command}} {{.}}{{end}}</title>
+<style>{{style}}</style>
+</head>
+<body>
+<header>
+<h1 class="{{.Tone}}">{{.Outcome}}</h1>
+<p><code>bazel {{.Command}}{{range .Patterns}} {{.}}{{end}}</code>{{if .MorePatterns}} and {{.MorePatterns}} more{{end}}</p>
+<p class="quiet">{{.Tenant}}{{if .Started}} · {{when .Started}}{{end}}{{if .Took}} · {{took .Took}}{{end}}{{if .ExitKnown}} · exit code {{.ExitCode}}{{with .ExitName}} ({{.}}){{end}}{{end}}</p>
+<p>{{if .Failures}}{{plural (len .Failures) "target" "targets"}} with errors. {{end}}{{if .Built}}{{plural .Built "target" "targets"}} built. {{end}}{{if .NotBuilt}}{{plural .NotBuilt "target" "targets"}} skipped or not reached. {{end}}{{if or .TestsPassed .TestsFailed .TestsFlaky}}Tests: {{.TestsPassed}} passed{{if .TestsFlaky}}, {{.TestsFlaky}} flaky{{end}}{{if .TestsFailed}}, {{.TestsFailed}} failed{{end}}.{{end}}</p>
+</header>
+{{- if .Rival}}
+<p class="note"><strong>Don't rely on this page.</strong> Two clients sent events for this build at the same time.</p>
+{{- end}}
+{{- if eq .State "running"}}
+<p class="note">The build was still running at {{when .Seen}}. Load this page again for more.</p>
+{{- else if eq .State "lost"}}
+<p class="note">The last event came at {{when .Seen}}. The build was killed, or its connection was lost.</p>
+{{- end}}
+{{- if .Partial}}
+<p class="note">Some events are missing, for example because the machine restarted during the build.</p>
+{{- end}}
+{{- if gt .Connections 1}}
+<p class="note">The events came over {{.Connections}} connections, one after the other. Bazel does that when a connection breaks.</p>
+{{- end}}
+{{- with .Explained}}
+<section>
+<h2>What failed</h2>
+{{- range .}}
+<h3>{{.Label}}</h3>
+{{template "about" .}}
+{{- range .Errors}}
+<pre>{{.}}</pre>
+{{- end}}
+{{- end}}
+</section>
+{{- end}}
+{{- with .Errors}}
+<section>
+<h2>Other errors</h2>
+{{- range .}}
+<pre>{{.}}</pre>
+{{- end}}
+</section>
+{{- end}}
+{{- if .MoreErrors}}
+<p class="quiet">{{plural .MoreErrors "more error is" "more errors are"}} not shown.</p>
+{{- end}}
+{{- with .Others}}
+<section>
+<h2>{{if $.Explained}}Also failed{{else}}What failed{{end}}</h2>
+<ul>
+{{- range .}}
+<li><code>{{.Label}}</code> {{template "about" .}}</li>
+{{- end}}
+</ul>
+</section>
+{{- end}}
+{{- if .MoreFailures}}
+<p class="quiet">{{plural .MoreFailures "more failure is" "more failures are"}} not shown.</p>
+{{- end}}
+{{- with .Metrics}}
+<section>
+<h2>Metrics</h2>
+<dl>
+<dt>Actions run</dt><dd>{{.Actions}}</dd>
+{{- range .Runners}}{{if ne .Name "total"}}
+<dt>{{.Name}}</dt><dd>{{.Count}}</dd>
+{{- end}}{{end}}
+<dt>Time</dt><dd>{{took .WallMillis}}</dd>
+<dt>Critical path</dt><dd>{{took .CriticalPath}}</dd>
+<dt>Bazel's CPU time</dt><dd>{{took .CPUMillis}}</dd>
+<dt>Action cache on the client</dt><dd>{{.CacheHits}} hits, {{.CacheMisses}} misses</dd>
+</dl>
+</section>
+{{- end}}
+{{- if or .Terminal .TerminalCut}}
+<details>
+<summary>{{if .TerminalCut}}The end of the terminal's output{{else}}The terminal's output{{end}}</summary>
+<pre>{{.Terminal}}</pre>
+</details>
+{{- end}}
+<footer class="quiet">
+<p>Invocation {{.Invocation}}{{with .Bazel}} · Bazel {{.}}{{end}}</p>
+<p>Command lines, options and the environment aren't kept, and what looks like a secret is removed.</p>
+</footer>
+</body>
+</html>
+{{define "about"}}<span class="quiet">
+{{- if .Target}}Wasn't built. {{end}}
+{{- with .Reason}}{{test .}}. {{end}}
+{{- range .Actions}}{{.Mnemonic}} failed{{if .Exit}} with exit code {{.Exit}}{{end}}. {{end}}
+{{- with .Test}}Test {{test .Status}}{{if gt .Attempts 1}} in {{.Attempts}} attempts{{end}}, {{took .Millis}}.{{end}}
+{{- ""}}</span>{{end}}
