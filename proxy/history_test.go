@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -370,7 +372,7 @@ func TestBatcherAddsClientColumnBeforeInserting(t *testing.T) {
 			insert = i
 		}
 	}
-	if alter < 0 || insert < 0 || alter > insert || !strings.Contains(queries[insert], "configuration, client, queue_ms)") {
+	if alter < 0 || insert < 0 || alter > insert || !strings.Contains(queries[insert], "configuration, client, queue_ms,") {
 		t.Errorf("queries: %q", queries)
 	}
 }
@@ -399,8 +401,9 @@ func TestBatcherSizesAndEnd(t *testing.T) {
 	if f.inserts[2][0]["millis"] != 6.0 {
 		t.Errorf("last row %v", f.inserts[2][0])
 	}
-	// The table, its two added columns and its two indexes once, then the three inserts.
-	if f.queries != 8 {
+	// The table, its three statements that add columns and its two indexes once, then the three
+	// inserts.
+	if f.queries != 9 {
 		t.Errorf("%d queries", f.queries)
 	}
 	for _, h := range f.headers {
@@ -476,5 +479,63 @@ func TestClientTakesLastValue(t *testing.T) {
 	h.Add(clientHeader, "o/r/ci")
 	if got := lastValue(h, clientHeader); got != "o/r/ci" {
 		t.Fatalf("got %q, want the command line's o/r/ci", got)
+	}
+}
+
+// The columns of the tenant and of the worker are added to an older table before the first insert,
+// which names them, and all can be null for the version before.
+func TestBatcherAddsTenantColumns(t *testing.T) {
+	var queries []string
+	b := &batcher{db: queryFunc(func(q string) error { queries = append(queries, q); return nil }),
+		size: 1, interval: time.Hour, logf: t.Fatalf}
+	b.run(strings.NewReader(lines(1)))
+	all := strings.Join(queries, ";\n")
+	before, after, found := strings.Cut(all, "insert into calls")
+	if !found {
+		t.Fatalf("no insert: %q", queries)
+	}
+	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint"} {
+		if !strings.Contains(before, "add column if not exists "+column) {
+			t.Errorf("%s is not added to an old table", column)
+		}
+		if strings.Contains(before, column+" not null") {
+			t.Errorf("%s must be nullable", column)
+		}
+	}
+	if strings.Count(after, "tenant, worker, exec_ms") != 2 {
+		t.Errorf("the insert doesn't name the columns: %s", after)
+	}
+}
+
+func TestRecorderWritesTenant(t *testing.T) {
+	read, write := io.Pipe()
+	rec := newRecorder(write)
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	go func() {
+		for _, tenant := range []string{"acme/app", legacyTenant, ""} {
+			r := httptest.NewRequest("POST", "/a.B/C", nil)
+			if tenant != "" {
+				r = r.WithContext(withTenant(r.Context(), tenant))
+			}
+			// What the caller says about itself is not the tenant.
+			r.Header.Set("x-grotz-tenant", "other/app")
+			rec.serve(next, httptest.NewRecorder(), r)
+		}
+		rec.close()
+	}()
+	var got []string
+	scanner := bufio.NewScanner(read)
+	for scanner.Scan() {
+		var columns map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &columns); err != nil {
+			t.Fatal(err)
+		}
+		tenant, ok := columns["tenant"]
+		got = append(got, fmt.Sprint(ok, " ", tenant))
+	}
+	// The old key's rows are null, as those from before tenants are.
+	want := []string{"true acme/app", "false <nil>", "false <nil>"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
