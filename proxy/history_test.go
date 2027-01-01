@@ -494,7 +494,7 @@ func TestBatcherAddsTenantColumns(t *testing.T) {
 	if !found {
 		t.Fatalf("no insert: %q", queries)
 	}
-	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint"} {
+	for _, column := range []string{"tenant text", "worker text", "exec_ms bigint", "held_ms bigint"} {
 		if !strings.Contains(before, "add column if not exists "+column) {
 			t.Errorf("%s is not added to an old table", column)
 		}
@@ -502,7 +502,7 @@ func TestBatcherAddsTenantColumns(t *testing.T) {
 			t.Errorf("%s must be nullable", column)
 		}
 	}
-	if strings.Count(after, "tenant, worker, exec_ms") != 2 {
+	if strings.Count(after, "tenant, worker, exec_ms, held_ms") != 2 {
 		t.Errorf("the insert doesn't name the columns: %s", after)
 	}
 }

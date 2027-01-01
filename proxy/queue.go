@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const (
@@ -25,6 +26,7 @@ type queueSniffer struct {
 	queueMs  *int64
 	worker   string
 	execMs   *int64
+	heldMs   *int64 // how long the proxy held the call back (admit.go)
 }
 
 func newQueueSniffer(path string) *queueSniffer {
@@ -76,6 +78,12 @@ func (w *sniffWriter) Write(p []byte) (int, error) {
 		w.sniff.Write(p[:n])
 	}
 	return n, err
+}
+
+// setHeld notes how long the call was held back.
+func (w *sniffWriter) setHeld(held time.Duration) {
+	ms := held.Milliseconds()
+	w.sniff.heldMs = &ms
 }
 
 func (w *sniffWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

@@ -1,0 +1,499 @@
+package main
+
+// Fair shares of the machine (#91). Buildfarm's queue is first in, first out, and nothing can be moved in
+// it, so a tenant with a thousand compiles would have them all done before another's first. With
+// GROTZ_FAIR=1 the proxy forwards only as many Execute calls as the machines awake can work on and holds
+// the rest. When one ends, the next comes from the tenant with the fewest forwarded, and of one tenant
+// the oldest goes first. A tenant alone gets every slot.
+//
+// To Bazel a held call looks like one in Buildfarm's queue: it gets an Operation in the stage QUEUED now
+// and then. Bazel takes the name of the last Operation it saw for the call's, so the name may change once
+// Buildfarm answers. If the call breaks off before that, Bazel asks for the made-up name with
+// WaitExecution, gets NOT_FOUND and calls Execute again (its GrpcRemoteExecutor, 9.3.3).
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	fairEnv      = "GROTZ_FAIR"       // 1: on
+	fairSlotsEnv = "GROTZ_FAIR_SLOTS" // instead of slotsPerMachine, for tests and other machines
+
+	// What a machine works on at once: 16 actions run and 8 fetch their inputs (buildfarm.yml,
+	// start-executor.sh). Any more would wait in Buildfarm's queue, in the order they came.
+	slotsPerMachine = 24
+
+	// The pace of Buildfarm's own keepalives (executeKeepaliveAfterSeconds in buildfarm.yml), which Fly's
+	// idle_timeout allows for. The first comes only after this time too: a call held for less is passed on
+	// untouched, and one that fails before Bazel has a name costs it one retry instead of two.
+	heldKeepalive = 20 * time.Second
+	heldName      = "grotz-held/"
+
+	waitPathSuffix = "Execution/WaitExecution"
+	// Requests of Execute and WaitExecution are a digest or a name. A larger one isn't looked into.
+	maxPeek = 4 << 10
+)
+
+// ticket is an Execute or WaitExecution call, from its arrival to its end.
+type ticket struct {
+	tenant string
+	// work names what Buildfarm does for the call. Calls for the same work take one slot together.
+	work      string
+	number    uint64        // in order of arrival
+	ready     chan struct{} // closed when the call may be forwarded
+	forwarded bool
+	charged   bool // it takes a slot
+}
+
+// share is what one tenant has.
+type share struct {
+	charged int
+	waiting []*ticket // oldest first
+}
+
+// admission decides which calls are forwarded. Its methods may be called on nil, which is GROTZ_FAIR unset.
+type admission struct {
+	slots int           // for each machine
+	held  *atomic.Int64 // the calls that wait here; the scaler counts them as queued (scale.go)
+
+	mu       sync.Mutex
+	machines int
+	charged  int
+	arrived  uint64
+	shares   map[string]*share
+	working  map[string][]*ticket // the forwarded calls for each work
+
+	closed  chan struct{}
+	closing sync.Once
+
+	now   func() time.Time                       // tests change these two
+	after func(d time.Duration) <-chan time.Time // the time between keepalives
+}
+
+// newAdmission takes the values of GROTZ_FAIR and GROTZ_FAIR_SLOTS. It returns nil if it is off.
+func newAdmission(fair, slots string, held *atomic.Int64) (*admission, error) {
+	if fair != "1" {
+		return nil, nil
+	}
+	a := &admission{
+		slots: slotsPerMachine, held: held, machines: 1,
+		shares: map[string]*share{}, working: map[string][]*ticket{},
+		closed: make(chan struct{}), now: time.Now, after: time.After,
+	}
+	if slots != "" {
+		n, err := strconv.Atoi(slots)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("%s must be a number above 0", fairSlotsEnv)
+		}
+		a.slots = n
+	}
+	return a, nil
+}
+
+// close ends the calls that wait, when the server shuts down.
+func (a *admission) close() {
+	if a != nil {
+		a.closing.Do(func() { close(a.closed) })
+	}
+}
+
+// machinesAwake is the number of machines that run actions, this one included, from the server's metrics.
+// Buildfarm counts the workers that are registered, every 30 s. So an executor that was woken but never
+// came up isn't counted, and one that did is, up to 30 s late. 0 is unknown.
+func machinesAwake(metrics string) int {
+	n, _ := gauge(metrics, "execute_worker_pool_size")
+	return int(n)
+}
+
+// setMachines changes how many machines there is work for.
+func (a *admission) setMachines(n int) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.machines = max(n, 1)
+	a.dispatch()
+}
+
+// arrive takes a call in. It may be ready at once; if not, it waits for its turn.
+func (a *admission) arrive(tenant, work string) *ticket {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t := a.ticket(tenant, work)
+	if work != "" && len(a.working[work]) > 0 {
+		a.forward(t, false)
+		return t
+	}
+	s := a.share(tenant)
+	s.waiting = append(s.waiting, t)
+	a.held.Add(1)
+	a.dispatch()
+	return t
+}
+
+// resume takes in a call for work that Buildfarm already has, whatever is forwarded: after a broken
+// connection Bazel waits for its action with WaitExecution, and the action still has its slot.
+func (a *admission) resume(tenant, work string) *ticket {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t := a.ticket(tenant, work)
+	a.forward(t, len(a.working[work]) == 0)
+	return t
+}
+
+// ticket makes one. The caller has a.mu, as for the methods below.
+func (a *admission) ticket(tenant, work string) *ticket {
+	a.arrived++
+	return &ticket{tenant: tenant, work: work, number: a.arrived, ready: make(chan struct{})}
+}
+
+// leave ends a call, forwarded or not.
+func (a *admission) leave(t *ticket) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.share(t.tenant)
+	if !t.forwarded {
+		for i, w := range s.waiting {
+			if w == t {
+				s.waiting = append(s.waiting[:i], s.waiting[i+1:]...)
+				a.held.Add(-1)
+				break
+			}
+		}
+	} else if t.work != "" {
+		var others []*ticket
+		for _, o := range a.working[t.work] {
+			if o != t {
+				others = append(others, o)
+			}
+		}
+		if len(others) > 0 {
+			a.working[t.work] = others
+			if t.charged {
+				a.charge(others[0]) // Buildfarm still works on it, for them
+			}
+		} else {
+			delete(a.working, t.work)
+		}
+	}
+	if t.charged {
+		t.charged = false
+		s.charged--
+		a.charged--
+	}
+	a.dispatch()
+	if s.charged == 0 && len(s.waiting) == 0 {
+		delete(a.shares, t.tenant)
+	}
+}
+
+// share is the tenant's, made when it has none: leave deletes one that holds nothing.
+func (a *admission) share(tenant string) *share {
+	s := a.shares[tenant]
+	if s == nil {
+		s = &share{}
+		a.shares[tenant] = s
+	}
+	return s
+}
+
+func (a *admission) charge(t *ticket) {
+	t.charged = true
+	a.share(t.tenant).charged++
+	a.charged++
+}
+
+func (a *admission) forward(t *ticket, charged bool) {
+	t.forwarded = true
+	if charged {
+		a.charge(t)
+	}
+	if t.work != "" {
+		a.working[t.work] = append(a.working[t.work], t)
+	}
+	close(t.ready)
+}
+
+// dispatch fills the free slots: each goes to the tenant that has the fewest, and between equals to the
+// call that came first.
+func (a *admission) dispatch() {
+	for a.charged < a.slots*a.machines {
+		var next *share
+		for _, s := range a.shares {
+			if len(s.waiting) == 0 {
+				continue
+			}
+			if next == nil || s.charged < next.charged ||
+				s.charged == next.charged && s.waiting[0].number < next.waiting[0].number {
+				next = s
+			}
+		}
+		if next == nil {
+			return
+		}
+		t := next.waiting[0]
+		next.waiting = next.waiting[1:]
+		a.held.Add(-1)
+		a.forward(t, true)
+		a.join(t.work)
+	}
+}
+
+// join forwards the calls that wait for work that was just forwarded. Buildfarm runs an action that several
+// callers want only once (mergeExecutions, on by default), and answers from the result for a minute after,
+// so they take nobody's slot, and would only wait behind slow compiles for an answer that is there.
+func (a *admission) join(work string) {
+	if work == "" {
+		return
+	}
+	for _, s := range a.shares {
+		kept := s.waiting[:0:0]
+		for _, t := range s.waiting {
+			if t.work == work {
+				a.held.Add(-1)
+				a.forward(t, false)
+			} else {
+				kept = append(kept, t)
+			}
+		}
+		s.waiting = kept
+	}
+}
+
+// handler puts the admission in front of next.
+func (a *admission) handler(next http.Handler) http.Handler {
+	if a == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Buildfarm refuses what isn't gRPC.
+		grpc := strings.HasPrefix(r.Header.Get("content-type"), "application/grpc")
+		switch {
+		case grpc && strings.HasSuffix(r.URL.Path, executePathSuffix):
+			a.execute(next, w, r)
+		case grpc && strings.HasSuffix(r.URL.Path, waitPathSuffix):
+			a.waitExecution(next, w, r)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+func (a *admission) waitExecution(next http.Handler, w http.ResponseWriter, r *http.Request) {
+	name := string(lengthField(peekMessage(r), 1)) // WaitExecutionRequest.name
+	if strings.HasPrefix(name, heldName) {
+		refuse(w, r, "5", "the call was still waiting for its turn", http.StatusNotFound)
+		return
+	}
+	defer a.leave(a.resume(tenantOf(r.Context()), "operation "+name))
+	next.ServeHTTP(w, r)
+}
+
+func (a *admission) execute(next http.Handler, w http.ResponseWriter, r *http.Request) {
+	work := ""
+	request := peekMessage(r)
+	// ExecuteRequest.action_digest (6), and instance_name (1).
+	if digest := lengthField(request, 6); digest != nil {
+		work = "action " + string(lengthField(request, 1)) + "\x00" + string(digest)
+	}
+	start := a.now()
+	t := a.arrive(tenantOf(r.Context()), work)
+	// Deferred: ReverseProxy ends a call that was cut off with a panic.
+	defer a.leave(t)
+	h, ok := a.hold(t, w, r)
+	if s, recorded := w.(interface{ setHeld(time.Duration) }); recorded {
+		s.setHeld(a.now().Sub(start))
+	}
+	if !ok {
+		return
+	}
+	if h == nil {
+		next.ServeHTTP(w, r)
+		return
+	}
+	// The headers are gone, so they can't name a compression that Buildfarm would choose.
+	r.Header.Del("Grpc-Accept-Encoding")
+	next.ServeHTTP(h, r)
+	h.finish()
+}
+
+// hold waits until the call may be forwarded, and says whether it may. If it has begun to answer, the rest
+// of the answer must go through the heldWriter.
+func (a *admission) hold(t *ticket, w http.ResponseWriter, r *http.Request) (*heldWriter, bool) {
+	select {
+	case <-t.ready: // whatever else is
+		return nil, true
+	default:
+	}
+	var h *heldWriter
+	var frame []byte
+	for {
+		select {
+		case <-t.ready:
+			return h, true
+		case <-r.Context().Done():
+			return h, false
+		case <-a.closed:
+			if h == nil {
+				refuse(w, r, "14", "the server is shutting down", http.StatusServiceUnavailable)
+			} else {
+				refuse(h, r, "14", "the server is shutting down", http.StatusServiceUnavailable)
+				h.finish()
+			}
+			return h, false
+		case <-a.after(heldKeepalive):
+			if h == nil {
+				frame = heldOperation()
+				h = &heldWriter{to: w, header: http.Header{}}
+				w.Header().Set("Content-Type", "application/grpc")
+				w.WriteHeader(http.StatusOK)
+			}
+			if _, err := w.Write(frame); err != nil {
+				return h, false
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return h, false
+			}
+		}
+	}
+}
+
+// serveMetrics adds to the watcher's answer to GET /metrics/proxy. It names no tenant.
+func (a *admission) serveMetrics(w http.ResponseWriter, r *http.Request) {
+	if a == nil || r.Method != http.MethodGet {
+		return
+	}
+	a.mu.Lock()
+	slots, charged := a.slots*a.machines, a.charged
+	a.mu.Unlock()
+	for _, m := range []struct {
+		name  string
+		value int64
+	}{
+		{"grotz_execute_slots", int64(slots)},
+		{"grotz_execute_slots_taken", int64(charged)},
+		{"grotz_held_calls", a.held.Load()},
+	} {
+		fmt.Fprintf(w, "# TYPE %s gauge\n%s %d\n", m.name, m.name, m.value)
+	}
+}
+
+// heldOperation is the gRPC frame of a google.longrunning.Operation with a new name (1) and, as metadata
+// (2), an Any with ExecuteOperationMetadata.stage (1) = QUEUED (2). Without metadata Bazel would show the
+// action as running.
+func heldOperation() []byte {
+	var id [16]byte
+	_, _ = rand.Read(id[:]) // never fails
+	metadata := appendField(nil, 1, []byte("type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata"))
+	metadata = appendField(metadata, 2, []byte{1 << 3, 2})
+	operation := appendField(nil, 1, []byte(heldName+hex.EncodeToString(id[:])))
+	return grpcFrame(appendField(operation, 2, metadata))
+}
+
+// appendField appends a length-delimited field of a protocol buffer.
+func appendField(to []byte, field uint64, value []byte) []byte {
+	to = binary.AppendUvarint(to, field<<3|2)
+	to = binary.AppendUvarint(to, uint64(len(value)))
+	return append(to, value...)
+}
+
+func grpcFrame(message []byte) []byte {
+	return append(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(message))), message...)
+}
+
+// peekMessage returns the first message of a gRPC request and leaves it in the body. It returns nil if that
+// is compressed, or too large to be looked into.
+func peekMessage(r *http.Request) []byte {
+	if r.Body == nil {
+		return nil
+	}
+	body := bufio.NewReaderSize(r.Body, maxPeek)
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{body, r.Body}
+	head, err := body.Peek(5)
+	if err != nil || head[0] != 0 {
+		return nil
+	}
+	size := binary.BigEndian.Uint32(head[1:])
+	if size > maxPeek-5 {
+		return nil
+	}
+	frame, err := body.Peek(5 + int(size))
+	if err != nil {
+		return nil
+	}
+	return append([]byte{}, frame[5:]...)
+}
+
+// heldWriter takes Buildfarm's answer to a call that has got its headers, and a few Operations, already.
+// Headers that come now are dropped. If they have the call's status, because Buildfarm refused it without
+// a message (gRPC's "Trailers-Only"), finish sends that as trailers.
+type heldWriter struct {
+	to     http.ResponseWriter
+	header http.Header // what ReverseProxy or refuse sets, before and after the body
+	status int
+}
+
+func (h *heldWriter) Header() http.Header { return h.header }
+
+// Unwrap lets http.ResponseController flush.
+func (h *heldWriter) Unwrap() http.ResponseWriter { return h.to }
+
+func (h *heldWriter) WriteHeader(status int) {
+	if h.status == 0 && status >= 200 {
+		h.status = status
+	}
+}
+
+func (h *heldWriter) Write(p []byte) (int, error) {
+	h.WriteHeader(http.StatusOK)
+	if h.status != http.StatusOK {
+		return len(p), nil // a page for people, not messages
+	}
+	return h.to.Write(p)
+}
+
+// finish sends the trailers. ReverseProxy leaves them among the headers, under TrailerPrefix or, if the
+// header Trailer announced them, under their own names.
+func (h *heldWriter) finish() {
+	h.WriteHeader(http.StatusOK)
+	announced := map[string]bool{}
+	for _, names := range h.header["Trailer"] {
+		for name := range strings.SplitSeq(names, ",") {
+			announced[http.CanonicalHeaderKey(strings.TrimSpace(name))] = true
+		}
+	}
+	// Then all its other headers belong to the status, such as grpc-status-details-bin, which tells Bazel
+	// which inputs to upload again.
+	only := h.header.Get("Grpc-Status") != ""
+	to := h.to.Header()
+	for name, values := range h.header {
+		switch name {
+		case "Trailer", "Content-Type", "Content-Length", "Date", "Grpc-Encoding", "Grpc-Accept-Encoding":
+			continue
+		}
+		if strings.HasPrefix(name, http.TrailerPrefix) {
+			to[name] = values
+		} else if only || announced[name] {
+			to[http.TrailerPrefix+name] = values
+		}
+	}
+	if h.status != http.StatusOK && grpcStatus(to) == nil {
+		to.Set(http.TrailerPrefix+"Grpc-Status", "14")
+		to.Set(http.TrailerPrefix+"Grpc-Message", fmt.Sprintf("buildfarm answered with HTTP %d", h.status))
+	}
+}

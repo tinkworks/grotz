@@ -1,0 +1,109 @@
+#!/bin/bash
+# Two tenants on one machine with GROTZ_FAIR=1 and 4 slots: one alone gets all four, and a small build
+# that comes after another tenant's large one is done before it. First in, first out, it would be last.
+# Needs Docker, bazelisk (as `bazel`), openssl and the tenants' keys of #70.
+#
+#   test/fair.sh IMAGE [amd64|arm64]
+set -euo pipefail
+
+image=$1
+arch=${2:-amd64}
+name=grotz-fair
+port=8091
+work=$(mktemp -d)
+project=$(cd "$(dirname "$0")/project" && pwd)
+
+cleanup() {
+  docker rm --force --volumes "$name" > /dev/null 2>&1 || true
+  for base in "$work"/base-*; do
+    if [[ -d $base ]]; then (cd "$project" && bazel --output_base="$base" shutdown) > /dev/null 2>&1 || true; fi
+  done
+  rm -rf "$project/fair_a" "$project/fair_b"
+  chmod -R u+w "$work" 2> /dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() {
+  docker logs --tail 30 "$name" >&2 || true
+  for log in "$work"/*.log; do
+    echo "--- $log" >&2
+    tail -15 "$log" >&2
+  done
+  echo "FAILED: $*" >&2
+  exit 1
+}
+
+# targets TENANT PACKAGE SET COUNT: COUNT actions of 5 s each, as //PACKAGE:SET.
+targets() {
+  local i
+  for ((i = 0; i < $4; i++)); do
+    cat <<BZ
+genrule(
+    name = "$3_$i",
+    outs = ["$3_$i.txt"],
+    cmd = "sleep 5; echo $1 $3 $i > \$@",
+    exec_properties = {"grotz-tenant": "$1"},
+)
+BZ
+  done
+  printf 'filegroup(name = "%s", srcs = [%s])\n' "$3" "$(for ((i = 0; i < $4; i++)); do printf '":%s_%d",' "$3" "$i"; done)"
+}
+mkdir -p "$project/fair_a" "$project/fair_b"
+{ targets fair/a a warm 1; targets fair/a a alone 12; targets fair/a a large 24; } > "$project/fair_a/BUILD.bazel"
+{ targets fair/b b warm 1; targets fair/b b small 6; } > "$project/fair_b/BUILD.bazel"
+
+GROTZ_KEY=$(openssl rand -hex 32)
+GROTZ_ROOT=$(openssl rand -hex 32)
+export GROTZ_KEY GROTZ_ROOT
+docker rm --force --volumes "$name" > /dev/null 2>&1 || true
+docker run --detach --name "$name" --privileged --env GROTZ_KEY --env GROTZ_ROOT \
+  --env GROTZ_FAIR=1 --env GROTZ_FAIR_SLOTS=4 --publish "127.0.0.1:$port:8080" "$image" > /dev/null
+
+# The keys go through files, not the command line, where other users could see them.
+for t in a b; do
+  key=$(printf 'grotz-key/v1/fair/%s' "$t" | openssl dgst -sha256 -hmac "$GROTZ_ROOT" | sed 's/.*= *//')
+  printf 'common --remote_header=x-grotz-key=%s\ncommon --remote_header=x-grotz-tenant=fair/%s\n' \
+    "$key" "$t" > "$work/$t.rc"
+done
+printf 'header = "x-grotz-key: %s"\n' "$GROTZ_KEY" > "$work/curl"
+
+# build TENANT SET: builds //fair_TENANT:SET.
+build() {
+  (cd "$project" && exec bazel --output_base="$work/base-$1" --bazelrc="$work/$1.rc" build --config="$arch" \
+    --remote_executor="grpc://localhost:$port" --jobs=50 "//fair_$1:$2") > "$work/$1-$2.log" 2>&1
+}
+# wait_held: until the slots are all taken and calls are held.
+wait_held() {
+  local metrics
+  for _ in {1..240}; do
+    metrics=$(curl -fsS --config "$work/curl" "http://localhost:$port/metrics/proxy" || true)
+    if grep -qx 'grotz_execute_slots_taken 4' <<< "$metrics" && grep -q '^grotz_held_calls [1-9]' <<< "$metrics"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  fail "no calls were held with all 4 slots taken: $metrics"
+}
+
+# Both have their toolchains and a running Bazel before anything is timed.
+build a warm || fail "tenant a can't build"
+build b warm || fail "tenant b can't build"
+
+# 12 actions of 5 s: 15 s with four slots, 30 s with half of them.
+start=$SECONDS
+build a alone &
+alone=$!
+wait_held
+wait "$alone" || fail "the build of a tenant alone failed"
+took=$((SECONDS - start))
+((took < 28)) || fail "a tenant alone took $took s, so it didn't get every slot"
+
+build a large &
+large=$!
+wait_held
+build b small || fail "the small build failed"
+kill -0 "$large" 2> /dev/null || fail "the small build waited for the large one that came before it"
+wait "$large" || fail "the large build failed"
+
+echo "ok: a tenant alone took $took s with every slot, and a small build overtook a large one"

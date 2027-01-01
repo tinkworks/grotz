@@ -224,9 +224,14 @@ func serve() error {
 	// Executors to wake when actions queue (scale.go), with each repository's gaps between builds
 	// (idle.go).
 	seen := newBuilds()
+	// With GROTZ_FAIR=1, the calls wait here for their tenant's turn (admit.go).
+	fair, err := newAdmission(os.Getenv(fairEnv), os.Getenv(fairSlotsEnv), &seen.held)
+	if err != nil {
+		return err
+	}
 	if v := os.Getenv(wakeFdEnv); v != "" {
 		if wfd, err := strconv.Atoi(v); err == nil {
-			go scale(context.Background(), len(executorNames(os.Getenv(executorsEnv))), seen, os.NewFile(uintptr(wfd), "wake"))
+			go scale(context.Background(), len(executorNames(os.Getenv(executorsEnv))), seen, fair, os.NewFile(uintptr(wfd), "wake"))
 		}
 	}
 
@@ -271,9 +276,10 @@ func serve() error {
 
 	var active, lastUsed atomic.Int64
 	lastUsed.Store(time.Now().Add(min(wakeGrace, idle) - idle).UnixNano())
-	var next http.Handler = forward
+	calls := fair.handler(forward)
+	next := calls
 	if rec != nil {
-		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(forward, w, r) })
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(calls, w, r) })
 	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
@@ -305,6 +311,7 @@ func serve() error {
 			return
 		case "/metrics/proxy":
 			watch.serveMetrics(w, r)
+			fair.serveMetrics(w, r)
 			return
 		case "/records":
 			watch.serveRecords(w, r)
@@ -317,6 +324,7 @@ func serve() error {
 	}
 
 	server := newServer(http.HandlerFunc(handler))
+	server.RegisterOnShutdown(fair.close)
 
 	stopped := make(chan struct{})
 	go func() {

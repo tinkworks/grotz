@@ -1,0 +1,688 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func testAdmission(t *testing.T, slots string) *admission {
+	t.Helper()
+	a, err := newAdmission("1", slots, new(atomic.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func isReady(t *ticket) bool {
+	select {
+	case <-t.ready:
+		return true
+	default:
+		return false
+	}
+}
+
+// arriveAll lets n calls of a tenant arrive, each for work of its own.
+func arriveAll(a *admission, tenant string, n int) []*ticket {
+	var out []*ticket
+	for i := range n {
+		out = append(out, a.arrive(tenant, fmt.Sprint(tenant, " ", i, " ", a.arrived)))
+	}
+	return out
+}
+
+func readyOf(tickets []*ticket) int {
+	n := 0
+	for _, t := range tickets {
+		if isReady(t) {
+			n++
+		}
+	}
+	return n
+}
+
+// checkEmpty fails if calls that have all left still hold something.
+func checkEmpty(t *testing.T, a *admission) {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.charged != 0 || a.held.Load() != 0 || len(a.shares) != 0 || len(a.working) != 0 {
+		t.Errorf("left behind: %d slots, %d held, %d shares, %d works", a.charged, a.held.Load(), len(a.shares), len(a.working))
+	}
+}
+
+func TestFairIsOffUnlessSetTo1(t *testing.T) {
+	for _, value := range []string{"", "0"} {
+		a, err := newAdmission(value, "", nil)
+		if a != nil || err != nil {
+			t.Errorf("GROTZ_FAIR=%q: %v, %v", value, a, err)
+		}
+		// All of these must do nothing.
+		a.setMachines(3)
+		a.close()
+		a.serveMetrics(nil, nil)
+		next := http.NewServeMux()
+		if a.handler(next) != http.Handler(next) {
+			t.Error("the calls don't go straight through")
+		}
+	}
+	for _, value := range []string{"0", "-1", "many"} {
+		if _, err := newAdmission("1", value, nil); err == nil {
+			t.Errorf("GROTZ_FAIR_SLOTS=%q was accepted", value)
+		}
+	}
+}
+
+func TestATenantAloneGetsEverySlotInOrder(t *testing.T) {
+	a := testAdmission(t, "")
+	calls := arriveAll(a, "a/a", 60)
+	if n := readyOf(calls); n != 24 || a.held.Load() != 36 {
+		t.Fatalf("%d forwarded and %d held, want 24 and 36", n, a.held.Load())
+	}
+	// Whichever ends, the oldest is next.
+	a.leave(calls[23])
+	a.leave(calls[5])
+	if !isReady(calls[24]) || !isReady(calls[25]) || isReady(calls[26]) {
+		t.Error("the next calls weren't the oldest")
+	}
+	// An executor comes up: 24 more. When it goes, nothing new starts until its work has ended.
+	a.setMachines(2)
+	if n := readyOf(calls); n != 24+24+2 {
+		t.Errorf("%d forwarded with two machines", n)
+	}
+	a.setMachines(0) // unknown is one machine
+	a.leave(calls[0])
+	if isReady(calls[50]) {
+		t.Error("a call was forwarded over the limit")
+	}
+	for i, c := range calls {
+		if i != 23 && i != 5 && i != 0 {
+			a.leave(c)
+		}
+	}
+	checkEmpty(t, a)
+}
+
+func TestTwoTenantsConvergeOnHalf(t *testing.T) {
+	a := testAdmission(t, "")
+	first, second := arriveAll(a, "a/a", 100), arriveAll(a, "b/b", 100)
+	running := func(tickets []*ticket) (out []*ticket) {
+		for _, c := range tickets {
+			if isReady(c) && c.charged {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	if n := len(running(second)); n != 0 {
+		t.Fatalf("%d of the second tenant forwarded before a slot was free", n)
+	}
+	// Each slot that the first gives up goes to the second, until they have the same.
+	for range 12 {
+		a.leave(running(first)[0])
+	}
+	for range 50 {
+		if x, y := len(running(first)), len(running(second)); x != 12 || y != 12 {
+			t.Fatalf("%d and %d forwarded, want 12 each", x, y)
+		}
+		// Two actions end, whosever they are.
+		a.leave(running(second)[0])
+		a.leave(running(first)[0])
+	}
+	// A third that arrives gets the next slots.
+	third := arriveAll(a, "c/c", 3)
+	for range 3 {
+		a.leave(running(first)[0])
+	}
+	if n := len(running(third)); n != 3 {
+		t.Errorf("the third tenant has %d slots, want 3", n)
+	}
+	// What one doesn't use, the others get.
+	for _, c := range append(first, third...) {
+		if !c.forwarded || c.charged {
+			a.leave(c)
+		}
+	}
+	if n := len(running(second)); n != 24 {
+		t.Errorf("the tenant that is left has %d slots, want 24", n)
+	}
+}
+
+func TestAClientThatLeavesHoldsNothing(t *testing.T) {
+	a := testAdmission(t, "1")
+	calls := arriveAll(a, "a/a", 3)
+	a.leave(calls[1])
+	if a.held.Load() != 1 {
+		t.Errorf("%d held, want 1", a.held.Load())
+	}
+	a.leave(calls[0])
+	if isReady(calls[1]) || !isReady(calls[2]) {
+		t.Error("the slot didn't go to the one that still waits")
+	}
+	a.leave(calls[2])
+	checkEmpty(t, a)
+}
+
+// Buildfarm runs an action once for all who want it, and then answers from the result.
+func TestTheSameActionTakesOneSlot(t *testing.T) {
+	a := testAdmission(t, "2")
+	slow := a.arrive("a/a", "slow")
+	one := a.arrive("a/a", "twin")
+	waits := a.arrive("a/a", "other")
+	two := a.arrive("b/b", "twin") // its twin is forwarded already
+	if !isReady(two) || isReady(waits) || a.charged != 2 {
+		t.Fatalf("the twin didn't ride along: %d slots taken", a.charged)
+	}
+	// The first caller leaves, and the action goes on for the second, in the same slot.
+	a.leave(one)
+	if a.charged != 2 || isReady(waits) || a.shares["b/b"].charged != 1 {
+		t.Errorf("the slot was given away while the action runs")
+	}
+	a.leave(two)
+	if !isReady(waits) {
+		t.Error("the slot wasn't given back")
+	}
+	// Twins that both wait are forwarded together, past slow calls of their tenant.
+	x := a.arrive("a/a", "x")
+	y := a.arrive("a/a", "y")
+	x2 := a.arrive("a/a", "x")
+	a.leave(slow)
+	if !isReady(x) || !isReady(x2) || isReady(y) || a.charged != 2 || a.held.Load() != 1 {
+		t.Errorf("x %v, its twin %v, y %v, %d slots", isReady(x), isReady(x2), isReady(y), a.charged)
+	}
+	for _, c := range []*ticket{waits, x, x2, y} {
+		a.leave(c)
+	}
+	checkEmpty(t, a)
+}
+
+// After a broken connection the action runs on, and its slot isn't free.
+func TestWaitExecutionTakesItsSlotAgain(t *testing.T) {
+	a := testAdmission(t, "1")
+	one, two := a.resume("a/a", "operation 1"), a.resume("a/a", "operation 2")
+	again := a.resume("a/a", "operation 2")
+	held := a.arrive("a/a", "x")
+	if !isReady(one) || !isReady(two) || !isReady(again) || a.charged != 2 || isReady(held) {
+		t.Fatalf("%d slots taken, want 2", a.charged)
+	}
+	a.leave(one)
+	if isReady(held) {
+		t.Error("forwarded over the limit")
+	}
+	a.leave(two)
+	a.leave(again)
+	if !isReady(held) {
+		t.Error("the slot wasn't given back")
+	}
+	a.leave(held)
+	checkEmpty(t, a)
+}
+
+func TestHeldOperation(t *testing.T) {
+	frame := heldOperation()
+	if frame[0] != 0 || int(binary.BigEndian.Uint32(frame[1:])) != len(frame)-5 {
+		t.Fatalf("not one gRPC frame: %x", frame)
+	}
+	operation := frame[5:]
+	if name := string(lengthField(operation, 1)); !strings.HasPrefix(name, heldName) || len(name) != len(heldName)+32 {
+		t.Errorf("name %q", name)
+	}
+	if done, _ := varintField(operation, 3); done != 0 {
+		t.Error("it is done")
+	}
+	metadata := lengthField(operation, 2)
+	if url := string(lengthField(metadata, 1)); url != "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata" {
+		t.Errorf("type %q", url)
+	}
+	if stage, _ := varintField(lengthField(metadata, 2), 1); stage != 2 {
+		t.Errorf("stage %d, want QUEUED", stage)
+	}
+	if bytes.Equal(frame, heldOperation()) {
+		t.Error("two calls have the same name")
+	}
+}
+
+func TestPeekLeavesTheBodyAsItWas(t *testing.T) {
+	message := appendField(nil, 1, []byte("name"))
+	large := appendField(nil, 1, bytes.Repeat([]byte("x"), maxPeek))
+	for name, c := range map[string]struct {
+		body []byte
+		want []byte
+	}{
+		"a message":     {grpcFrame(message), message},
+		"two messages":  {append(grpcFrame(message), grpcFrame(nil)...), message},
+		"empty":         {nil, nil},
+		"cut off":       {grpcFrame(message)[:7], nil},
+		"compressed":    {append([]byte{1}, grpcFrame(message)[1:]...), nil},
+		"a large one":   {grpcFrame(large), nil},
+		"a broken size": {[]byte{0, 255, 255, 255, 255, 1}, nil},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(c.body))
+		if got := peekMessage(r); !bytes.Equal(got, c.want) {
+			t.Errorf("%s: %x, want %x", name, got, c.want)
+		}
+		if rest, err := io.ReadAll(r.Body); !bytes.Equal(rest, c.body) || err != nil {
+			t.Errorf("%s: the body has changed: %d bytes, %v", name, len(rest), err)
+		}
+	}
+}
+
+func TestScalerInputs(t *testing.T) {
+	if n := machinesAwake("# TYPE x gauge\nexecute_worker_pool_size 3.0\nstorage_worker_pool_size 1.0\nworker_pool_size 4.0\n"); n != 3 {
+		t.Errorf("%d machines, want 3", n)
+	}
+	if n := machinesAwake(""); n != 0 {
+		t.Errorf("%d machines without the metric", n)
+	}
+	// Buildfarm's queue is empty, and the calls held back wake an executor as queued ones do.
+	a := testAdmission(t, "1")
+	arriveAll(a, "a/a", 3)
+	s := newScaler(1)
+	at := time.Unix(1000, 0)
+	s.step(at, 0+int(a.held.Load()))
+	if wake := s.step(at.Add(wakeAfter), 0+int(a.held.Load())); len(wake) != 1 {
+		t.Error("held calls woke no executor")
+	}
+}
+
+// fairRig is a client, the proxy's handlers around the admission, and a fake Buildfarm, over real HTTP/2.
+type fairRig struct {
+	a        *admission
+	clock    atomic.Int64       // nanoseconds
+	waiting  chan time.Duration // a held call has begun to wait for the next keepalive
+	tick     chan time.Time     // ends one such wait
+	release  chan struct{}      // lets one "slow" action end
+	started  chan string        // the digest of an Execute that reached Buildfarm
+	encoding chan string        // its grpc-accept-encoding
+	watch    *watcher
+	server   *http.Server
+	url      string
+	client   *http.Client
+	lines    *bufferCloser
+	rec      *recorder
+}
+
+type bufferCloser struct{ bytes.Buffer }
+
+func (*bufferCloser) Close() error { return nil }
+
+func executeRequest(digest string) []byte { return grpcFrame(appendField(nil, 6, []byte(digest))) }
+
+// realOperation is Buildfarm's, done if result isn't nil.
+func realOperation(result []byte) []byte {
+	operation := appendField(nil, 1, []byte("shard/executions/1"))
+	if result != nil {
+		operation = append(operation, 3<<3, 1)
+		operation = appendField(operation, 5, appendField(nil, 2, result))
+	}
+	return grpcFrame(operation)
+}
+
+func newFairRig(t *testing.T) *fairRig {
+	t.Helper()
+	rig := &fairRig{
+		a: testAdmission(t, "1"), waiting: make(chan time.Duration, 100), tick: make(chan time.Time),
+		release: make(chan struct{}), started: make(chan string, 100), encoding: make(chan string, 100),
+		watch: newWatcher(t.TempDir(), t.TempDir()), lines: &bufferCloser{},
+	}
+	rig.a.now = func() time.Time { return time.Unix(1000, rig.clock.Load()) }
+	rig.a.after = func(d time.Duration) <-chan time.Time {
+		rig.waiting <- d
+		return rig.tick
+	}
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	buildfarm := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		digest := string(lengthField(body[5:], 6))
+		rig.encoding <- r.Header.Get("Grpc-Accept-Encoding")
+		rig.started <- digest
+		w.Header().Set("Content-Type", "application/grpc")
+		switch digest {
+		case "missing": // gRPC's Trailers-Only
+			w.Header().Set("Grpc-Status", "9")
+			w.Header().Set("Grpc-Message", "an input is missing")
+			w.Header().Set("Grpc-Status-Details-Bin", "CAkSAWE")
+			return
+		case "page":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, "<html>")
+			return
+		}
+		_, _ = w.Write(realOperation(nil))
+		_ = http.NewResponseController(w).Flush()
+		switch digest {
+		case "cut":
+			panic(http.ErrAbortHandler)
+		case "slow":
+			select {
+			case <-rig.release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = w.Write(realOperation([]byte("result of " + digest)))
+		w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
+	}))
+	buildfarm.Config.Protocols = protocols
+	buildfarm.Start()
+	t.Cleanup(buildfarm.Close)
+	target, err := url.Parse(buildfarm.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forward := &httputil.ReverseProxy{ // as in serve
+		Rewrite:   func(r *httputil.ProxyRequest) { r.SetURL(target) },
+		Transport: &http.Transport{Protocols: protocols, DisableCompression: true},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			refuse(w, r, "14", "buildfarm did not answer", http.StatusBadGateway)
+		},
+	}
+	rig.rec = newRecorder(rig.lines)
+	calls := rig.a.handler(forward)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rig.rec.serve(calls, w, r) })
+	rig.server = newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(withTenant(r.Context(), r.Header.Get("tenant")))
+		rig.watch.serve(next, w, r)
+	}))
+	rig.server.RegisterOnShutdown(rig.a.close)
+	front := httptest.NewUnstartedServer(nil)
+	rig.url = "http://" + front.Listener.Addr().String()
+	go func() { _ = rig.server.Serve(front.Listener) }()
+	t.Cleanup(func() { rig.server.Close() })
+	rig.client = &http.Client{Transport: &http.Transport{Protocols: protocols, DisableCompression: true}}
+	return rig
+}
+
+// answer is what the client gets: every message, then the status.
+type answer struct {
+	headers  http.Header
+	messages [][]byte
+	trailers http.Header
+	err      error
+}
+
+// status is where gRPC looks for it: in the trailers, or in the headers if there was nothing else.
+func (a answer) status(name string) string {
+	if v := a.trailers.Get(name); v != "" {
+		return v
+	}
+	return a.headers.Get(name)
+}
+
+func (rig *fairRig) call(ctx context.Context, method, tenant string, body []byte) <-chan answer {
+	out := make(chan answer, 1)
+	go func() {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, rig.url+"/build.bazel.remote.execution.v2.Execution/"+method, bytes.NewReader(body))
+		if err != nil {
+			out <- answer{err: err}
+			return
+		}
+		r.Header.Set("Content-Type", "application/grpc")
+		r.Header.Set("Te", "trailers")
+		r.Header.Set("Grpc-Accept-Encoding", "gzip")
+		r.Header.Set("tenant", tenant)
+		response, err := rig.client.Do(r)
+		if err != nil {
+			out <- answer{err: err}
+			return
+		}
+		defer response.Body.Close()
+		got := answer{headers: response.Header}
+		var data []byte
+		data, got.err = io.ReadAll(response.Body)
+		got.trailers = response.Trailer
+		for len(data) >= 5 {
+			size := int(binary.BigEndian.Uint32(data[1:]))
+			if data[0] != 0 || len(data) < 5+size {
+				break
+			}
+			got.messages = append(got.messages, data[5:5+size])
+			data = data[5+size:]
+		}
+		if len(data) > 0 && got.err == nil {
+			got.err = fmt.Errorf("%d bytes after the last message", len(data))
+		}
+		out <- got
+	}()
+	return out
+}
+
+func within[T any](t *testing.T, what string, c <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no %s", what)
+		panic("unreachable")
+	}
+}
+
+// occupy takes the only slot with a slow action.
+func (rig *fairRig) occupy(t *testing.T) <-chan answer {
+	t.Helper()
+	slow := rig.call(context.Background(), "Execute", "a/a", executeRequest("slow"))
+	if got := within(t, "slow action", rig.started); got != "slow" {
+		t.Fatalf("%q started", got)
+	}
+	if got := within(t, "encoding", rig.encoding); got != "gzip" {
+		t.Errorf("a call that wasn't held lost its encoding: %q", got)
+	}
+	return slow
+}
+
+// keepalives lets the held call send n of them, and returns when it waits again.
+func (rig *fairRig) keepalives(t *testing.T, n int) {
+	t.Helper()
+	if d := within(t, "held call", rig.waiting); d != heldKeepalive {
+		t.Errorf("the next keepalive after %v", d)
+	}
+	for range n {
+		rig.clock.Add(int64(heldKeepalive))
+		select {
+		case rig.tick <- time.Time{}:
+		case <-time.After(10 * time.Second):
+			t.Fatal("nobody waits for the clock")
+		}
+		within(t, "further wait", rig.waiting)
+	}
+}
+
+func checkHeldMessages(t *testing.T, got answer, n int) {
+	t.Helper()
+	if got.headers.Get("Content-Type") != "application/grpc" || got.headers.Get("Grpc-Status") != "" {
+		t.Errorf("headers %v", got.headers)
+	}
+	if len(got.messages) < n {
+		t.Fatalf("%d messages, want at least %d: %v", len(got.messages), n, got.err)
+	}
+	for i, m := range got.messages {
+		if held := strings.HasPrefix(string(lengthField(m, 1)), heldName); held != (i < n) {
+			t.Errorf("message %d has the name %q", i, lengthField(m, 1))
+		}
+	}
+	if n > 1 && !bytes.Equal(got.messages[0], got.messages[1]) {
+		t.Error("the made-up name changes between keepalives")
+	}
+}
+
+func TestAHeldCallBecomesOneStream(t *testing.T) {
+	rig := newFairRig(t)
+	slow := rig.occupy(t)
+	held := rig.call(context.Background(), "Execute", "b/b", executeRequest("quick"))
+	rig.keepalives(t, 2)
+	if progress := rig.watch.progress.Load(); progress != 0 {
+		t.Error("the keepalives count as progress, and would hide a stall")
+	}
+	rig.release <- struct{}{}
+
+	got := within(t, "answer", held)
+	checkHeldMessages(t, got, 2)
+	if got.err != nil || len(got.messages) != 4 || got.status("Grpc-Status") != "0" {
+		t.Fatalf("%d messages, status %q, %v", len(got.messages), got.status("Grpc-Status"), got.err)
+	}
+	if result := string(lengthField(lengthField(got.messages[3], 5), 2)); result != "result of quick" {
+		t.Errorf("result %q", result)
+	}
+	within(t, "start", rig.started)
+	if e := within(t, "encoding", rig.encoding); e != "" {
+		t.Errorf("Buildfarm may compress with %q, and no header is left to say so", e)
+	}
+
+	// The slow call was never held, and is Buildfarm's answer alone.
+	first := within(t, "answer", slow)
+	checkHeldMessages(t, first, 0)
+	if first.err != nil || len(first.messages) != 2 || first.status("Grpc-Status") != "0" {
+		t.Errorf("the slow call: %d messages, status %q, %v", len(first.messages), first.status("Grpc-Status"), first.err)
+	}
+
+	// The handlers end after their answers have arrived.
+	rig.server.Shutdown(context.Background())
+	checkEmpty(t, rig.a)
+	rig.rec.close()
+	rows := map[string]record{}
+	for line := range strings.Lines(rig.lines.String()) {
+		var row record
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatal(err)
+		}
+		rows[row.Tenant] = row
+	}
+	for tenant, want := range map[string]int64{"a/a": 0, "b/b": 40000} {
+		row := rows[tenant]
+		if row.HeldMillis == nil || *row.HeldMillis != want || row.Status == nil || *row.Status != 0 {
+			t.Errorf("%s: recorded %+v, want %d ms held", tenant, row, want)
+		}
+	}
+}
+
+func TestAnErrorAfterTheHold(t *testing.T) {
+	for _, c := range []struct {
+		digest     string
+		keepalives int
+		status     string
+		message    string
+		details    string
+	}{
+		{"missing", 1, "9", "an input is missing", "CAkSAWE"},
+		{"missing", 0, "9", "an input is missing", "CAkSAWE"}, // as Buildfarm sent it, in the headers
+		{"page", 1, "14", "buildfarm answered with HTTP 502", ""},
+	} {
+		t.Run(fmt.Sprint(c.digest, c.keepalives), func(t *testing.T) {
+			rig := newFairRig(t)
+			rig.occupy(t)
+			held := rig.call(context.Background(), "Execute", "b/b", executeRequest(c.digest))
+			rig.keepalives(t, c.keepalives)
+			rig.release <- struct{}{}
+			got := within(t, "answer", held)
+			if got.err != nil || len(got.messages) != c.keepalives {
+				t.Errorf("%d messages, %v", len(got.messages), got.err)
+			}
+			if c.keepalives > 0 {
+				checkHeldMessages(t, got, c.keepalives)
+				if got.trailers.Get("Grpc-Status") == "" {
+					t.Error("the status isn't in the trailers")
+				}
+			}
+			if s, m, d := got.status("Grpc-Status"), got.status("Grpc-Message"), got.status("Grpc-Status-Details-Bin"); s != c.status || m != c.message || d != c.details {
+				t.Errorf("status %q, message %q, details %q", s, m, d)
+			}
+		})
+	}
+}
+
+// A call that breaks off in the middle must not look finished.
+func TestACutAfterTheHold(t *testing.T) {
+	rig := newFairRig(t)
+	rig.occupy(t)
+	held := rig.call(context.Background(), "Execute", "b/b", executeRequest("cut"))
+	rig.keepalives(t, 1)
+	rig.release <- struct{}{}
+	if got := within(t, "answer", held); got.err == nil || got.status("Grpc-Status") != "" {
+		t.Errorf("status %q, error %v", got.status("Grpc-Status"), got.err)
+	}
+}
+
+func TestTheHoldEndsWhenTheClientLeaves(t *testing.T) {
+	rig := newFairRig(t)
+	slow := rig.occupy(t)
+	ctx, leave := context.WithCancel(context.Background())
+	held := rig.call(ctx, "Execute", "b/b", executeRequest("quick"))
+	rig.keepalives(t, 1)
+	leave()
+	within(t, "end", held)
+	for deadline := time.Now().Add(10 * time.Second); rig.a.held.Load() != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the call is still held")
+		}
+	}
+	rig.release <- struct{}{}
+	within(t, "answer", slow)
+	rig.server.Shutdown(context.Background())
+	if len(rig.started) != 0 {
+		t.Error("the call reached Buildfarm")
+	}
+	checkEmpty(t, rig.a)
+}
+
+func TestTheHoldEndsAtShutdown(t *testing.T) {
+	for _, n := range []int{0, 1} {
+		rig := newFairRig(t)
+		rig.occupy(t)
+		held := rig.call(context.Background(), "Execute", "b/b", executeRequest("quick"))
+		rig.keepalives(t, n)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_ = rig.server.Shutdown(ctx) // the slow one still runs
+		cancel()
+		got := within(t, "answer", held)
+		checkHeldMessages(t, answer{headers: http.Header{"Content-Type": got.headers["Content-Type"]}, messages: got.messages}, n)
+		if got.err != nil || len(got.messages) != n || got.status("Grpc-Status") != "14" {
+			t.Errorf("after %d keepalives: %d messages, status %q, %v", n, len(got.messages), got.status("Grpc-Status"), got.err)
+		}
+	}
+}
+
+func TestWaitExecutionForAHeldName(t *testing.T) {
+	rig := newFairRig(t)
+	name := lengthField(heldOperation()[5:], 1)
+	got := within(t, "answer", rig.call(context.Background(), "WaitExecution", "a/a", grpcFrame(appendField(nil, 1, name))))
+	if got.status("Grpc-Status") != "5" || len(rig.started) != 0 {
+		t.Errorf("status %q, and %d calls reached Buildfarm", got.status("Grpc-Status"), len(rig.started))
+	}
+	// Another name is Buildfarm's business, and the request arrives there whole.
+	got = within(t, "answer", rig.call(context.Background(), "WaitExecution", "a/a", grpcFrame(appendField(nil, 1, []byte("shard/executions/1")))))
+	if got.status("Grpc-Status") != "0" || len(rig.started) != 1 {
+		t.Errorf("status %q, and %d calls reached Buildfarm", got.status("Grpc-Status"), len(rig.started))
+	}
+}
+
+func TestFairMetrics(t *testing.T) {
+	a := testAdmission(t, "2")
+	arriveAll(a, "a/a", 5)
+	a.setMachines(2)
+	w := httptest.NewRecorder()
+	a.serveMetrics(w, httptest.NewRequest(http.MethodGet, "/metrics/proxy", nil))
+	for name, want := range map[string]float64{"grotz_execute_slots": 4, "grotz_execute_slots_taken": 4, "grotz_held_calls": 1} {
+		if got, ok := gauge(w.Body.String(), name); !ok || got != want {
+			t.Errorf("%s is %v, want %v", name, got, want)
+		}
+	}
+	if strings.Contains(w.Body.String(), "a/a") {
+		t.Error("the metrics name a tenant")
+	}
+}

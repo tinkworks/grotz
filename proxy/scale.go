@@ -140,7 +140,7 @@ func scrape(ctx context.Context, addr string) (string, error) {
 
 // scale runs in `proxy serve`: it reads the server's queue and writes the number of each executor to
 // wake and the seconds it should wait idle (idle.go), one per line, to the pipe. It never affects calls.
-func scale(ctx context.Context, executors int, seen *builds, pipe io.Writer) {
+func scale(ctx context.Context, executors int, seen *builds, fair *admission, pipe io.Writer) {
 	s := newScaler(executors)
 	ticker := time.NewTicker(scalePoll)
 	defer ticker.Stop()
@@ -154,7 +154,8 @@ func scale(ctx context.Context, executors int, seen *builds, pipe io.Writer) {
 				continue // nothing known is nothing to wake for
 			}
 			queued, _ := gauge(text, "queue_size", `queue_name="cpu"`)
-			for _, i := range s.step(now, int(queued)) {
+			fair.setMachines(machinesAwake(text))
+			for _, i := range s.step(now, int(queued)+int(seen.held.Load())) {
 				idle := int(seen.idleFor(now) / time.Second)
 				if _, err := fmt.Fprintf(pipe, "%d %d\n", i, idle); err != nil {
 					// `proxy wake` has ended: no executor wakes until the machine starts again, and

@@ -507,6 +507,25 @@ repository with fewer than 3 gaps, or calls without the header, get `EXECUTOR_ID
 flycast address (`fly ips allocate-v6 --private`) and no public one. The main machine stays awake while a
 build runs, since Bazel's calls are open, and keeps executing actions itself.
 
+## Sharing the machine
+
+Buildfarm runs actions in the order they came, so a build of a thousand actions holds up everybody who comes
+after it. With `GROTZ_FAIR=1` on the main machine, the proxy forwards at most 24 `Execute` calls for each
+machine awake (16 run and 8 fetch their inputs) and holds the rest. When one ends, the next comes from the
+tenant with the fewest forwarded; within a tenant the oldest goes first. So two tenants that both have enough
+to do get half each, and one alone gets everything. Nothing that runs is stopped: a tenant that arrives waits
+until an action of the others ends. All calls with the old shared key are one tenant.
+
+- Bazel needs no setting. It sees a held action as queued: after 20 s, and every 20 s from then on, the proxy
+  sends what Buildfarm would. If the connection breaks meanwhile, Bazel sends the action again.
+- Calls for an action that is running already take no slot: Buildfarm runs it once for all of them.
+- Held calls wake executors as queued ones do. A new executor gets work once Buildfarm counts it, up to 30 s
+  after it has started.
+- `held_ms` in the history is how long a call was held, 0 if it wasn't, and null without `GROTZ_FAIR`; `queue_ms`
+  doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken` and
+  `grotz_held_calls`.
+- `GROTZ_FAIR_SLOTS` replaces the 24, for machines of another size.
+
 ## Against BuildBuddy
 
 - No results pages and no CI runner. Leave out the `--bes_*` flags.

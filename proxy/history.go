@@ -57,6 +57,7 @@ type record struct {
 	Tenant      string    `json:"tenant,omitempty"`
 	Worker      string    `json:"worker,omitempty"`
 	ExecMillis  *int64    `json:"exec_ms,omitempty"`
+	HeldMillis  *int64    `json:"held_ms,omitempty"`
 	requestMetadata
 }
 
@@ -275,6 +276,7 @@ func (rec *recorder) serve(next http.Handler, w http.ResponseWriter, r *http.Req
 			call.QueueMillis = sniff.queueMs
 			call.Worker = sniff.worker
 			call.ExecMillis = sniff.execMs
+			call.HeldMillis = sniff.heldMs
 		}
 		// Null for the old key, so that its rows look like those from before tenants.
 		if tenant := tenantOf(r.Context()); tenant != legacyTenant {
@@ -362,7 +364,8 @@ const schema = `create table if not exists calls (
   queue_ms bigint,
   tenant text,
   worker text,
-  exec_ms bigint
+  exec_ms bigint,
+  held_ms bigint
 )`
 
 // The table may be older than the columns: create table if not exists leaves it as it is.
@@ -372,7 +375,8 @@ const schemaQueue = `alter table calls add column if not exists queue_ms bigint`
 
 // Nullable, so that the version before, whose insert doesn't name them, still works.
 const schemaTenant = `alter table calls add column if not exists tenant text,
-  add column if not exists worker text, add column if not exists exec_ms bigint`
+  add column if not exists worker text, add column if not exists exec_ms bigint,
+  add column if not exists held_ms bigint`
 
 var schemaIndexes = []string{
 	`create index if not exists calls_invocation on calls (invocation)`,
@@ -381,10 +385,10 @@ var schemaIndexes = []string{
 
 const insert = `insert into calls (at, method, status, millis, bytes_in, bytes_out, tool, tool_version,
   action_id, invocation, correlated, mnemonic, target, configuration, client, queue_ms,
-  tenant, worker, exec_ms)
+  tenant, worker, exec_ms, held_ms)
 select at, method, status, millis, bytes_in, bytes_out, tool, tool_version,
   action_id, invocation, correlated, mnemonic, target, configuration, client, queue_ms,
-  tenant, worker, exec_ms
+  tenant, worker, exec_ms, held_ms
 from json_populate_recordset(null::calls, $1::json)`
 
 // neon runs one query at a time through Neon's SQL over HTTP, the way its serverless driver does.

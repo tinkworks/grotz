@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,9 @@ type repoBuilds struct {
 type builds struct {
 	mu    sync.Mutex
 	repos map[string]*repoBuilds
+	// held counts Execute calls that the proxy holds back from Buildfarm (admit.go). Buildfarm's queue
+	// doesn't show them, but they wait for a machine like the queued ones.
+	held atomic.Int64
 }
 
 func newBuilds() *builds { return &builds{repos: map[string]*repoBuilds{}} }
