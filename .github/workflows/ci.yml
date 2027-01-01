@@ -55,10 +55,40 @@ jobs:
       # Main saves for everyone, after the tests passed.
       - uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
 
+  # Buildfarm's jars, most of the image's build: built once when the cache has none, so that the groups below don't
+  # all ask Maven Central for the same files at once, which answers 429. What a pull request saves, only it can read.
+  jars:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      JARS: /tmp/jars
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: jars
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.JARS }}
+          key: jars-amd64-${{ hashFiles('buildfarm/**', 'Dockerfile') }}
+          lookup-only: true
+      - if: steps.jars.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$JARS/out"
+          docker build --target jars --tag jars .
+          docker run --rm --entrypoint tar jars -C /out -c . | tar -x -C "$JARS/out"
+          cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"
+      - if: steps.jars.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.JARS }}
+          key: ${{ steps.jars.outputs.cache-primary-key }}
+
   # The image, as it runs on Fly: linux x86_64. Each group of tests has a runner of its own and builds
-  # the image there, which takes less time than handing one over. A new test goes in the shortest group.
+  # the image there. A new test goes in the shortest group.
   image:
     name: image (${{ matrix.group }})
+    needs: jars
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -76,8 +106,8 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/bazel" https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
           echo "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  $RUNNER_TEMP/bazel" | sha256sum --check
           sudo install "$RUNNER_TEMP/bazel" /usr/local/bin/bazel
-      # Buildfarm's jars, most of the image's build. Only main saves them, and they count only with the checksums
-      # of buildfarm/jars-amd64.sha256, which build.sh checks too. Anything else builds them.
+      # The jars count only with the checksums of buildfarm/jars-amd64.sha256, which build.sh checks too. Without them,
+      # the image builds its own.
       - id: jars
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -91,18 +121,6 @@ jobs:
           else
             docker build --tag grotz .
           fi
-      - if: matrix.group == 'serving' && github.event_name == 'push' && steps.jars.outputs.cache-hit != 'true'
-        run: |
-          rm -rf "$JARS"
-          mkdir -p "$JARS/out"
-          docker build --target jars --tag jars .
-          docker run --rm --entrypoint tar jars -C /out -c . | tar -x -C "$JARS/out"
-          cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"
-      - if: matrix.group == 'serving' && github.event_name == 'push' && steps.jars.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.JARS }}
-          key: ${{ steps.jars.outputs.cache-primary-key }}
       - if: matrix.group == 'serving'
         name: It must not start without a key
         run: |
