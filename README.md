@@ -202,6 +202,59 @@ Traffic between machines in the same region is free, so put those machines in `i
 `.flycast`, not `.internal`: only the first goes through Fly's proxy, which wakes grotz. The key is
 needed all the same.
 
+### Files in R2
+
+The cache is one volume, and it starts empty after a crash or with an image that changes Buildfarm, its
+settings, the packages or the sandbox. With a [Cloudflare R2](https://developers.cloudflare.com/r2/) bucket
+behind it, every file that enters the cache is also copied there, and what the volume doesn't have is read
+from there. Results (the action cache) are not in the bucket: after such a start the actions run again, and
+only their inputs needn't be uploaded again.
+
+It is off, and not even a process more runs, until four secrets are set: `R2_ENDPOINT`
+(`https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, of
+a token that may read and write objects in that bucket only. Put them in a file, and import it, so that they
+aren't on a command line:
+
+```bash
+test/r2-live.sh r2.env                            # optional: latencies, and whether the bucket checks hashes
+fly secrets import --app "$app" < r2.env
+```
+
+**If the bucket has a lifecycle rule that deletes objects, set `R2_EXPIRE_DAYS` to its days** (at least 3), and
+change both together. grotz can't read the rule. It calls objects missing in their last day, and copies a file
+that is still in the cache again after half the time. With a wrong number, or none, a build can be promised a
+file that the rule deletes before it is read; Bazel then has to upload it again.
+
+- `proxy store` runs outside the network namespace, as its own user, and is the only process with the
+  bucket's key. It copies new files, 16 at once and at most 64 MB a second together.
+- `proxy delegate` runs inside it, without the key, and is Buildfarm's read-only storage behind the cache. Only
+  its user can reach the store's socket. It is started again when it ends. If the store ends, its blobs are
+  missing until the next start.
+
+**R2 can cost hits, not builds.** A file counts as present only if R2 said so in the last 30 s. A question has
+half a second, and a millisecond more for each file in it, up to 3 s; what isn't answered by then is missing,
+and Bazel uploads it. After 5 failures in a row R2 isn't asked at all until it answers again. Every file from
+R2 is hashed before its last byte is given out. A wrong one is logged and counted, and is missing until the
+next copy replaces it. It isn't deleted, because a slow reader could then delete the good copy.
+
+**What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
+in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.
+It reads no file and asks R2 nothing but whether one small object is still there, which tells it if the
+bucket was emptied. A million names take a few seconds. The machine doesn't stay awake for copies: it has
+the 10 minutes after the last call, and at a stop 12 s for what still waits.
+
+**Cost.** R2 takes $4.50 for a million PUTs and $0.36 for a million reads or HEADs, after 1 and 10 million free
+each month, about $0.02 for a GB each month, and nothing for reading out; Fly takes $0.02 for each GB sent there.
+For a file below about 200 KB the PUT costs more than a month of storage. A million files of 2 KB cost
+$4.50 once, and then 4 cents a month. Small files are copied all the same: an action with one input or output
+missing gains nothing from the others. `grotz_store_upload_size_bytes` counts them by size.
+
+The counters are at `/metrics/store`, with the key as for the others below: reads (`hit`, `miss`, `error`,
+`corrupt`), uploads, drops, the queue, bytes, how long calls take, and `grotz_store_breaker_open`, 1 while R2
+isn't asked.
+
+Don't use Bazel's `--remote_cache_compression` with it: a file that is only in R2 can't be read compressed.
+
 ## Turn it off
 
 ```bash
@@ -570,6 +623,7 @@ test/evicted.sh grotz                      # the same; an input the cache drops 
 test/full.sh grotz                         # the same; a cache full of files in use fails the action, in 40 s
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
+test/r2.sh grotz                           # the same; the second tier, with a bucket in a container
 ```
 
 ## License
