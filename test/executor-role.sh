@@ -16,6 +16,7 @@ executor=grotz-role-executor
 small=grotz-role-small
 # The executor's /data is a volume, as on Fly, so that its cache can outlive a stop.
 volume=grotz-role-executor-data
+old=grotz-role-old-data
 port=8091
 work=$(mktemp -d)
 project=$(cd "$(dirname "$0")/project" && pwd)
@@ -24,7 +25,7 @@ key=$(openssl rand -hex 32)
 cleanup() {
   for c in "$small" "$executor" "$main"; do docker rm --force "$c" > /dev/null 2>&1 || true; done
   docker network rm "$net" > /dev/null 2>&1 || true
-  docker volume rm "$volume" > /dev/null 2>&1 || true
+  docker volume rm "$volume" "$old" > /dev/null 2>&1 || true
   for base in "$work"/base*; do
     if [[ -d $base ]]; then (cd "$project" && bazel --output_base="$base" shutdown) > /dev/null 2>&1 || true; fi
   done
@@ -87,6 +88,23 @@ if timeout 120 docker run --rm --name "$small" --network "$net" --tmpfs /data:si
 fi
 grep -q 'need more' "$work/small.log" || { cat "$work/small.log" >&2; fail "an executor with too little disk did not refuse"; }
 
+# A volume that was a main machine's: refused, and untouched, unless it is said to be one; then what that
+# left is deleted, even with this image's marker. (It stops after that, for want of room.)
+docker volume rm "$old" > /dev/null 2>&1 || true
+on_old() { timeout 120 docker run --rm --name "$small" --network "$net" --mount "type=volume,src=$old,dst=/data" "$@"; }
+on_old --entrypoint sh "$image" -c 'cd /data && mkdir redis worker records dumps jvm && touch worker/old && cp /etc/image-id clean'
+adopt() {
+  on_old --env ROLE=executor --env MAIN_HOST="$main" --env EXECUTOR_NAME=z --env MAIN_IMAGE_ID="$image_id" \
+    --env "GROTZ_KEY=$key" --env CACHE_BYTES=1000000000000000 "$@" "$image" > "$work/old.log" 2>&1
+}
+if adopt; then fail "an executor ran on a main machine's volume"; fi
+grep -q 'refusing to run without DROP_MAIN_DATA' "$work/old.log" || { cat "$work/old.log" >&2; fail "an executor did not refuse a main machine's volume"; }
+on_old --entrypoint test "$image" -e /data/worker/old || fail "a refused start touched the volume"
+if adopt --env DROP_MAIN_DATA=yes; then fail "an executor with too little disk did not refuse"; fi
+grep -q 'need more' "$work/old.log" || { cat "$work/old.log" >&2; fail "an adopted volume stopped the start early"; }
+[[ $(on_old --entrypoint sh "$image" -c 'cd /data && ls -d redis records dumps clean worker/old 2> /dev/null' || true) == "" ]] ||
+  fail "a main machine's data is left on an adopted volume"
+
 # remote BASE COMMAND ARGS...: Bazel in test/project against the main machine.
 remote() {
   local base=$1 cmd=$2
@@ -143,10 +161,16 @@ log "$executor" 'kept the cache of the last orderly stop'
 # the machine for).
 wake_status() {
   docker exec "$executor" bash -c 'exec 3<> /dev/tcp/127.0.0.1/8080
-    printf "POST /wake HTTP/1.0\r\nx-grotz-key: %s\r\n\r\n" "$1" >&3; head -1 <&3' _ "$1" | tr -d '\r'
+    printf "POST /wake HTTP/1.0\r\nx-grotz-key: %s\r\nx-grotz-image: %s\r\n\r\n" "$1" "$2" >&3; head -1 <&3' \
+    _ "$1" "${2:-$image_id}" | tr -d '\r'
 }
 [[ $(wake_status "$key") == *' 204 '* ]] || fail "the executor refused a wake with the key: $(wake_status "$key")"
 [[ $(wake_status "$(printf '%064d' 0)") == *' 401 '* ]] || fail "the executor took a wake with a wrong key"
+# It ends when a main machine with another image wakes it: that one was deployed without it.
+[[ $(wake_status "$key" another-image) == *' 409 '* ]] || fail "the executor took a wake from another image"
+[[ $(timeout 60 docker wait "$executor") == 1 ]] || fail "the executor did not stop for a main machine with another image"
+starts=$(($(docker logs "$executor" 2>&1 | grep -c 'initialized') + 1))
+docker start "$executor" > /dev/null
 
 # The main machine restarts, as in a deploy, while the executor asks it for work. The executor waits: it
 # used to ask thousands of times a minute. Then it takes work again.
@@ -155,12 +179,12 @@ errors() {
   docker exec "$executor" sh -c 'cat /data/jvm/worker-errors.*.log' |
     grep -cE '^SEVERE: .*stage terminated|was unavailable for match' || true
 }
-# It must be at work first: its second start is only just under way.
+# It must be at work first: its last start is only just under way.
 for _ in {1..240}; do
-  if [[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge 2 ]]; then break; fi
+  if [[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge "$starts" ]]; then break; fi
   sleep 0.5
 done
-[[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge 2 ]] || fail "the executor did not come back"
+[[ $(docker logs "$executor" 2>&1 | grep -c 'initialized') -ge "$starts" ]] || fail "the executor did not come back"
 before_errors=$(errors)
 docker stop --time 120 "$main" > /dev/null
 sleep 45 # as long as a deploy, and longer than the 30 s for which Java remembers an address
@@ -195,4 +219,4 @@ if ! grep -q 'idle for 1m0s' <<< "$idle_log" || ! grep -q 'stopped, cache kept' 
   fail "the idle executor did not stop in order"
 fi
 
-echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, waited for the main machine while it restarted ($more errors), stopped itself when idle"
+echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped for another image, refused a main machine's volume, waited for the main machine while it restarted ($more errors), stopped itself when idle"

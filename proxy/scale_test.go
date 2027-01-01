@@ -1,28 +1,42 @@
 package main
 
 import (
+	"crypto/sha256"
 	"errors"
-	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
 
+// oneMinute is the wait of every tenant, for tests about other things.
+func oneMinute([]lease) time.Duration { return time.Minute }
+
+// numbers are the executors asked.
+func numbers(asks []ask) []int {
+	var numbers []int
+	for _, a := range asks {
+		numbers = append(numbers, a.executor)
+	}
+	return numbers
+}
+
+func atSecond(n int) time.Time { return time.Unix(1000+int64(n), 0) }
+
 func TestScalerWakesAfterTheQueueWaits(t *testing.T) {
-	s := newScaler(2)
-	start := time.Unix(1000, 0)
-	at := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
+	s := newScaler(2, oneMinute)
 	steps := []struct {
 		second, queued int
 		want           []int
 	}{
 		{0, 0, nil},
-		{2, 5, nil},       // queued from here
-		{10, 5, nil},      // 8 s
-		{12, 5, []int{0}}, // 10 s: the first
-		{14, 5, nil},      // asked already
-		{42, 5, []int{1}}, // 40 s: the second
+		{2, 5, nil},        // queued from here
+		{10, 5, nil},       // 8 s
+		{11, unknown, nil}, // the queue can't be read: it goes on from there
+		{12, 5, []int{0}},  // 10 s: the first
+		{14, 5, nil},       // asked already
+		{42, 5, []int{1}},  // 40 s: the second
 		{60, 5, nil},
 		{72, 5, []int{0}},     // a minute since the first was asked
 		{74, 9, nil},          // never a third: there are two
@@ -32,19 +46,113 @@ func TestScalerWakesAfterTheQueueWaits(t *testing.T) {
 		{132, 3, []int{0, 1}}, // 54 s: both, each asked over a minute ago
 	}
 	for _, step := range steps {
-		if got := s.step(at(step.second), step.queued); !slices.Equal(got, step.want) {
+		if got := numbers(s.step(atSecond(step.second), step.queued, nil)); !slices.Equal(got, step.want) {
 			t.Fatalf("at %d s with %d queued: woke %v, want %v", step.second, step.queued, got, step.want)
 		}
 	}
 }
 
 func TestScalerWithoutExecutorsWakesNone(t *testing.T) {
-	s := newScaler(0)
-	now := time.Unix(0, 0)
+	s := newScaler(0, oneMinute)
 	for i := range 100 {
-		if got := s.step(now.Add(time.Duration(i)*time.Second), 50); got != nil {
+		if got := s.step(atSecond(i), 50, of("o/a")); got != nil {
 			t.Fatalf("woke %v", got)
 		}
+	}
+}
+
+// Two executors, one tenant with learned short gaps, one with long ones: the scaler and the executors'
+// clocks together, as the machines run them.
+func TestAnExecutorStaysForTheBuildsItWasWokenFor(t *testing.T) {
+	waits := map[string]time.Duration{"o/a": 2 * time.Minute, "o/b": 15 * time.Minute}
+	s := newScaler(1, func(leases []lease) time.Duration {
+		wait := time.Duration(0)
+		for _, l := range leases {
+			wait = max(wait, waits[l.builder])
+		}
+		return wait
+	})
+	a, b := lease{"o/a", "1"}, lease{"o/b", "2"}
+	clock := &idleClock{last: atSecond(0), wait: idleDefault}
+	stopped := -1
+	var added []lease
+	for now := 0; now <= 3600 && stopped < 0; now += 2 {
+		// A builds for 20 minutes and queues in the first one. B builds from the second minute on, and
+		// the main machine serves it alone. The executor itself has work only in the first minute.
+		var open []lease
+		if now < 1200 {
+			open = append(open, a)
+		}
+		if now >= 120 {
+			open = append(open, b)
+		}
+		queued := 0
+		if now < 60 {
+			queued = 20
+		}
+		for _, ask := range s.step(atSecond(now), queued, open) {
+			added = append(added, ask.added...)
+			clock.asked(atSecond(now), strconv.Itoa(int(ask.idle/time.Second)))
+		}
+		if now < 60 {
+			clock.worked(atSecond(now))
+		}
+		if _, over := clock.over(atSecond(now)); over {
+			stopped = now
+		}
+	}
+	if !slices.Equal(added, []lease{a}) {
+		t.Fatalf("woken for %v, want A's build only", added)
+	}
+	// A's build ended at 1200 s, and the last request for it was at most leaseAgain before.
+	if stopped < 1200+120-32 || stopped > 1200+120 {
+		t.Fatalf("stopped at %d s, want A's 2 minutes after its build's end at 1200 s", stopped)
+	}
+}
+
+func TestABuildThatQueuesLaterJoinsTheLease(t *testing.T) {
+	s := newScaler(1, oneMinute)
+	a, b := lease{"o/a", "1"}, lease{"o/b", "2"}
+	s.step(atSecond(0), 5, []lease{a})
+	if asks := s.step(atSecond(10), 5, []lease{a}); len(asks) != 1 || !slices.Equal(asks[0].added, []lease{a}) {
+		t.Fatalf("first wake: %v", asks)
+	}
+	s.step(atSecond(40), 5, []lease{a}) // asked to stay
+	// Still queued a minute later, now with B's calls too.
+	asks := s.step(atSecond(70), 5, []lease{a, b})
+	if len(asks) != 1 || !slices.Equal(asks[0].added, []lease{b}) {
+		t.Fatalf("second wake: %v", asks)
+	}
+	// Only B's build is left: it keeps the executor.
+	if asks := s.step(atSecond(100), 0, []lease{b}); len(asks) != 1 || asks[0].added != nil {
+		t.Fatalf("B's build: %v", asks)
+	}
+}
+
+func TestScalerPrefersAnAwakeThenAWarmExecutor(t *testing.T) {
+	s := newScaler(3, oneMinute)
+	a, b := []lease{{"o/a", "1"}}, []lease{{"o/b", "2"}}
+	// wake queues from `from` and returns whom the first wake, 10 s later, asks.
+	wake := func(from int, open []lease) []int {
+		s.step(atSecond(from), 1, open)
+		got := numbers(s.step(atSecond(from+10), 1, open))
+		s.step(atSecond(from+12), 0, nil)
+		return got
+	}
+	if got := wake(0, a); !slices.Equal(got, []int{0}) {
+		t.Fatalf("nothing known: %v", got)
+	}
+	s.executors[2].warm["o/b"] = true // as if B's queue had once needed all three
+	if got := wake(1000, b); !slices.Equal(got, []int{2}) {
+		t.Fatalf("all asleep, the third has B's files: %v", got)
+	}
+	// The third is awake until 1070. The first has A's files, but would have to wake: the third has
+	// been asked already, and it takes A's work.
+	if got := wake(1030, a); got != nil {
+		t.Fatalf("the third is awake: %v", got)
+	}
+	if got := wake(2000, a); !slices.Equal(got, []int{0}) {
+		t.Fatalf("all asleep again: %v", got)
 	}
 }
 
@@ -90,21 +198,32 @@ func TestBusy(t *testing.T) {
 	}
 }
 
-func TestWakeOneSendsTheKey(t *testing.T) {
+func TestWakeRequests(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != wakePath || r.Header.Get(keyHeader) != key {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
+	clock := &idleClock{last: time.Unix(0, 0), wait: idleDefault}
+	other := make(chan struct{}, 1)
+	server := httptest.NewServer(awakeHandler(sha256.Sum256([]byte(key)), "image", clock, other))
 	defer server.Close()
-	if err := wakeOne(server.Client(), server.URL+wakePath, key); err != nil {
+	if err := wakeOne(server.Client(), server.URL+wakePath+"?idle=240", "wrong", "image"); err == nil {
+		t.Fatal("a refused wake was taken for a wake")
+	}
+	if err := wakeOne(server.Client(), server.URL+wakePath+"?idle=240", key, "another"); !errors.Is(err, errOtherImage) {
+		t.Fatalf("a main machine with another image: %v", err)
+	}
+	// The handler sends it after the answer, so this may be first.
+	select {
+	case <-other:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the executor doesn't stop for a main machine with another image")
+	}
+	if wait, over := clock.over(time.Now()); wait != idleDefault || !over {
+		t.Fatalf("refused requests changed the clock: %v %v", wait, over)
+	}
+	if err := wakeOne(server.Client(), server.URL+wakePath+"?idle=240", key, "image"); err != nil {
 		t.Fatal(err)
 	}
-	if err := wakeOne(server.Client(), server.URL+wakePath, "wrong"); err == nil {
-		t.Fatal("a refused wake was taken for a wake")
+	if wait, over := clock.over(time.Now()); wait != 4*time.Minute || over {
+		t.Fatalf("after a wake: %v %v", wait, over)
 	}
 }
 
