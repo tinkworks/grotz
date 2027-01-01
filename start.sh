@@ -13,16 +13,22 @@ history_pid=${HISTORY_PID:-}
 # WAKE_FD is there when EXECUTORS is: the pipe to `proxy wake` (proxy/scale.go). Only `proxy serve`
 # writes to it.
 wake_fd=${WAKE_FD:-}
+# DELEGATE_FD and STORE_PID are there when the cache has a second tier in a bucket (#67): the open port of
+# `proxy delegate` (proxy/delegate.go), which is started below, and `proxy store` (proxy/store.go), which
+# `proxy listen` started outside the namespace.
+delegate_fd=${DELEGATE_FD:-}
+store_pid=${STORE_PID:-}
 
 # Only `proxy serve` gets these two (below): every tenant's key can be derived from the first.
 export -n GROTZ_ROOT GROTZ_REVOKED
 
-# run USER COMMAND...: with an empty environment (this one holds the key), without the open port and
+# run USER COMMAND...: with an empty environment (this one holds the key), without the open ports and
 # without the pipes to the history and to the executors.
 run() {
   local user=$1
   shift
   exec {LISTENER_FD}>&-
+  if [[ -n $delegate_fd ]]; then exec {delegate_fd}>&-; fi
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
   exec env -i PATH="$PATH" LANG=C.UTF-8 setpriv --reuid "$user" --regid "$user" --clear-groups "$@"
@@ -71,6 +77,32 @@ install -d -o buildfarm -g buildfarm -m 700 /data/jvm
 run redis --bounding-set=-all --no-new-privs valkey-server --bind 127.0.0.1 --dir /data/redis \
   --save '' --appendonly no --maxmemory 512mb --maxmemory-policy volatile-lru &
 redis_pid=$!
+# run_delegate: starts `proxy delegate` again whenever it ends. Its port is open already and stays open
+# here, so a call that comes while there is no delegate waits for the next one, and is never refused: the
+# server would forget its only worker.
+run_delegate() {
+  set +e
+  exec {LISTENER_FD}>&-
+  if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
+  if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
+  while true; do
+    env -i PATH="$PATH" DELEGATE_FD="$delegate_fd" \
+      setpriv --reuid delegate --regid delegate --clear-groups --bounding-set=-all --no-new-privs proxy delegate
+    echo "start: the delegate ended; starting it again"
+    sleep 0.1
+  done
+}
+# Buildfarm's settings. With a second tier, the delegate is a storage behind the cache. It is read-only,
+# because Buildfarm would fill another one with each file it evicts, while it holds the cache's lock.
+config=/etc/buildfarm.yml
+delegate_pid=
+if [[ -n $delegate_fd ]]; then
+  config=/run/buildfarm.yml
+  sed '/^      maxSizePercent: /a\    - type: GRPC\n      target: 127.0.0.1:9092\n      readonly: true' \
+    /etc/buildfarm.yml > "$config"
+  run_delegate &
+  delegate_pid=$!
+fi
 # Seconds. Whatever hangs, the machine must not stay awake for it.
 start_limit=300
 stop_limit=100 # less than kill_timeout in fly.toml
@@ -110,13 +142,24 @@ alive() {
   [[ -r /proc/$1/stat ]] && read -r _ _ state _ < "/proc/$1/stat" 2> /dev/null && [[ $state != Z ]]
 }
 # The proxy has ended, so once this copy of the pipe is closed, the history reads the end, sends the
-# last batch and ends. It gets 15 s (stop_limit + 15 < kill_timeout), and never changes how this ends.
-end_history() {
+# last batch and ends. At the same time the store copies what still waits to the bucket. Both get 15 s
+# (stop_limit + 15 < kill_timeout), and never change how this ends.
+end_helpers() {
+  local limit=$((SECONDS + 15))
   # `proxy wake` ends when its pipe does; it holds nothing to save.
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
+  if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
+  # Buildfarm has ended, so nothing needs the delegate.
+  if [[ -n $delegate_pid ]]; then
+    kill "$delegate_pid" 2> /dev/null || true
+    pkill -KILL -U delegate || true
+  fi
+  if [[ -n $store_pid ]] && alive "$store_pid"; then
+    kill -TERM "$store_pid" 2> /dev/null || true
+    while alive "$store_pid" && [[ $SECONDS -lt $limit ]]; do sleep 0.1; done
+    if alive "$store_pid"; then kill -KILL "$store_pid" 2> /dev/null || true; fi
+  fi
   [[ -n $history_fd ]] || return 0
-  exec {history_fd}>&-
-  local limit=$((SECONDS + 15))
   while alive "$history_pid" && [[ $SECONDS -lt $limit ]]; do sleep 0.1; done
   if alive "$history_pid"; then
     echo "start: the history didn't end in 15 s; its last calls are lost"
@@ -139,11 +182,11 @@ stop() {
     pkill -KILL -U redis,buildfarm,keycheck || true
   elif wait "$saver"; then
     echo "start: stopped, cache kept"
-    end_history || true
+    end_helpers || true
     exit "$1"
   fi
   echo "start: stopped, but the cache could not be saved, so the next start is empty"
-  end_history || true
+  end_helpers || true
   exit "$1"
 }
 threads_pid=
@@ -173,6 +216,7 @@ threads() {
 watch_threads() {
   set +e
   exec {LISTENER_FD}>&-
+  if [[ -n $delegate_fd ]]; then exec {delegate_fd}>&-; fi
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
   touch /data/dumps/.taken
@@ -195,12 +239,12 @@ java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
 # ran out of 2 GB; fly.toml lets 2000 calls in.
 run buildfarm --bounding-set=-all --no-new-privs "${java[@]}" -Xmx2g -XX:MaxDirectMemorySize=6g \
   -XX:LogFile=/data/jvm/server.log -Djava.util.logging.config.file=/etc/server-logging.properties \
-  -jar /opt/buildfarm-server.jar /etc/buildfarm.yml &
+  -jar /opt/buildfarm-server.jar "$config" &
 server_pid=$!
 # No --no-new-privs: the worker starts the sandbox, which is setuid root.
 run buildfarm "${java[@]}" -Xmx6g -XX:LogFile=/data/jvm/worker.log \
   -Djava.util.logging.config.file=/etc/worker-logging.properties \
-  -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar /etc/buildfarm.yml \
+  -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar "$config" \
   --prometheus_port=9090 &
 worker_pid=$!
 
@@ -227,8 +271,11 @@ until ready; do
 done
 end_buildfarm=TERM
 rm -f "$last_list" # from here on the cache changes
-GROTZ_ROOT=${GROTZ_ROOT:-} GROTZ_REVOKED=${GROTZ_REVOKED:-} \
-  setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve &
+(
+  if [[ -n $delegate_fd ]]; then exec {delegate_fd}>&-; fi
+  GROTZ_ROOT=${GROTZ_ROOT:-} GROTZ_REVOKED=${GROTZ_REVOKED:-} \
+    exec setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve
+) &
 proxy_pid=$!
 watch_threads &
 threads_pid=$!

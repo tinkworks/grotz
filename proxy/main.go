@@ -6,6 +6,8 @@
 //	proxy serve               check keys and forward calls; exits with 0 when nobody is building
 //	proxy history             send records of calls from standard input to DATABASE_URL (history.go)
 //	proxy wake                wake the executors named on standard input (scale.go)
+//	proxy store               copy the worker's cache to a bucket and read it back (store.go)
+//	proxy delegate            give Buildfarm what proxy store has (delegate.go)
 //	proxy awake               on an executor: answer wake requests, exit 0 when idle (scale.go)
 package main
 
@@ -59,10 +61,14 @@ func main() {
 		err = wake()
 	case len(os.Args) == 2 && os.Args[1] == "awake":
 		err = awake()
+	case len(os.Args) == 2 && os.Args[1] == "store":
+		err = storeMain()
+	case len(os.Args) == 2 && os.Args[1] == "delegate":
+		err = delegateMain()
 	case len(os.Args) == 4 && os.Args[1] == "forward":
 		err = forward(os.Args[2], os.Args[3])
 	default:
-		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy wake | proxy awake | proxy forward LISTEN TARGET")
+		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy wake | proxy awake | proxy store | proxy delegate | proxy forward LISTEN TARGET")
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -95,9 +101,9 @@ func listen(command []string) error {
 	if err != nil {
 		return err
 	}
-	// Before the port loses close-on-exec below, so that the history doesn't get it too. Neither child gets
-	// GROTZ_ROOT or GROTZ_REVOKED: each has an environment of its own.
-	environment := os.Environ()
+	// Before the port loses close-on-exec below, so that the history doesn't get it too. None of the children
+	// gets GROTZ_ROOT or GROTZ_REVOKED: each has an environment of its own.
+	environment := startStore(os.Environ())
 	var pipes []*os.File
 	if os.Getenv("DATABASE_URL") != "" {
 		environment = startHistory(environment, &pipes)
@@ -132,7 +138,7 @@ func listen(command []string) error {
 	if err := netns.LoopbackUp(); err != nil {
 		return err
 	}
-	environment = append(environment, "LISTENER_FD="+strconv.Itoa(int(fd)))
+	environment = append(openDelegate(environment), "LISTENER_FD="+strconv.Itoa(int(fd)))
 	if len(private) > 0 {
 		var fds []string
 		for _, listener := range private {
@@ -290,6 +296,9 @@ func serve() error {
 			return
 		case "/metrics/worker":
 			forwardMetrics(w, r, workerMetrics)
+			return
+		case "/metrics/store":
+			forwardMetrics(w, r, delegateAddress)
 			return
 		case "/metrics/proxy":
 			watch.serveMetrics(w, r)
