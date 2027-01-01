@@ -1,0 +1,3 @@
+# Pinned tools: name and version. Their SHA-256 are in tools.sha256. scripts/verify.sh uses them.
+# https://github.com/tinkworks/tlala checks the TLA+ specs (docs/verification.md).
+tlala 0.1.7

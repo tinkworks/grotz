@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/tinkworks/grotz"
+publish = false
+
+[workspace.dependencies]
+grotz-keys = { path = "crates/grotz-keys" }
+
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+# HMAC-SHA256, and random bytes for a root. The version mek has already.
+ring = { version = "0.17", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# Ctrl-C while waiting for the machine to sleep must give the lock back.
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+# Property tests: it shrinks a failure and prints a token that replays it. Not on crates.io: the commit
+# tinkworks/tlala pins.
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "74fd1de97271b8ad097bddf847905281b6650e6b" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_pub = "warn"
+
+# Pedantic, minus the lints that are noise here. Silence one at the site with
+# `#[expect(lint, reason = "...")]`.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+unwrap_used = "warn"
+allow_attributes_without_reason = "deny"
+allow_attributes = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+needless_pass_by_value = "allow"
+format_push_string = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.ci]
+inherits = "dev"
+debug = false
+incremental = false
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
