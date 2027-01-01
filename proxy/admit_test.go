@@ -771,6 +771,53 @@ func TestWaitExecutionForAHeldName(t *testing.T) {
 	}
 }
 
+// A request without an end is no work, so it takes no slot.
+func TestWaitExecutionWithoutAnEndTakesNoSlot(t *testing.T) {
+	rig := newFairRig(t)
+	body, send := io.Pipe()
+	request, _ := http.NewRequest(http.MethodPost, rig.url+"/build.bazel.remote.execution.v2.Execution/WaitExecution", body)
+	request.Header.Set("Content-Type", "application/grpc")
+	request.Header.Set("tenant", "b/b")
+	status := make(chan string, 1)
+	go func() {
+		response, err := rig.client.Do(request)
+		if err != nil {
+			status <- err.Error()
+			return
+		}
+		defer response.Body.Close()
+		_, _ = io.Copy(io.Discard, response.Body)
+		status <- response.Trailer.Get("Grpc-Status")
+	}()
+	if _, err := send.Write(grpcFrame(appendField(nil, 1, []byte("shard/executions/1")))); err != nil {
+		t.Fatal(err)
+	}
+	// The one slot is another tenant's to take, for as long as that lasts.
+	for range 20 {
+		got := within(t, "answer", rig.call(context.Background(), "Execute", "a/a", executeRequest("quick")))
+		if got.status("Grpc-Status") != "0" {
+			t.Fatalf("status %q", got.status("Grpc-Status"))
+		}
+		if digest := within(t, "call", rig.started); digest != "quick" {
+			t.Fatalf("%q reached Buildfarm", digest)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(rig.waiting) > 0 {
+		t.Error("a call was held")
+	}
+	// Once it has an end it goes on as it came.
+	send.Close()
+	if got := within(t, "answer", status); got != "0" {
+		t.Errorf("status %q", got)
+	}
+	// One that is too long for a name is refused.
+	long := within(t, "answer", rig.call(context.Background(), "WaitExecution", "b/b", grpcFrame(make([]byte, maxPeek))))
+	if long.status("Grpc-Status") != "8" {
+		t.Errorf("a long request: status %q", long.status("Grpc-Status"))
+	}
+}
+
 func TestFairMetrics(t *testing.T) {
 	a := testAdmission(t, "2")
 	arriveAll(a, "a/a", 5)

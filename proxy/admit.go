@@ -22,6 +22,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"crypto/rand"
 	"encoding/binary"
@@ -309,7 +310,21 @@ func (a *admission) handler(next http.Handler) http.Handler {
 	})
 }
 
+// waitExecution reads the request to its end first: Buildfarm doesn't answer before that, and a slot is for work.
+// The end of an Execute request has come already, where there are tenants (namespaces).
 func (a *admission) waitExecution(next http.Handler, w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxPeek+1))
+	if err != nil {
+		refuse(w, r, "14", "the request could not be read", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxPeek {
+		refuseUnread(w, r, "8", fmt.Sprintf("the request is larger than %d bytes", maxPeek), http.StatusRequestEntityTooLarge)
+		return
+	}
+	whole := *r
+	whole.Body = io.NopCloser(bytes.NewReader(body))
+	r = &whole
 	name := string(lengthField(peekMessage(r), 1)) // WaitExecutionRequest.name
 	if strings.HasPrefix(name, heldName) {
 		refuse(w, r, "5", "the call was still waiting for its turn", http.StatusNotFound)
