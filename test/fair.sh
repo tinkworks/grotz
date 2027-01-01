@@ -59,7 +59,14 @@ GROTZ_ROOT=$(openssl rand -hex 32)
 export GROTZ_KEY GROTZ_ROOT
 docker rm --force --volumes "$name" > /dev/null 2>&1 || true
 docker run --detach --name "$name" --privileged --env GROTZ_KEY --env GROTZ_ROOT \
-  --env GROTZ_FAIR=1 --env GROTZ_FAIR_SLOTS=4 --publish "127.0.0.1:$port:8080" "$image" > /dev/null
+  --env GROTZ_FAIR=1 --env GROTZ_FAIR_SLOTS=4 --tmpfs /data:size=2g \
+  --publish "127.0.0.1:$port:8080" "$image" > /dev/null
+ready() { docker logs "$name" 2>&1 | grep '^start: ready' > /dev/null; }
+for _ in {1..240}; do
+  if ready; then break; fi
+  sleep 0.5
+done
+ready || fail "not ready"
 
 # The keys go through files, not the command line, where other users could see them.
 for t in a b; do
