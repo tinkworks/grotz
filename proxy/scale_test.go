@@ -210,9 +210,10 @@ func TestWakeRequests(t *testing.T) {
 	if err := wakeOne(server.Client(), server.URL+wakePath+"?idle=240", key, "another"); !errors.Is(err, errOtherImage) {
 		t.Fatalf("a main machine with another image: %v", err)
 	}
+	// The handler sends it after the answer, so this may be first.
 	select {
 	case <-other:
-	default:
+	case <-time.After(10 * time.Second):
 		t.Fatal("the executor doesn't stop for a main machine with another image")
 	}
 	if wait, over := clock.over(time.Now()); wait != idleDefault || !over {
