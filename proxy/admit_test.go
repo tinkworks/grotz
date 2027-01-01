@@ -161,6 +161,97 @@ func TestTwoTenantsConvergeOnHalf(t *testing.T) {
 	}
 }
 
+// endOldest ends the forwarded call of these that came first, and returns the rest.
+func endOldest(t *testing.T, a *admission, calls []*ticket) []*ticket {
+	t.Helper()
+	for i, c := range calls {
+		if isReady(c) {
+			a.leave(c)
+			return append(append([]*ticket{}, calls[:i]...), calls[i+1:]...)
+		}
+	}
+	t.Fatal("none is forwarded")
+	return nil
+}
+
+// As many busy tenants as slots: whenever a call ends, its tenant has as few as the newcomer.
+func TestANewTenantIsNotStarved(t *testing.T) {
+	a := testAdmission(t, "2")
+	first, second := arriveAll(a, "a/a", 200), arriveAll(a, "b/b", 200)
+	// The first tenant has both slots. Let each have one.
+	first = endOldest(t, a, first)
+	if readyOf(first) != 1 || readyOf(second) != 1 {
+		t.Fatalf("%d and %d forwarded, want 1 each", readyOf(first), readyOf(second))
+	}
+	// Again and again, so that it is new only the first time.
+	for round := range 5 {
+		single := a.arrive("c/c", fmt.Sprint("single ", round))
+		for turn := 1; !isReady(single); turn++ {
+			if turn > 3 {
+				t.Fatalf("round %d: still held after %d turns", round, turn-1)
+			}
+			if readyOf(first) > 0 {
+				first = endOldest(t, a, first)
+			} else {
+				second = endOldest(t, a, second)
+			}
+		}
+		a.leave(single)
+	}
+}
+
+// A tenant that comes with one call at a time isn't new each time, or it would keep another waiting.
+func TestATenantThatComesBackIsNotNew(t *testing.T) {
+	a := testAdmission(t, "1")
+	a.leave(a.arrive("a/a", "earlier"))
+	running := a.arrive("b/b", "0")
+	waits := a.arrive("a/a", "x")
+	again := a.arrive("b/b", "1")
+	a.leave(running)
+	if !isReady(waits) || isReady(again) {
+		t.Error("the one served last went first")
+	}
+	// b/b and then c/c hold nothing for a moment, and a/a waits since before.
+	a.leave(waits)
+	waits = a.arrive("a/a", "y")
+	a.leave(again)
+	again = a.arrive("b/b", "2")
+	a.leave(waits)
+	waits = a.arrive("a/a", "z")
+	a.leave(again)
+	if !isReady(waits) {
+		t.Error("the tenants don't take turns")
+	}
+	a.leave(waits)
+	checkEmpty(t, a)
+}
+
+// Without the pipe to proxy wake, the limit still has to follow the machines.
+func TestTheLimitFollowsTheMachinesWithoutWaking(t *testing.T) {
+	a := testAdmission(t, "2")
+	seen := newBuilds()
+	seen.held.Store(1)
+	s := newScaler(1, seen.idleFor)
+	read, write := io.Pipe()
+	read.Close()
+	at := time.Unix(1000, 0)
+	var pipe io.Writer = write
+	pipe = scaleOnce(s, at, "execute_worker_pool_size 2.0\n", nil, seen, a, pipe)
+	if pipe == nil || a.machines != 2 {
+		t.Fatalf("%d machines, pipe %v", a.machines, pipe)
+	}
+	if pipe = scaleOnce(s, at.Add(wakeAfter), "", io.EOF, seen, a, pipe); pipe != nil {
+		t.Fatal("the broken pipe wasn't noticed")
+	}
+	if a.machines != 2 {
+		t.Error("metrics that can't be read changed the limit")
+	}
+	scaleOnce(s, at.Add(time.Minute), "execute_worker_pool_size 1.0\n", nil, seen, a, nil)
+	if a.machines != 1 {
+		t.Errorf("%d machines after the pipe broke, want 1", a.machines)
+	}
+}
+
 func TestAClientThatLeavesHoldsNothing(t *testing.T) {
 	a := testAdmission(t, "1")
 	calls := arriveAll(a, "a/a", 3)

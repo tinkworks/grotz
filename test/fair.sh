@@ -1,6 +1,7 @@
 #!/bin/bash
 # Two tenants on one machine with GROTZ_FAIR=1 and 4 slots: one alone gets all four, and a small build
 # that comes after another tenant's large one is done before it. First in, first out, it would be last.
+# It compares order and slots, not seconds, so the number of cores doesn't matter.
 # Needs Docker, bazelisk (as `bazel`), openssl and the tenants' keys of #70.
 #
 #   test/fair.sh IMAGE [amd64|arm64]
@@ -50,7 +51,7 @@ BZ
   printf 'filegroup(name = "%s", srcs = [%s])\n' "$3" "$(for ((i = 0; i < $4; i++)); do printf '":%s_%d",' "$3" "$i"; done)"
 }
 mkdir -p "$project/fair_a" "$project/fair_b"
-{ targets fair/a a warm 1; targets fair/a a alone 12; targets fair/a a large 24; } > "$project/fair_a/BUILD.bazel"
+{ targets fair/a a warm 1; targets fair/a a large 24; } > "$project/fair_a/BUILD.bazel"
 { targets fair/b b warm 1; targets fair/b b small 6; } > "$project/fair_b/BUILD.bazel"
 
 GROTZ_KEY=$(openssl rand -hex 32)
@@ -86,24 +87,18 @@ wait_held() {
   fail "no calls were held with all 4 slots taken: $metrics"
 }
 
-# Both have their toolchains and a running Bazel before anything is timed.
+# Both have their toolchains and a running Bazel before the order counts.
 build a warm || fail "tenant a can't build"
 build b warm || fail "tenant b can't build"
 
-# 12 actions of 5 s: 15 s with four slots, 30 s with half of them.
-start=$SECONDS
-build a alone &
-alone=$!
-wait_held
-wait "$alone" || fail "the build of a tenant alone failed"
-took=$((SECONDS - start))
-((took < 28)) || fail "a tenant alone took $took s, so it didn't get every slot"
-
+# Nobody else builds, so this tenant alone has all four slots.
 build a large &
 large=$!
 wait_held
 build b small || fail "the small build failed"
 kill -0 "$large" 2> /dev/null || fail "the small build waited for the large one that came before it"
+# What the other had is the large build's again.
+wait_held
 wait "$large" || fail "the large build failed"
 
-echo "ok: a tenant alone took $took s with every slot, and a small build overtook a large one"
+echo "ok: a tenant alone had every slot, before and after a small build that overtook its large one"

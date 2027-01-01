@@ -3,16 +3,26 @@ package main
 // Fair shares of the machine (#91). Buildfarm's queue is first in, first out, and nothing can be moved in
 // it, so a tenant with a thousand compiles would have them all done before another's first. With
 // GROTZ_FAIR=1 the proxy forwards only as many Execute calls as the machines awake can work on and holds
-// the rest. When one ends, the next comes from the tenant with the fewest forwarded, and of one tenant
-// the oldest goes first. A tenant alone gets every slot.
+// the rest. When one ends, the next comes from the tenant with the fewest forwarded, between equals
+// from the one whose last turn is longest ago, and of one tenant the oldest goes first. A tenant alone gets
+// every slot.
 //
 // To Bazel a held call looks like one in Buildfarm's queue: it gets an Operation in the stage QUEUED now
 // and then. Bazel takes the name of the last Operation it saw for the call's, so the name may change once
 // Buildfarm answers. If the call breaks off before that, Bazel asks for the made-up name with
 // WaitExecution, gets NOT_FOUND and calls Execute again (its GrpcRemoteExecutor, 9.3.3).
+//
+// Known limits:
+//   - A slot is free when its call ends, not when its action does. Buildfarm goes on with an action whose
+//     caller has gone, so a tenant that cancels a build and starts another can have twice its share at work
+//     until the old actions end.
+//   - When many connections break at once, their slots go to held calls. Then Bazel comes back with
+//     WaitExecution, which is never held, and more than the limit is forwarded until enough calls end.
+//   - A call that breaks off while it is held has lost its place, and goes to the back of its tenant's line.
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -72,6 +82,8 @@ type admission struct {
 	charged  int
 	arrived  uint64
 	shares   map[string]*share
+	turns    uint64
+	lastTurn map[string]uint64    // of each tenant ever served; kept when its share goes, or it would count as new
 	working  map[string][]*ticket // the forwarded calls for each work
 
 	closed  chan struct{}
@@ -88,7 +100,7 @@ func newAdmission(fair, slots string, held *atomic.Int64) (*admission, error) {
 	}
 	a := &admission{
 		slots: slotsPerMachine, held: held, machines: 1,
-		shares: map[string]*share{}, working: map[string][]*ticket{},
+		shares: map[string]*share{}, lastTurn: map[string]uint64{}, working: map[string][]*ticket{},
 		closed: make(chan struct{}), now: time.Now, after: time.After,
 	}
 	if slots != "" {
@@ -226,23 +238,29 @@ func (a *admission) forward(t *ticket, charged bool) {
 	close(t.ready)
 }
 
-// dispatch fills the free slots: each goes to the tenant that has the fewest, and between equals to the
-// call that came first.
+// dispatch fills the free slots: each goes to the tenant that has the fewest. Between equals it goes to
+// the one whose last turn is longest ago, a new tenant first: if the oldest call decided, a single call would
+// wait behind all those of as many busy tenants as there are slots. Between new ones the oldest call decides.
 func (a *admission) dispatch() {
 	for a.charged < a.slots*a.machines {
 		var next *share
-		for _, s := range a.shares {
+		tenant := ""
+		for name, s := range a.shares {
 			if len(s.waiting) == 0 {
 				continue
 			}
-			if next == nil || s.charged < next.charged ||
-				s.charged == next.charged && s.waiting[0].number < next.waiting[0].number {
-				next = s
+			if next == nil || cmp.Or(
+				cmp.Compare(s.charged, next.charged),
+				cmp.Compare(a.lastTurn[name], a.lastTurn[tenant]),
+				cmp.Compare(s.waiting[0].number, next.waiting[0].number)) < 0 {
+				next, tenant = s, name
 			}
 		}
 		if next == nil {
 			return
 		}
+		a.turns++
+		a.lastTurn[tenant] = a.turns
 		t := next.waiting[0]
 		next.waiting = next.waiting[1:]
 		a.held.Add(-1)

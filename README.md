@@ -624,7 +624,8 @@ build runs, since Bazel's calls are open, and keeps executing actions itself.
 Buildfarm runs actions in the order they came, so a build of a thousand actions holds up everybody who comes
 after it. With `GROTZ_FAIR=1` on the main machine, the proxy forwards at most 24 `Execute` calls for each
 machine awake (16 run and 8 fetch their inputs) and holds the rest. When one ends, the next comes from the
-tenant with the fewest forwarded; within a tenant the oldest goes first. So two tenants that both have enough
+tenant with the fewest forwarded, and between equals from the one whose last turn is longest ago; within a
+tenant the oldest goes first. So two tenants that both have enough
 to do get half each, and one alone gets everything. Nothing that runs is stopped: a tenant that arrives waits
 until an action of the others ends. All calls with the old shared key are one tenant.
 
@@ -637,6 +638,14 @@ until an action of the others ends. All calls with the old shared key are one te
   doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken` and
   `grotz_held_calls`.
 - `GROTZ_FAIR_SLOTS` replaces the 24, for machines of another size.
+
+Known limits:
+
+- A slot is free when its call ends. Buildfarm goes on with the actions of a cancelled build, so a tenant that
+  cancels and starts again can have up to twice its share at work until the old actions end.
+- When all connections break at once, Bazel asks for the actions that run already, and those calls are never
+  held. Others may have got their slots, so for a while more than the limit is forwarded.
+- A call that breaks off while it is held goes to the back of its tenant's line.
 
 ## Against BuildBuddy
 
