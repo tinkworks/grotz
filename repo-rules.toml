@@ -13,7 +13,7 @@ at = [
 id = "buildfarm"
 why = "the jars are built from the source of the release whose image they go into"
 at = [
-    { file = "Dockerfile", pattern = '^FROM bazelbuild/buildfarm-worker:([\d.]+)@' },
+    { file = "Dockerfile", pattern = '^FROM (?:--platform=\S+ )?bazelbuild/buildfarm-worker:([\d.]+)@' },
     { file = "buildfarm/build.sh", pattern = '^version=(.+)$' },
 ]
 
