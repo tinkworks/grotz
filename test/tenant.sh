@@ -1,5 +1,5 @@
 #!/bin/bash
-# tenant.sh deploy, with fakes for `fly` and `openssl`: nothing leaves this machine. Needs jq.
+# tenant.sh, with a fake `fly`: nothing leaves this machine. Needs jq and openssl.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -16,19 +16,28 @@ if [[ -n ${FAKE_FAIL:-} && $* == *"$FAKE_FAIL"* ]]; then
   exit 1
 fi
 case $1 in
+  secrets)
+    case $2 in
+      import) cat >> "$FAKE_LOG.stdin" ;;
+      list) printf '%s\n' "${FAKE_SECRETS:-}" ;;
+    esac ;;
   machine)
     case $2 in
       list)
         if [[ $* == *grotz-exec-* ]]; then echo '[{"id":"e1","private_ip":"fdaa::9"}]'
-        else echo '[{"id":"m1","state":"stopped","config":{"image":"registry.fly.io/main:new"}}]'; fi ;;
+        else echo '[{"id":"m1","state":"'"${FAKE_STATE:-stopped}"'","config":{"image":"registry.fly.io/main:new"}}]'; fi ;;
     esac ;;
   ssh) echo "$(printf 'a%.0s' {1..64})  /etc/image-id" ;;
 esac
 FAKE
-printf '#!/bin/bash\necho 0123456789ab\n' > "$work/bin/openssl"
+# The real openssl, with its arguments written down: no key or root may be one of them.
+# shellcheck disable=SC2016
+printf '#!/bin/bash\necho "$*" >> "$FAKE_LOG.argv"\nexec %q "$@"\n' "$(command -v openssl)" > "$work/bin/openssl"
 printf '#!/bin/bash\n:\n' > "$work/bin/sleep"
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH" FAKE_LOG="$work/log" GROTZ_TENANT_DIR="$work/tenants"
+export GROTZ_APP_FILE="$work/config/app" GROTZ_ROOT_FILE="$work/config/root" GROTZ_REVOKED_FILE="$work/config/revoked"
+unset GROTZ_DEPLOY_NOW GROTZ_FLY_ORG GROTZ_MAX_EXECUTORS
 
 fail() {
   echo "test/tenant.sh: $*" >&2
@@ -94,4 +103,172 @@ tenant deploy solo || fail "deploy of a tenant without executors failed"
 # 6. An unknown tenant.
 if tenant deploy nobody; then fail "an unknown tenant exited 0"; fi
 grep -q 'no tenant named nobody' "$work/err" || fail "no message for an unknown tenant"
+# 7. Fewer executors, also with macOS's bash.
+: > "$work/log"
+tenant executors acme 0 || fail "executors 0 failed: $(cat "$work/err")"
+[[ $(count '^apps destroy grotz-exec') == 2 ]] || fail "the executors were not destroyed"
+
+# 8. HMAC-SHA256 as made here: RFC 4231's test cases 1, 2 and 6 (a key longer than a block), then
+# openssl's own with keys made up here.
+hmac() { (source "$here/tenant.sh" && hmac_sha256 "$1" "$2"); }
+[[ $(hmac "$(printf '\x0b%.0s' {1..20})" 'Hi There') == b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7 ]] || fail "RFC 4231 case 1"
+[[ $(hmac Jefe 'what do ya want for nothing?') == 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843 ]] || fail "RFC 4231 case 2"
+[[ $(hmac "$(printf '\xaa%.0s' {1..131})" 'Test Using Larger Than Block-Size Key - Hash Key First') \
+  == 60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54 ]] || fail "RFC 4231 case 6"
+# openssl_hmac KEY MESSAGE
+openssl_hmac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$1" | sed 's/^.*= *//'; }
+for key in throwaway-key-of-32-characters!! "$(printf 'k%.0s' {1..64})" "$(printf 'L~"%.0s' {1..40})"; do
+  [[ $(hmac "$key" grotz-key/v1/a/b) == "$(openssl_hmac "$key" grotz-key/v1/a/b)" ]] || fail "not openssl's HMAC"
+done
+
+# 9. The pool. `create` makes nothing.
+: > "$work/log"
+for args in 'create acme' 'create o/repo' create; do
+  # shellcheck disable=SC2086
+  if tenant $args; then fail "\`$args\` exited 0"; fi
+  grep -q 'add owner/repo' "$work/err" || fail "\`$args\` did not point to add"
+done
+[[ ! -s $work/log ]] || fail "create called fly"
+
+mkdir -p "$work/config"
+echo grotz-pool > "$work/config/app"
+if tenant add o/repo; then fail "add without a root exited 0"; fi
+[[ ! -e $work/config/revoked ]] || fail "add without a root wrote the list"
+
+# A root that the app has and this machine doesn't is not replaced.
+if FAKE_SECRETS='GROTZ_ROOT  abc' tenant init-root; then fail "init-root replaced the app's root"; fi
+[[ ! -e $work/config/root && $(count '^secrets import') == 0 ]] || fail "init-root made or set a root"
+: > "$work/log.stdin"
+: > "$work/log.argv"
+out=$(tenant init-root) || fail "init-root failed: $(cat "$work/err")"
+secret=$(cat "$work/config/root")
+[[ ${#secret} == 64 && $(ls -l "$work/config/root") == -rw-------* ]] || fail "the root is not 64 characters, mode 600"
+[[ $(cat "$work/log.stdin") == "GROTZ_ROOT=$secret" ]] || fail "GROTZ_ROOT was not set through stdin"
+[[ $out != *"$secret"* && $(cat "$work/err") != *"$secret"* ]] || fail "init-root printed the root"
+grep -q 'restarts the machine' "$work/err" || fail "did not say that it waits"
+: > "$work/log.stdin"
+tenant init-root > /dev/null || fail "init-root again failed"
+[[ $(cat "$work/config/root") == "$secret" && $(cat "$work/log.stdin") == "GROTZ_ROOT=$secret" ]] || fail "the root changed"
+chmod 644 "$work/config/root"
+if tenant add o/repo; then fail "a root that others can read was used"; fi
+chmod 600 "$work/config/root"
+
+# key_of TENANT[#N]: what openssl says it is. The test may pass the root as an argument; tenant.sh may not.
+key_of() { openssl_hmac "$secret" "grotz-key/v1/$1"; }
+# has TEXT KEY TENANT
+has() {
+  [[ $1 == *"key: $2"* && $1 == *'build:fly --remote_executor=grpcs://grotz-pool.fly.dev'* \
+    && $1 == *"build:fly --remote_header=x-grotz-tenant=$3"$'\n'* && $1 == *"build:fly --remote_header=x-grotz-key=$2"* ]]
+}
+: > "$work/log"
+: > "$work/log.argv"
+out=$(tenant add o/repo) || fail "add failed: $(cat "$work/err")"
+cp "$work/log.argv" "$work/argv.add"
+has "$out" "$(key_of o/repo)" o/repo || fail "add did not print generation 0: $out"
+[[ ! -s $work/log ]] || fail "adding a new tenant touched the app"
+[[ $(tenant show o/repo) == "$out" && $(tenant add o/repo) == "$out" ]] || fail "show and add again differ"
+[[ $(ls -l "$work/config/revoked") == -rw-------* ]] || fail "the list is not mode 600"
+tenant add Other/x.y_z > /dev/null || fail "add of a second tenant failed"
+
+# secret_is VALUE: GROTZ_REVOKED was set once, to VALUE.
+secret_is() { [[ $(cat "$work/log.stdin") == "GROTZ_REVOKED=$1" && $(count '^secrets import --app grotz-pool') == 1 ]]; }
+fresh() { : > "$work/log" && : > "$work/log.stdin"; }
+
+fresh
+out=$(tenant rotate-key o/repo) || fail "rotate-key failed: $(cat "$work/err")"
+has "$out" "$(key_of 'o/repo#1')" o/repo || fail "rotate-key did not print generation 1"
+secret_is o/repo=1 || fail "rotate-key set $(cat "$work/log.stdin")"
+grep -q '^machine list --app grotz-pool' "$work/log" || fail "did not wait for idle"
+[[ $(tenant show o/repo) == "$out" ]] || fail "show after rotate-key"
+
+fresh
+if tenant remove o/repo; then fail "remove without --yes exited 0"; fi
+[[ ! -s $work/log ]] || fail "remove without --yes did something"
+out=$(tenant remove o/repo --yes) || fail "remove failed"
+secret_is o/repo || fail "remove set $(cat "$work/log.stdin")"
+[[ $out != *"$(key_of 'o/repo#1')"* ]] || fail "remove printed a key"
+[[ $(tenant show o/repo) == 'o/repo: revoked' ]] || fail "show of a revoked tenant"
+fresh
+tenant remove o/repo --yes > /dev/null || fail "remove again failed"
+if tenant rotate-key o/repo; then fail "a revoked tenant's key was rotated"; fi
+[[ ! -s $work/log ]] || fail "nothing changed, but the app was touched"
+[[ $(tenant list) == $'Other/x.y_z live\no/repo revoked' ]] || fail "list: $(tenant list)"
+
+# Added again, it gets the next generation, never the revoked key's. The secret holds the whole list.
+fresh
+out=$(tenant add o/repo) || fail "add of a revoked tenant failed"
+has "$out" "$(key_of 'o/repo#2')" o/repo || fail "add after remove did not print generation 2"
+secret_is o/repo=2 || fail "add set $(cat "$work/log.stdin")"
+fresh
+tenant remove Other/x.y_z --yes > /dev/null || fail "remove of the second tenant failed"
+secret_is Other/x.y_z,o/repo=2 || fail "not the whole list: $(cat "$work/log.stdin")"
+
+# 10. A change that could not be set is said, and the same command finishes it.
+fresh
+if out=$(FAKE_FAIL='secrets import' tenant rotate-key o/repo); then fail "a failed rotate-key exited 0"; fi
+[[ -z $out ]] || fail "printed a key that does not work: $out"
+grep -q "NOT live.*old key still works.*rotate-key o/repo' again" "$work/err" || fail "no way to finish: $(cat "$work/err")"
+! grep -q -e grotz-pool -e "$secret" "$work/err" || fail "the message shows the app or the root"
+[[ $(tenant list) == *'o/repo live (not live yet)'* ]] || fail "list does not say it is not live"
+fresh
+out=$(tenant rotate-key o/repo) || fail "the second rotate-key failed"
+has "$out" "$(key_of 'o/repo#3')" o/repo || fail "finishing made another generation"
+secret_is Other/x.y_z,o/repo=3 || fail "finishing set $(cat "$work/log.stdin")"
+[[ $(tenant list) != *'not live'* ]] || fail "still not live"
+
+# Never idle: nothing is set. GROTZ_DEPLOY_NOW=1 doesn't wait.
+fresh
+if FAKE_STATE=started tenant remove o/repo --yes > /dev/null; then fail "a busy machine was restarted"; fi
+[[ $(count '^secrets import') == 0 ]] || fail "set the secret while busy"
+grep -q "NOT live.*remove o/repo --yes' again" "$work/err" || fail "no way to finish a remove"
+fresh
+FAKE_STATE=started GROTZ_DEPLOY_NOW=1 tenant remove o/repo --yes > /dev/null || fail "GROTZ_DEPLOY_NOW did not deploy"
+secret_is Other/x.y_z,o/repo || fail "the finished remove set $(cat "$work/log.stdin")"
+fresh
+if FAKE_FAIL='secrets import' tenant add o/repo > /dev/null; then fail "a failed add exited 0"; fi
+grep -q "add o/repo' again" "$work/err" || fail "no way to finish an add"
+out=$(tenant add o/repo) || fail "the second add failed"
+has "$out" "$(key_of 'o/repo#4')" o/repo || fail "finishing an add made another generation"
+
+# A list that can't be read whole sets nothing.
+cp "$work/config/revoked" "$work/revoked.good"
+echo 'broken' >> "$work/config/revoked"
+fresh
+if tenant rotate-key o/repo > /dev/null; then fail "a broken list was used"; fi
+[[ ! -s $work/log ]] || fail "a broken list reached the app"
+cp "$work/revoked.good" "$work/config/revoked"
+
+# 11. No key or root was an argument of openssl or fly. (The test's own -hmac calls come after argv.add.)
+! grep -q -e "$secret" "$work/argv.add" || fail "the root was in openssl's arguments"
+[[ -s $work/argv.add ]] || fail "openssl's arguments were not recorded"
+: > "$work/log.argv"
+tenant rotate-key o/repo > /dev/null
+! grep -q -e "$secret" "$work/log.argv" "$work/log" || fail "the root was in an argument"
+
+# 12. --dry-run changes nothing and shows no key, root or app name.
+cp "$work/config/revoked" "$work/revoked.good"
+for args in init-root 'add o/repo' 'add new/one' 'rotate-key o/repo' 'remove o/repo --yes' 'show o/repo' 'show new/one'; do
+  fresh
+  # shellcheck disable=SC2086
+  out=$(tenant --dry-run $args) || fail "--dry-run $args failed: $(cat "$work/err")"
+  [[ ! -s $work/log ]] || fail "--dry-run $args called fly"
+  diff -q "$work/config/revoked" "$work/revoked.good" > /dev/null || fail "--dry-run $args changed the list"
+  ! grep -q -E -e "$secret|grotz-pool|[0-9a-f]{64}" <<< "$out$(cat "$work/err")" || fail "--dry-run $args shows a secret: $out"
+done
+[[ $(tenant --dry-run rotate-key o/repo) == *"printf 'GROTZ_REVOKED=%s\n' '<redacted>' | fly secrets import"* ]] || fail "--dry-run shows no command"
+out=$(GROTZ_ROOT_FILE="$work/none" tenant --dry-run init-root) || fail "--dry-run init-root without a root failed"
+[[ $out == *'openssl rand'* && ! -e $work/none ]] || fail "--dry-run init-root made a root"
+
+# 13. The two kinds of tenant are told apart, and the pool's app is not destroyed.
+fresh
+for args in 'destroy o/repo --yes' 'executors o/repo 1' 'deploy o/repo' 'add acme' 'remove acme --yes' 'add a/b/c' 'add ../é'; do
+  # shellcheck disable=SC2086
+  if tenant $args > /dev/null; then fail "\`$args\` exited 0"; fi
+done
+printf 'app=grotz-pool\nkey=SECRETKEY\nexecutors=\n' > "$work/tenants/main"
+if tenant destroy main --yes; then fail "the pool's app was destroyed"; fi
+[[ ! -s $work/log ]] || fail "a refused command called fly"
+[[ $(tenant show solo) == *'x-grotz-key=SECRETKEY'* ]] || fail "show of an old tenant"
+tenant rotate-key solo > /dev/null || fail "rotate-key of an old tenant failed"
+[[ $(cat "$work/log.stdin") == GROTZ_KEY=* ]] || fail "an old tenant's key was not set"
 echo "test/tenant.sh: ok"
