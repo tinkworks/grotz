@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+// testWelcome answers a greeting as a main machine with the same image does.
+func testWelcome(c net.Conn) {
+	_, _ = io.ReadFull(c, make([]byte, len(linkHello+testLink+"\n")))
+	_, _ = io.WriteString(c, linkSame)
+}
+
 // The main machine restarts: its port is closed when the connection comes, and open soon after.
 func TestForwardWaitsForItsTarget(t *testing.T) {
 	reserved, err := net.Listen("tcp", "127.0.0.1:0")
@@ -20,7 +26,7 @@ func TestForwardWaitsForItsTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer front.Close()
-	go func() { _ = serveForward(front, target) }()
+	go func() { _ = serveForward(front, target, testLink) }()
 
 	c, err := net.Dial("tcp", front.Addr().String())
 	if err != nil {
@@ -39,6 +45,7 @@ func TestForwardWaitsForItsTarget(t *testing.T) {
 	go func() {
 		if b, err := backend.Accept(); err == nil {
 			defer b.Close()
+			testWelcome(b)
 			_, _ = io.Copy(b, b)
 		}
 	}()
@@ -59,7 +66,7 @@ func TestDialWaitGivesUp(t *testing.T) {
 	}
 	target := reserved.Addr().String()
 	reserved.Close()
-	if c, err := dialWait(target, 300*time.Millisecond); err == nil {
+	if c, err := dialWait(target, testLink, 300*time.Millisecond); err == nil {
 		c.Close()
 		t.Fatal("connected to a closed port")
 	}
@@ -77,7 +84,7 @@ func TestForward(t *testing.T) {
 			if err != nil {
 				return
 			}
-			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+			go func() { defer c.Close(); testWelcome(c); _, _ = io.Copy(c, c) }()
 		}
 	}()
 	front, err := net.Listen("tcp", "127.0.0.1:0")
@@ -85,7 +92,7 @@ func TestForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer front.Close()
-	go func() { _ = serveForward(front, backend.Addr().String()) }()
+	go func() { _ = serveForward(front, backend.Addr().String(), testLink) }()
 
 	c, err := net.Dial("tcp", front.Addr().String())
 	if err != nil {

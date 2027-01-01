@@ -278,6 +278,12 @@ func serve() error {
 
 	// The private link's listeners, made before the namespace change (private.go).
 	networks := parseAllow(os.Getenv(privateAllowEnv))
+	image := ""
+	if os.Getenv(privateFdsEnv) != "" {
+		if image, err = imageID(imageFile); err != nil {
+			return err
+		}
+	}
 	for _, spec := range strings.Split(os.Getenv(privateFdsEnv), ",") {
 		if spec == "" {
 			continue
@@ -291,7 +297,7 @@ func serve() error {
 		if err != nil {
 			return err
 		}
-		go servePrivate(listener, port, networks)
+		go servePrivate(listener, port, linkID(image), networks)
 	}
 
 	transport := newTransport()
