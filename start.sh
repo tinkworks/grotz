@@ -18,6 +18,9 @@ wake_fd=${WAKE_FD:-}
 results_fd=${RESULTS_FD:-}
 results_pid=${RESULTS_PID:-}
 
+# Only `proxy serve` gets these two (below): every tenant's key can be derived from the first.
+export -n GROTZ_ROOT GROTZ_REVOKED
+
 # run USER COMMAND...: with an empty environment (this one holds the key), without the open port and
 # without the pipes to the history, the executors and the results.
 run() {
@@ -226,7 +229,8 @@ until ready; do
   sleep 0.1
 done
 end_buildfarm=TERM
-setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve &
+GROTZ_ROOT=${GROTZ_ROOT:-} GROTZ_REVOKED=${GROTZ_REVOKED:-} \
+  setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve &
 proxy_pid=$!
 watch_threads &
 threads_pid=$!

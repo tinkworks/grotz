@@ -118,6 +118,68 @@ They also apply to every other error that Bazel tries again, so what doesn't go 
 So don't raise them further, and leave them out of a config that uses only the cache, which can do without the
 machine but would wait for it.
 
+### A key for each repository
+
+With `GROTZ_ROOT`, one grotz serves several tenants, each with its own key and its own part of the action
+cache. A tenant is a repository, `owner/repo`. Nothing is stored for it: its key is derived from the root and
+its name. Without `GROTZ_ROOT` there is only the shared key, `GROTZ_KEY`, which must be set in any case.
+
+```bash
+root=$(openssl rand -hex 32) # keep it: every tenant's key comes from it
+printf 'GROTZ_ROOT=%s\n' "$root" | fly secrets import --app "$app"
+printf 'grotz-key/v1/%s' OWNER/REPO | openssl dgst -sha256 -hmac "$root" | sed 's/.* //' # OWNER/REPO's key
+```
+
+(`openssl` shows the root to other users of the computer while it runs.) The repository's `user.bazelrc` then
+has its key, and its name next to it:
+
+```
+build:fly --remote_executor=grpcs://APP.fly.dev
+build:fly --remote_header=x-grotz-tenant=OWNER/REPO
+build:fly --remote_header=x-grotz-key=KEY
+```
+
+Each header must be there exactly once. Every action must name the tenant too, in the property
+`grotz-tenant` of its execution platform. The platform above already has properties, and then Bazel ignores
+`--remote_default_exec_properties`, so the repository adds a platform of its own, in `platforms/BUILD.bazel` for
+example:
+
+```
+platform(
+    name = "grotz",
+    exec_properties = {"grotz-tenant": "OWNER/REPO"},
+    parents = ["@toolchains_buildbuddy//platforms:linux_x86_64"],
+)
+```
+
+and names it in `.bazelrc` in place of the other one:
+
+```
+build:fly --extra_execution_platforms=//platforms:grotz
+build:fly --platforms=//platforms:grotz
+```
+
+Laptop, CI and lanes must all use that platform, or they don't share results. A change to it starts with an
+empty action cache. For `Execute` and `UpdateActionResult` the proxy reads the action from the cache, and refuses
+the call with `PERMISSION_DENIED` unless the action names the caller's tenant, once. Results that Bazel made on
+its own computer are checked the same way: it uploads the action before the result (`UploadManifest.upload`,
+Bazel 9.3.3). A client that doesn't can't store results. What else is refused:
+
+- A property only in the `Command`'s platform doesn't count. Buildfarm supports version 2.3 to 2.11 of the API, in
+  which the `Action` has the platform; Bazel sends both.
+- Digests other than SHA-256, and compressed messages (compressed files are fine).
+- A tenant gets only the calls Bazel makes by default: not the list of operations, the remote downloader or
+  `--experimental_remote_cache_chunking`. `/metrics`, `/records` and what is under them show every tenant's
+  calls, so they need the shared key.
+
+The shared key stays the tenant `legacy`: it is sent without `x-grotz-tenant`, and with `GROTZ_ROOT` set it
+writes only results of actions without the property.
+
+`GROTZ_REVOKED`, a secret like the others, takes keys back. It is a list with commas and no spaces:
+`OWNER/REPO` means that no key of that tenant works, and `OWNER/REPO=1` that only its key of generation 1
+does, which is derived from `grotz-key/v1/OWNER/REPO#1`. The machine doesn't start with a list it can't read.
+To change every tenant's key, change `GROTZ_ROOT`.
+
 ### One for each tenant
 
 `tenant.sh` does the same for a program to run (it needs `fly` and `openssl`, not `gh`): one app, volume and
@@ -154,7 +216,7 @@ wakes the tenant's machine, and it needs `jq`. Executor names are kept in the te
 
 ### Who writes results
 
-There is one key, and everyone who has it can store results. By
+Everyone who has the shared key can store results, and so can everyone with a tenant's key, for that tenant. By
 [decision](https://github.com/tinkworks/grotz/issues/15), only two kinds of client do:
 
 | Client | Writes results? | Flags |
@@ -561,10 +623,17 @@ of other processes, Valkey or the key, and its own `/tmp`. Not isolated:
   that isn't kept from ordinary users.
 - An action can also read the log of Buildfarm's JVMs, with their threads during a stall. The records of
   calls are closed to it.
-- Whoever has the key can store a wrong result that others then use. Don't give it to pull requests
+- Whoever has the shared key can store a wrong result that others with it then use. With a tenant's key
+  ([above](#a-key-for-each-repository)) that reaches only the same tenant: no other tenant can write a result that
+  it would use, and the shared key can't either. Don't give it to pull requests
   from strangers. For your own lanes and pull requests, [only CI on `main` and the owner's laptop
   write](https://github.com/tinkworks/grotz/issues/15); see "Who writes results" above.
-- CPU and memory aren't limited. An action can slow the others down or make them run out of memory.
+- Tenants are kept apart in what they write, not in what they read. The files are one store for all, where the
+  same file is kept once, and a tenant can ask for any file or result whose digest it knows. By the point
+  above, its actions can read all of them, so don't put repositories together that mustn't see each other's
+  sources.
+- CPU and memory aren't limited, and the cache drops what was used longest ago, whosever it is. An action can
+  slow the others down or make them run out of memory.
 
 To change the key, import a new one with the line above, without `--stage`.
 
@@ -781,6 +850,7 @@ test/smoke.sh grpc://localhost:8080        # on an ARM machine: ... arm64
 test/stops.sh grotz                        # the same; stops and restarts a container of its own
 test/evicted.sh grotz                      # the same; an input the cache drops before its action runs
 test/full.sh grotz                         # the same; a cache full of files in use fails the action, in 40 s
+test/tenants.sh grotz                      # the same; two tenants, each with its own key and results
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
 test/results.sh grotz                      # the same; pages of builds, in a local S3 server
