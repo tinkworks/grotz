@@ -13,15 +13,20 @@ history_pid=${HISTORY_PID:-}
 # WAKE_FD is there when EXECUTORS is: the pipe to `proxy wake` (proxy/scale.go). Only `proxy serve`
 # writes to it.
 wake_fd=${WAKE_FD:-}
+# RESULTS_FD and RESULTS_PID are there when all of RESULTS_* are set: the pipe to `proxy results`
+# (proxy/results.go). Only `proxy serve` writes to it.
+results_fd=${RESULTS_FD:-}
+results_pid=${RESULTS_PID:-}
 
 # run USER COMMAND...: with an empty environment (this one holds the key), without the open port and
-# without the pipes to the history and to the executors.
+# without the pipes to the history, the executors and the results.
 run() {
   local user=$1
   shift
   exec {LISTENER_FD}>&-
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
+  if [[ -n $results_fd ]]; then exec {results_fd}>&-; fi
   exec env -i PATH="$PATH" LANG=C.UTF-8 setpriv --reuid "$user" --regid "$user" --clear-groups "$@"
 }
 redis() { timeout 60 valkey-cli -h 127.0.0.1 "$@"; }
@@ -96,18 +101,25 @@ alive() {
   local state
   [[ -r /proc/$1/stat ]] && read -r _ _ state _ < "/proc/$1/stat" 2> /dev/null && [[ $state != Z ]]
 }
-# The proxy has ended, so once this copy of the pipe is closed, the history reads the end, sends the
-# last batch and ends. It gets 15 s (stop_limit + 15 < kill_timeout), and never changes how this ends.
-end_history() {
+# The proxy has ended, so once this copy of each pipe is closed, the history and the results read the
+# end, send what they have left and end. They get 15 s together (stop_limit + 15 < kill_timeout), and never
+# change how this ends.
+end_children() {
   # `proxy wake` ends when its pipe does; it holds nothing to save.
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
-  [[ -n $history_fd ]] || return 0
-  exec {history_fd}>&-
+  if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
+  if [[ -n $results_fd ]]; then exec {results_fd}>&-; fi
   local limit=$((SECONDS + 15))
-  while alive "$history_pid" && [[ $SECONDS -lt $limit ]]; do sleep 0.1; done
-  if alive "$history_pid"; then
-    echo "start: the history didn't end in 15 s; its last calls are lost"
-    kill -KILL "$history_pid" 2> /dev/null || true
+  end_child "$history_pid" "$limit" "the history didn't end in 15 s; its last calls are lost"
+  end_child "$results_pid" "$limit" "the results didn't end in 15 s; the last pages are lost"
+}
+# end_child PID LIMIT MESSAGE: waits for it until LIMIT, then kills it.
+end_child() {
+  [[ -n $1 ]] || return 0
+  while alive "$1" && [[ $SECONDS -lt $2 ]]; do sleep 0.1; done
+  if alive "$1"; then
+    echo "start: $3"
+    kill -KILL "$1" 2> /dev/null || true
   fi
 }
 # stop STATUS: ends with STATUS even if saving fails, because a failure would start the machine again.
@@ -126,11 +138,11 @@ stop() {
     pkill -KILL -U redis,buildfarm,keycheck || true
   elif wait "$saver"; then
     echo "start: stopped, cache kept"
-    end_history || true
+    end_children || true
     exit "$1"
   fi
   echo "start: stopped, but the cache could not be saved, so the next start is empty"
-  end_history || true
+  end_children || true
   exit "$1"
 }
 threads_pid=
@@ -162,6 +174,7 @@ watch_threads() {
   exec {LISTENER_FD}>&-
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
+  if [[ -n $results_fd ]]; then exec {results_fd}>&-; fi
   touch /data/dumps/.taken
   local next=0 old
   while true; do

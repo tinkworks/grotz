@@ -83,5 +83,8 @@ jobs:
       - name: The executor role over the private link
         run: test/executor-role.sh grotz
         timeout-minutes: 15
+      - name: A failed build's page, and builds without the bucket
+        run: test/results.sh grotz
+        timeout-minutes: 10
       - if: always()
         run: docker logs --tail 200 grotz
