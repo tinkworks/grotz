@@ -108,6 +108,20 @@ in Docker (not tried on Fly, where a proxy sits in between), one build for each 
 | `--remote_retries=10 --remote_retry_max_delay=60s` | passed at 6 and 27 s, failed at 52 and 66 s |
 | `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 7, 26, 52 and 66 s |
 
+A deploy of a new image also empties the cache, and with it what the build has made so far. On 2027-01-01 (Bazel
+9.3.3, the machine in Docker on the same Mac, `EMPTY=1`), with steps that need what earlier ones made:
+
+| flags | machine away, then back with an empty cache |
+| --- | --- |
+| none | failed at 7 s |
+| `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 7 and 27 s |
+
+So if all builds have the two flags, and grotz has no executors, a deploy needs no quiet moment: run `deploy.yml` with
+`now`. The builds that run then take longer, as their running steps start again. That isn't tried on Fly yet, and holds
+only while the machine is away for less than about a minute: a deploy takes about 25 s, but a machine that is slow to stop
+has up to 2 minutes for it. With executors, wait for the quiet moment: one that is awake on the old image would
+work for the new machine ([#136](https://github.com/tinkworks/grotz/issues/136)).
+
 They also apply to every other error that Bazel tries again, so what doesn't go away takes longer to show:
 
 - A machine that is gone: about 105 s and the tries themselves, not 3 s. A failed compile or test still shows
