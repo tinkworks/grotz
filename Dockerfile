@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/ ./proxy ./sandbox
 # buildfarm/build.sh pins the source, Bazel and the jars. It runs on the machine that
 # builds the image and cross-compiles the jars' native library, so that an amd64 image builds on an ARM
 # Mac too.
-FROM --platform=$BUILDPLATFORM bazelbuild/buildfarm-worker:2.18.1@sha256:185f7db23442ef7744a4f0f46aa666741a3be346edc8b7b64aa4e7091234d6e5 AS jars-tools
+FROM --platform=$BUILDPLATFORM bazelbuild/buildfarm-worker:2.19.1@sha256:df2ab65b09747f5d2b54fd1fd3390506dab523cc1f4d9b8ddaef7b9a63b27df0 AS jars-tools
 RUN apt-get update --snapshot 20261212T000000Z \
   && apt-get install --snapshot 20261212T000000Z --yes --no-install-recommends ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*
@@ -38,13 +38,13 @@ FROM valkey/valkey:9.2.2-trixie@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff
 
 # For tests and builds that run git, curl, zip, unzip or zstd (rules_android calls unzip). The snapshot pins them: Ubuntu's package list as it was at that moment.
 # A stage of its own, so that CI can download them once for all its images (ci.yml): the snapshot's server can take minutes.
-FROM bazelbuild/buildfarm-worker:2.18.1@sha256:185f7db23442ef7744a4f0f46aa666741a3be346edc8b7b64aa4e7091234d6e5 AS packages
+FROM bazelbuild/buildfarm-worker:2.19.1@sha256:df2ab65b09747f5d2b54fd1fd3390506dab523cc1f4d9b8ddaef7b9a63b27df0 AS packages
 RUN apt-get update --snapshot 20261212T000000Z \
   && apt-get install --snapshot 20261212T000000Z --yes --no-install-recommends --download-only curl git unzip zip zstd \
   && mkdir /out && cp /var/cache/apt/archives/*.deb /out
 
 # Ubuntu 24.04 with GCC 13, JDK 21 and the worker. Actions use what is installed here.
-FROM bazelbuild/buildfarm-worker:2.18.1@sha256:185f7db23442ef7744a4f0f46aa666741a3be346edc8b7b64aa4e7091234d6e5
+FROM bazelbuild/buildfarm-worker:2.19.1@sha256:df2ab65b09747f5d2b54fd1fd3390506dab523cc1f4d9b8ddaef7b9a63b27df0
 RUN --mount=type=bind,from=packages,source=/out,target=/packages dpkg --install /packages/*.deb
 # Fixed numbers: the files on the volume outlive the image.
 RUN useradd --uid 2001 --user-group --no-create-home --shell /usr/sbin/nologin redis \
