@@ -21,10 +21,14 @@ jobs:
         with:
           persist-credentials: false
       - run: pip install --user --no-deps actionlint-py==1.7.12.25 zizmor==1.33.1
-      - run: shellcheck start.sh start-executor.sh tenant.sh wait-idle.sh phase2-trial.sh test/*.sh buildfarm/build.sh
+      - run: shellcheck start.sh start-executor.sh tenant.sh pool.sh wait-idle.sh phase2-trial.sh test/*.sh buildfarm/build.sh
       - run: actionlint
       - run: test/tenant.sh
+      - run: test/pool.sh
       - run: test/wait-idle.sh
+      - name: The history's schema change and the README's queries, on Postgres
+        run: test/history-queries.sh
+        timeout-minutes: 2
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
 
   # The image, as it runs on Fly: linux x86_64.

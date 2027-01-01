@@ -120,25 +120,80 @@ machine but would wait for it.
 
 ### One for each tenant
 
-`tenant.sh` does the same for a program to run (it needs `fly` and `openssl`, not `gh`): one app, volume and
-key for each tenant, so no tenant shares a cache with another.
+A tenant is a key, not an app. A tenant is a repository, `owner/repo`, and every tenant uses the same
+grotz: one app, one machine, one volume. Nothing is made for a new one. Each call names its tenant in
+`x-grotz-tenant` and proves it with that tenant's key in `x-grotz-key`. The keys are not stored anywhere:
+both sides derive them from one root secret, `GROTZ_ROOT`, as the lower-case hex of HMAC-SHA256 with the
+root as the key over `grotz-key/v1/owner/repo` (generation 0) or `grotz-key/v1/owner/repo#N` (generation
+`N`). `GROTZ_REVOKED` is a comma-separated list of the exceptions: `owner/repo` means no key works,
+`owner/repo=N` means only generation `N` does. `GROTZ_KEY` stays as it was, for clients that send no
+tenant. What one tenant can see of another's is under "What is and isn't isolated".
+
+`tenant.sh` runs this for you (it needs `fly`, `openssl` and `jq`). It takes the app's name from
+`~/.config/grotz/app`.
 
 ```bash
-./tenant.sh create acme           # prints the app, its URL and the lines for user.bazelrc
-./tenant.sh show acme             # prints them again
+./tenant.sh init-root                    # once: makes the root and sets GROTZ_ROOT on the app
+./tenant.sh add owner/repo               # prints the key and the lines for user.bazelrc
+./tenant.sh show owner/repo              # prints them again
+./tenant.sh rotate-key owner/repo        # a new key; the old one stops working
+./tenant.sh remove owner/repo --yes      # revokes the key; `add` later gives a new one
+./tenant.sh list                         # names and states, no keys
+```
+
+The key of a tenant that is new works at once, because it needs nothing on the app. `init-root`,
+`rotate-key`, `remove` and `add` of a removed tenant set a secret, which restarts the machine, so they
+wait until it sleeps, as a deploy does (`GROTZ_DEPLOY_NOW=1` doesn't). If setting it fails, the command
+says that the change is not live; run it again to finish. A key that was revoked never works again.
+
+Two files in `~/.config/grotz`, both mode 600, are all there is to keep, and both belong in your backup:
+
+- `root`: never printed, never overwritten. `init-root` won't make a new one for an app that already has
+  `GROTZ_ROOT`; copy the old file instead.
+- `revoked`: every tenant, its generation and whether it is revoked. Fly can't give a secret back, so
+  `GROTZ_REVOKED` is made from this file and replaced whole each time. Change tenants from one machine:
+  with an older copy, the next change would let revoked keys work again. With none, it refuses.
+
+`--dry-run` before the subcommand prints the commands, with the secrets and the shared app's name blotted
+out, and changes nothing.
+
+#### Moving a repository to its key
+
+One repository at a time, and after the app is deployed from a version that knows tenants:
+
+1. Once: `./tenant.sh init-root`. Jobs of [mek](https://github.com/tinkworks/mek) derive their own keys, so
+   they need the same root as `MEK_GROTZ_ROOT`, set from the file without printing it, once mek sends the
+   tenant ([mek#544](https://github.com/tinkworks/mek/issues/544)).
+2. In the repository, a pull request gives its actions the platform property `grotz-tenant=owner/repo`
+   (`BUILD` and `.bazelrc`).
+3. `./tenant.sh add owner/repo`. Set the repository's `GROTZ_KEY` secret to the key, point `GROTZ_APP` at
+   the shared app, and have the workflow's `user.bazelrc` step add
+   `--remote_header=x-grotz-tenant=owner/repo`. Do the same in the laptop's `user.bazelrc`.
+4. The first build has no action cache hits, because its actions are new to grotz. The files are still in
+   the cache.
+5. A repository that was on an app of its own goes last, after one build of its `main` on the shared app
+   has filled the cache.
+6. When the history has shown no call from the tenant `legacy` for 7 days, retire the old key: give
+   `GROTZ_KEY` a new value that no client has.
+
+#### Tenants with their own app
+
+Before the pool, a tenant had an app, a volume and a key of its own. `create` no longer makes one. For
+one that exists, named without a slash, these work as before (`deploy` runs from a copy of this
+repository):
+
+```bash
+./tenant.sh show acme             # the app, its URL and the lines for user.bazelrc
 ./tenant.sh rotate-key acme       # a new key, which restarts the machine; prints the lines
 ./tenant.sh destroy acme --yes    # removes the app and its volume, and its executors
 ./tenant.sh executors acme 2      # two executor machines that wake when actions queue
 ./tenant.sh deploy acme           # redeploys the tenant, then its executors, with the count kept
 ```
 
-`create` makes `grotz-<12 random hex digits>`, allocates the shared IPv4, stages `GROTZ_KEY` and runs
-`fly deploy` from this copy of the repository; the volume comes from `[mounts]` and `primary_region` in
-`fly.toml`. It refuses a tenant that exists. The name and key go to stdout only; what `fly` prints is shown
-only if a step fails, with both blotted out. The tenant, its app and key are kept in
-`$GROTZ_TENANT_DIR` (default `~/.config/grotz/tenants`), one file for each, mode 600. Set `GROTZ_FLY_ORG` to create
-apps in an organization. `--dry-run` before the subcommand prints the `fly` commands, with the key
-blotted out, and changes nothing.
+Each tenant's app and key are kept in `$GROTZ_TENANT_DIR` (default `~/.config/grotz/tenants`), one file for
+each, mode 600. Names and keys go to stdout only; what `fly` prints is shown only if a step fails, with
+both blotted out. `destroy` refuses the app that pool tenants use. Set `GROTZ_FLY_ORG` to create executor
+apps in an organization.
 
 `executors TENANT COUNT` gives a tenant 0 to `GROTZ_MAX_EXECUTORS` (2) executor machines, each its own app
 named `grotz-exec-<12 hex digits>` with a 40 GB volume, a private flycast address and no public one (see
@@ -269,7 +324,8 @@ fly apps destroy "$app"          # deletes it, with its volume
 With a [Neon](https://neon.com) database, the proxy keeps a row for every call that has the key, in a
 table `calls`: when it started, the method, its gRPC status, how long it took, the bytes each way, and
 what Bazel says about it (tool and version, invocation, action id, mnemonic, target, configuration), and
-the `x-grotz-client` header. So
+the `x-grotz-client` header; for a call with a tenant's key, the tenant; and for a remote action, which
+machine ran it and for how long. So
 **the targets and action ids of every project that builds here go to Neon.** Calls without the key and
 Fly's health checks aren't kept.
 
@@ -296,19 +352,132 @@ select invocation, min(at) as started, count(*) as calls,
 from calls group by invocation order by started desc limit 20;
 ```
 
-Who uses it, by repository and kind of client (`client` is `owner/repo/kind`; calls without the header
-have none). Awake minutes are the minutes in which the client made a call, not the machine's own time:
+Three columns say who called and which machine did the work:
 
+- `tenant`: whose key the call had, as `owner/repo`. It is null for the old shared key, like every row
+  from before tenants; the queries call both `legacy`.
+- `worker`: the machine that ran a remote action: `main` for the main machine, and for an executor the
+  first 12 hex digits of the SHA-256 of its worker's name. That name holds the app's name, which
+  isn't stored in clear; someone who can read this database could still work it out from the hash. To
+  find an executor's rows:
+  `printf %s '<EXECUTOR_NAME>:8982' | shasum -a 256 | cut -c1-12`.
+- `exec_ms`: how long the action's program ran, without the queue and the fetching of inputs.
+
+`worker` and `exec_ms` are null on every other call, for a result that came from the cache, and when
+the proxy didn't see the answer: it was too large to inspect, or Bazel had to pick the call up again
+with `WaitExecution`. The proxy adds new columns to an existing table by itself.
+
+Who uses what, by tenant and client over the last 30 days (`client` is what the caller says it is, and
+empty without the header). `cache_hits` are the action cache lookups that found a result, and
+`remote_actions` the `Execute` calls:
+
+<!-- test: usage -->
 ```sql
-select split_part(client, '/', 1) || '/' || split_part(client, '/', 2) as repository,
-  nullif(split_part(client, '/', 3), '') as kind,
-  count(*) as calls, sum(bytes_out) as bytes_out,
-  count(distinct date_trunc('minute', at)) as active_minutes
-from calls group by 1, 2 order by bytes_out desc;
+select coalesce(tenant, 'legacy') as tenant, client, count(*) as requests,
+  sum(bytes_in) as bytes_in, sum(bytes_out) as bytes_out,
+  count(*) filter (where method like '%/GetActionResult' and status = 0) as cache_hits,
+  count(*) filter (where method like '%Execution/Execute') as remote_actions,
+  max(at) as last_use
+from calls where at > now() - interval '30 days'
+group by 1, 2 order by 1, requests desc;
 ```
 
-The column `client` was added later: older rows have none, and the proxy adds it to an existing table
-by itself.
+What each tenant wrote to the cache a day, and its share of that day. This counts what clients
+uploaded: what remote actions write goes to the cache without passing the proxy, so it isn't here,
+and a share of these bytes is not a share of everything the cache took in:
+
+<!-- test: written -->
+```sql
+select day, tenant, bytes_written,
+  round(100.0 * bytes_written / nullif(sum(bytes_written) over (partition by day), 0), 1) as percent
+from (
+  select (at at time zone 'UTC')::date as day, coalesce(tenant, 'legacy') as tenant,
+    sum(bytes_in) as bytes_written
+  from calls
+  where at > now() - interval '30 days' and method like any (array['%.ByteStream/Write',
+    '%.ContentAddressableStorage/BatchUpdateBlobs', '%.ActionCache/UpdateActionResult'])
+  group by 1, 2
+) as daily
+order by day desc, bytes_written desc;
+```
+
+Cost per tenant and month, in dollars, at the prices in "What it costs". It is an estimate from the
+calls:
+
+- The main machine counts as awake from each call until 10 minutes after it ends (`IDLE_MINUTES`). A
+  minute with calls is split evenly among the tenants that had one then, and all awake minutes,
+  those that nobody claimed too, are shared out in proportion.
+- An executor counts as awake while it ran actions and for 5 minutes after each. Its minutes are
+  split by its tenants' `exec_ms`.
+- The volumes are shared out in proportion to the machine minutes. Set `volume_gb` to what you have.
+
+<!-- test: cost -->
+```sql
+with price as (
+  select 0.7332 as machine_hour, 0.15 as gb_month,
+    200 as volume_gb, -- the main machine's; add 40 for each executor
+    interval '10 minutes' as main_idle, interval '5 minutes' as executor_idle
+), call as (
+  select date_trunc('month', at, 'UTC') as month, coalesce(tenant, 'legacy') as tenant, worker, exec_ms,
+    at as began, at + millis * interval '1 millisecond' as ended
+  from calls
+), span as ( -- the calls, to the minute
+  select distinct month, tenant, date_trunc('minute', began) as first,
+    date_trunc('minute', ended) as last, date_trunc('minute', ended + main_idle) as asleep
+  from call, price
+), main_awake as (
+  select month, count(distinct minute) as minutes
+  from span, generate_series(first, asleep - interval '1 minute', interval '1 minute') as minute
+  group by month
+), claimed as (
+  select distinct month, tenant, minute
+  from span, generate_series(first, last, interval '1 minute') as minute
+), claims as (
+  select month, tenant, sum(1.0 / tenants) as minutes
+  from (select month, tenant, count(*) over (partition by month, minute) as tenants from claimed) as c
+  group by month, tenant
+), main as (
+  select month, tenant,
+    a.minutes * c.minutes / sum(c.minutes) over (partition by month) as minutes
+  from claims as c join main_awake as a using (month)
+), ran as (
+  select month, worker, tenant, greatest(exec_ms, 1) as exec_ms,
+    ended - exec_ms * interval '1 millisecond' as began, ended
+  from call where worker <> 'main' and exec_ms is not null
+), executor_awake as (
+  select month, worker, count(distinct minute) as minutes
+  from ran, price, generate_series(date_trunc('minute', began),
+    date_trunc('minute', ended + executor_idle) - interval '1 minute', interval '1 minute') as minute
+  group by month, worker
+), executor as (
+  select month, tenant, sum(a.minutes * share) as minutes
+  from (
+    select month, worker, tenant,
+      sum(exec_ms) / sum(sum(exec_ms)) over (partition by month, worker) as share
+    from ran group by month, worker, tenant
+  ) as s join executor_awake as a using (month, worker)
+  group by month, tenant
+), used as (
+  select month, tenant, main.minutes as main_minutes, coalesce(executor.minutes, 0) as executor_minutes
+  from main left join executor using (month, tenant)
+), cost as (
+  select used.*, (main_minutes + executor_minutes) / 60 * machine_hour as machine_usd,
+    volume_gb * gb_month * (main_minutes + executor_minutes)
+      / sum(main_minutes + executor_minutes) over (partition by month) as volume_usd
+  from used, price
+)
+select to_char(month at time zone 'UTC', 'YYYY-MM') as month, tenant,
+  round(main_minutes, 1) as main_minutes, round(executor_minutes, 1) as executor_minutes,
+  round(machine_usd, 2) as machine_usd, round(volume_usd, 2) as volume_usd,
+  round(machine_usd + volume_usd, 2) as total_usd
+from cost order by 1, total_usd desc;
+```
+
+What the rows can't say: when a machine really started and stopped, so the time to start, wakes by
+scanners, deploys and metrics reads are missing; an executor's real idle wait, which is learned and
+can be 1 minute or more than 5; executor time of actions without `worker` (all rows from before the
+column); and the image and outgoing traffic, which are small. A month without calls has no rows,
+though its volumes are billed, and the current month is charged its volumes in full.
 
 The slowest actions, by mnemonic:
 
@@ -414,7 +583,7 @@ To change the key, import a new one with the line above, without `--stage`.
 CAS. The main machine's proxy opens a few extra ports on its private (6PN) address and forwards each
 connection to the same port on loopback inside, where the service listens: `PRIVATE_PORTS=8980,8981,6379`
 (server, worker CAS and Valkey), and only addresses in `PRIVATE_ALLOW` (IPs or CIDRs) are let in; every
-other connection is closed. `tenant.sh deploy` sets these again only when they changed, because that
+other connection is closed. `pool.sh` sets these only when they changed, because that
 restarts the main machine once more. The executor reaches them by the main machine's private name
 (`<app>.internal`), and its own worker address is given back as `EXECUTOR_NAME`. The main worker is
 registered in Valkey as `127.0.0.1:8981`, the name Buildfarm gives the executor for writing outputs
@@ -422,29 +591,72 @@ back, so on the executor `proxy forward` sends that address to the main machine'
 for `6379`, and holds a connection for up to 30 s while the main machine restarts. An executor that connected
 by itself asked for work 3,086 times without a pause when a deploy did that (2026-12-29). Every action an
 executor has in hand when the main machine restarts is still lost, however short the restart. Its cache
-(`CACHE_BYTES`, 30 GB) is on a 40 GB volume and kept only across orderly stops, and it refuses to start
+(`CACHE_BYTES`, 30 GB of a 40 GB volume) is kept only across orderly stops, and it refuses to start
 unless the cache and `EXEC_SPACE_BYTES` (4 GB) for actions fit in `/data`. It refuses to start
 unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the compiler. The executor
 runs its worker outside the network namespace (it must reach this machine), but each action still runs
 in the sandbox's own namespaces, which have no network. `test/executor-role.sh` runs both roles locally.
 
-Executors wake on demand. Name them on the main machine, in waking order, as
-`EXECUTORS=<executor app>.flycast,...`. Every 2 seconds the main machine's proxy reads Buildfarm's queue;
-once actions have waited 10 seconds it wakes the first executor, after each further 30 seconds of
-queueing one more, and it asks again each minute while they queue. It can't reach the executors from its
+`pool.sh` keeps one pool of executors for all tenants. Each is its own app, since Fly mounts a volume only in
+its app, but there is one for each executor, never one for each tenant.
+
+```bash
+./pool.sh status                     # each executor's machine, image, volume and public addresses
+./pool.sh count 2                    # two executors; fewer needs --yes, as their volumes go too
+./pool.sh deploy                     # the main app from this copy, then every executor on its image
+./pool.sh adopt-executor APP         # an executor made elsewhere joins, with its volume
+./pool.sh adopt-main APP --yes       # a grotz of its own becomes an executor, on its volume
+```
+
+It needs `fly`, `jq` and `openssl`, the main app's name and key in `~/.config/grotz/app` and `key`, and for
+`deploy` Docker. It keeps the pool in `~/.config/grotz/pool` (mode 600), allows at most
+`GROTZ_MAX_EXECUTORS` (4), and waits until nobody builds before it restarts a machine. After a failure, run the
+same command again: it does what is left. `--dry-run` first reads from Fly and prints what would change.
+A new executor gets a 40 GB volume, a private flycast address and no public one. `CACHE_BYTES` follows
+from the size of the volume that is there: 85% of it, less the 4 GB for actions.
+
+`adopt-main` releases the app's public addresses and removes every secret but the key. The volume stays,
+but what the app kept on it as a main machine (cache, results, records) is deleted when it first starts as an
+executor. `start-executor.sh` refuses to run on a main machine's volume without `DROP_MAIN_DATA=yes`, which
+only `adopt-main` sets.
+
+To let `deploy.yml` deploy the pool after the main app, give it the executors' apps, and a token that may
+deploy them too (the one in "Set up" is for the main app only). Without `FLY_EXECUTORS` it deploys only the main app:
+
+```bash
+sed -n 's/^executors=//p' ~/.config/grotz/pool | tr -d '\n' | gh secret set FLY_EXECUTORS --repo "$repo"
+fly tokens create org --expiry 8760h | gh secret set FLY_API_TOKEN --repo "$repo" # for every app of the organization
+```
+
+Set `FLY_EXECUTORS` again when the pool changes. An executor that was left on an old image would mix two
+compilers' results, so each wake request names the main machine's image, and an executor with another one
+answers 409 and stops. One deployed before this check existed doesn't.
+
+Executors wake on demand. `EXECUTORS` on the main machine names them (`<executor app>.flycast,...`). Every 2
+seconds the main machine's proxy reads Buildfarm's queue; once actions have waited 10 seconds it wakes one
+executor, after each further 30 seconds of queueing one more, and it asks again each minute while they
+queue. It takes first those that should still be awake, then those that it woke before for a tenant that
+builds now, whose files they have, then the order of `EXECUTORS`. It remembers this only while it is awake
+itself. It can't reach the executors from its
 network namespace, so `proxy wake`, a process outside it that holds only the key and the names, sends each
 a POST to `http://<app>.flycast:8080/wake` with the key. Fly's proxy starts a stopped machine when that
 arrives (`[[services]]` in `fly-executor.toml.in`), so no Fly API token is on a machine that runs actions.
 An executor takes a wake request only with the key (`GROTZ_KEY`, the main machine's), but Fly starts the
 machine for any connection from the organization's private network, so a machine without the key can
-make it run for its idle wait, never longer. It stops itself in order once no action has fetched inputs,
-run or written outputs for a while. The while is learned for each repository: the main
-machine sees each repository's builds (`x-grotz-client` and Bazel's invocation id) and the gaps between
-them, and each wake asks for the 75th percentile of the last 20 gaps plus a minute, for the
-repositories building at that moment. Builds that usually come more than 15 minutes apart get the
-least, 1 minute, because waking again costs a few seconds and waiting costs the machine's hour. A
-repository with fewer than 3 gaps, or calls without the header, get `EXECUTOR_IDLE_MINUTES` (5). The executor app needs a private
-flycast address (`fly ips allocate-v6 --private`) and no public one. The main machine stays awake while a
+make it run for its idle wait, never longer.
+
+An executor is woken for the builds that have an action waiting or running at that moment, and the main
+machine logs which. While one of them has an action open, the main machine asks the executor every 30
+seconds to stay. After that it stops itself in order once no action has fetched inputs, run or written
+outputs for a while. A build that starts later, when nothing queues, doesn't add to this, but Buildfarm
+gives its actions to any worker that is awake, and an executor doesn't stop while it has one.
+
+The while is learned for each tenant, and with the old shared key for each repository in `x-grotz-client`:
+the main machine sees the gaps between a tenant's builds (by Bazel's invocation id), and each request asks
+for the 75th percentile of the last 20 gaps plus a minute, the longest of the tenants the executor was
+woken for. Builds that usually come more than 15 minutes apart get the least, 1 minute, because waking
+again costs a few seconds and waiting costs the machine's hour. A tenant with fewer than 3 gaps, or calls
+without the header, get 5 minutes. The main machine stays awake while a
 build runs, since Bazel's calls are open, and keeps executing actions itself.
 
 ## Against BuildBuddy
