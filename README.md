@@ -1157,7 +1157,7 @@ test/tenants.sh grotz                      # the same; two tenants, each with it
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
 test/results.sh grotz                      # the same; pages of builds, in a local S3 server
-test/r2.sh grotz                           # the same; the second tier, with a bucket in a container
+test/r2.sh grotz                           # the same; the second tier, with a bucket in a container; "works" or "breaks" as third argument runs one part
 ```
 
 ## License

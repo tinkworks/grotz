@@ -94,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [serving, stops, executors, slots, bucket]
+        group: [serving, stops, executors, slots, bucket, bucket-fails]
     env:
       JARS: /tmp/jars
     steps:
@@ -196,9 +196,13 @@ jobs:
         run: test/executor.sh grotz
         timeout-minutes: 10
       - if: matrix.group == 'bucket'
-        name: Files in a bucket, and a bucket that fails
-        run: test/r2.sh grotz
-        timeout-minutes: 15
+        name: Files and results in a bucket
+        run: test/r2.sh grotz amd64 works
+        timeout-minutes: 10
+      - if: matrix.group == 'bucket-fails'
+        name: A bucket that fails
+        run: test/r2.sh grotz amd64 breaks
+        timeout-minutes: 10
       - if: always() && matrix.group == 'serving'
         run: docker logs --tail 200 grotz
 

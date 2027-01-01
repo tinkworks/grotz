@@ -55,8 +55,11 @@ const (
 	maxBlob = 4 << 30
 )
 
-// The settings. All four of the first must be there; the last is optional.
-var storeSettings = []string{"R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_EXPIRE_DAYS"}
+// Tests set it, so as not to wait for the first scan.
+const scanAfterEnv = "R2_SCAN_AFTER"
+
+// The settings. All four of the first must be there; the last two are optional.
+var storeSettings = []string{"R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_EXPIRE_DAYS", scanAfterEnv}
 
 // startStore starts `proxy store` if the bucket is set, as its own user, with the bucket's key and
 // nothing else. It returns the command's environment, without any of that, and with the child as
@@ -176,6 +179,13 @@ func storeMain() error {
 			return errors.New("store: R2_EXPIRE_DAYS must be a number of days, at least 3")
 		}
 		s.expireDays = days
+	}
+	if v := os.Getenv(scanAfterEnv); v != "" {
+		after, err := time.ParseDuration(v)
+		if err != nil || after < 0 {
+			return fmt.Errorf("store: %s must be a duration, such as 5s", scanAfterEnv)
+		}
+		s.scanDelay = after
 	}
 	listener, err := net.FileListener(os.NewFile(3, "store"))
 	if err != nil {
