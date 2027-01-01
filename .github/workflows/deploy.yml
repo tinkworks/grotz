@@ -2,7 +2,8 @@ name: deploy
 
 # By hand only. It waits until the machine sleeps, so that it cuts off no running build; "now" deploys
 # at once. Needs two secrets: FLY_API_TOKEN, and FLY_APP, the app's name. The name is a secret
-# so that this public log doesn't show the address.
+# so that this public log doesn't show the address. A third, FLY_EXECUTORS, lists the apps of the executor
+# pool, comma-separated (pool.sh says how to set it); they are then deployed on the same image.
 on:
   workflow_dispatch:
     inputs:
@@ -22,7 +23,14 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      HAS_POOL: ${{ secrets.FLY_EXECUTORS != '' }}
     steps:
+      # The list is one secret, so GitHub would hide only the whole of it.
+      - if: env.HAS_POOL == 'true'
+        run: tr ',' '\n' <<< "$FLY_EXECUTORS" | sed -n 's/^[[:space:]]*\([^[:space:]]\)/::add-mask::\1/p'
+        env:
+          FLY_EXECUTORS: ${{ secrets.FLY_EXECUTORS }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -42,3 +50,11 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ secrets.FLY_APP }}
+      # An executor left on the old image stops when the new machine wakes it: run this workflow again.
+      - if: env.HAS_POOL == 'true'
+        run: ./pool.sh deploy-executors
+        env:
+          FLY: flyctl
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP: ${{ secrets.FLY_APP }}
+          FLY_EXECUTORS: ${{ secrets.FLY_EXECUTORS }}

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -8,20 +10,21 @@ import (
 	"time"
 )
 
-// How long a woken executor waits, idle, before it stops, learned for each repository (#45). The
-// main machine sees every Execute call with its x-grotz-client and Bazel's invocation id, so it
-// knows the gaps between one repository's builds: from the last call of a build to the first of the
-// next. A repository whose next build usually comes within a few minutes keeps the executor warm
-// that long; one whose builds are far apart lets it stop at once, since waiting costs more than the
-// few seconds of a wake. Each wake request carries the wait (scale.go).
+// How long a woken executor waits, idle, before it stops, learned for each tenant (#45, #72), and for
+// each repository of the calls with the old shared key. The main machine sees every Execute call with
+// its tenant, or its x-grotz-client, and Bazel's invocation id, so it knows the gaps between one
+// tenant's builds: from the last call of a build to the first of the next. A tenant whose next build
+// usually comes within a few minutes keeps the executor warm that long; one whose builds are far apart
+// lets it stop at once, since waiting costs more than the few seconds of a wake. Each wake request
+// carries the wait of the tenants the executor was woken for (scale.go).
 const (
-	idleDefault = 5 * time.Minute  // the owner's choice, until a repository has enough gaps
+	idleDefault = 5 * time.Minute  // the owner's choice, until a tenant has enough gaps
 	idleMin     = time.Minute      // never less: a build's own pauses are shorter
 	idleMax     = 15 * time.Minute // never more: past this, waking again is cheaper than waiting
 	idleMargin  = time.Minute      // beyond the usual gap, for a build that starts a little late
-	gapsKept    = 20               // each repository's most recent gaps
+	gapsKept    = 20               // each tenant's most recent gaps
 	gapsNeeded  = 3                // fewer than this and the default applies
-	activeFor   = 2 * time.Minute  // a repository with an Execute call open or this recent is building
+	activeFor   = 2 * time.Minute  // an invocation without a call for this long is forgotten
 )
 
 type invocation struct {
@@ -35,14 +38,17 @@ type repoBuilds struct {
 	gaps        []time.Duration
 }
 
-// builds learns each repository's gaps. Safe for concurrent use.
+// builds learns each tenant's gaps. Safe for concurrent use.
 type builds struct {
 	mu    sync.Mutex
-	repos map[string]*repoBuilds
+	repos map[string]*repoBuilds // by builderOf
 	// held counts Execute calls that the proxy holds back from Buildfarm (admit.go). Buildfarm's queue
 	// doesn't show them, but they wait for a machine like the queued ones.
 	held atomic.Int64
 }
+
+// A lease is a build that an executor was woken for.
+type lease struct{ builder, invocation string }
 
 func newBuilds() *builds { return &builds{repos: map[string]*repoBuilds{}} }
 
@@ -53,6 +59,15 @@ func repoOf(client string) string {
 		return ""
 	}
 	return parts[0] + "/" + parts[1]
+}
+
+// builderOf says whose build a call belongs to: its tenant, or with the old shared key the repository
+// that x-grotz-client names. Both are owner/repo, so a repository that moves to its own key stays one.
+func builderOf(ctx context.Context, client string) string {
+	if tenant := tenantOf(ctx); tenant != legacyTenant {
+		return tenant
+	}
+	return repoOf(client)
 }
 
 // start notes that an Execute call of a repository's invocation began at now. A new invocation
@@ -108,28 +123,34 @@ func (b *builds) end(repo, id string, now time.Time) {
 	}
 }
 
-// building says whether a repository has an Execute call open, or had one within activeFor.
-func (r *repoBuilds) building(now time.Time) bool {
-	for _, inv := range r.invocations {
-		if inv.running > 0 {
-			return true
+// open lists the builds with an Execute call open now, in a fixed order.
+func (b *builds) open() []lease {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var open []lease
+	for builder, r := range b.repos {
+		for id, inv := range r.invocations {
+			if inv.running > 0 {
+				open = append(open, lease{builder, id})
+			}
 		}
 	}
-	return now.Sub(r.lastCall) <= activeFor
+	slices.SortFunc(open, func(x, y lease) int {
+		return cmp.Or(cmp.Compare(x.builder, y.builder), cmp.Compare(x.invocation, y.invocation))
+	})
+	return open
 }
 
-// idleFor is how long an executor woken at now should wait: the longest wait of the repositories
-// building at now, each the 75th percentile of its gaps plus a margin, or no wait to speak of if
-// that passes idleMax.
-func (b *builds) idleFor(now time.Time) time.Duration {
+// idleFor is how long an executor woken for these builds should wait: the longest wait of their
+// tenants.
+func (b *builds) idleFor(leases []lease) time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	wait := time.Duration(0)
-	for _, r := range b.repos {
-		if !r.building(now) {
-			continue
+	for _, l := range leases {
+		if r := b.repos[l.builder]; r != nil {
+			wait = max(wait, repoWait(r.gaps))
 		}
-		wait = max(wait, repoWait(r.gaps))
 	}
 	if wait == 0 {
 		return idleDefault
@@ -137,6 +158,8 @@ func (b *builds) idleFor(now time.Time) time.Duration {
 	return wait
 }
 
+// repoWait is the 75th percentile of the gaps plus a margin, or no wait to speak of if that passes
+// idleMax.
 func repoWait(gaps []time.Duration) time.Duration {
 	if len(gaps) < gapsNeeded {
 		return idleDefault

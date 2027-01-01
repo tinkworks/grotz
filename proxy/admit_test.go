@@ -287,13 +287,22 @@ func TestScalerInputs(t *testing.T) {
 	if n := machinesAwake(""); n != 0 {
 		t.Errorf("%d machines without the metric", n)
 	}
+	const queue = "queue_size{queue_name=\"cpu\",} 2.0\n"
+	for _, c := range []struct {
+		metrics    string
+		held, want int
+	}{{queue, 0, 2}, {queue, 3, 5}, {"", 3, 3}, {"", 0, unknown}} {
+		if got := queueLength(c.metrics, c.held); got != c.want {
+			t.Errorf("%q and %d held: %d queued, want %d", c.metrics, c.held, got, c.want)
+		}
+	}
 	// Buildfarm's queue is empty, and the calls held back wake an executor as queued ones do.
 	a := testAdmission(t, "1")
 	arriveAll(a, "a/a", 3)
-	s := newScaler(1)
+	s := newScaler(1, func([]lease) time.Duration { return time.Minute })
 	at := time.Unix(1000, 0)
-	s.step(at, 0+int(a.held.Load()))
-	if wake := s.step(at.Add(wakeAfter), 0+int(a.held.Load())); len(wake) != 1 {
+	s.step(at, queueLength("", int(a.held.Load())), nil)
+	if asks := s.step(at.Add(wakeAfter), queueLength("", int(a.held.Load())), nil); len(asks) != 1 {
 		t.Error("held calls woke no executor")
 	}
 }
