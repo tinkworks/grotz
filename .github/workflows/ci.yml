@@ -58,7 +58,7 @@ jobs:
       # Main saves for everyone, after the tests passed.
       - uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
 
-  # Buildfarm's jars, most of the image's build: built once when the cache has none, so that the groups below don't
+  # Buildfarm's jars, most of the image's build, and Ubuntu's packages: built once when the cache has none, so that the groups below don't
   # all ask Maven Central for the same files at once, which answers 429. What a pull request saves, only it can read.
   jars:
     runs-on: ubuntu-24.04
@@ -77,10 +77,15 @@ jobs:
           lookup-only: true
       - if: steps.jars.outputs.cache-hit != 'true'
         run: |
+          set -o pipefail # or a copy that was cut off could be saved
           mkdir -p "$JARS/out"
           docker build --target jars --tag jars .
           docker run --rm --entrypoint tar jars -C /out -c . | tar -x -C "$JARS/out"
-          cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"
+          (cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256")
+          # Ubuntu's packages too, which apt has checked: their server took from 11 to 153 s in the groups of one run.
+          mkdir -p "$JARS/packages/out"
+          docker build --target packages --tag packages .
+          docker run --rm --entrypoint tar packages -C /out -c . | tar -x -C "$JARS/packages/out"
       - if: steps.jars.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -109,7 +114,8 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/bazel" https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
           echo "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  $RUNNER_TEMP/bazel" | sha256sum --check
           sudo install "$RUNNER_TEMP/bazel" /usr/local/bin/bazel
-      # The jars count only with the checksums of buildfarm/jars-amd64.sha256, which build.sh checks too. Without them,
+      # The jars count only with the checksums of buildfarm/jars-amd64.sha256, which build.sh checks too. The packages
+      # are as the job jars saved them, and no deployed image gets them from here. Without the jars,
       # the image builds its own.
       - id: jars
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -120,8 +126,8 @@ jobs:
       - name: Build the image
         run: |
           if [[ -d $JARS/out ]] && (cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"); then
-            # The directory stands in for the Dockerfile's stage `jars`.
-            docker build --build-arg GO_CHECKS=no --build-context "jars=$JARS" --tag grotz .
+            # The directories stand in for the Dockerfile's stages `jars` and `packages`.
+            docker build --build-arg GO_CHECKS=no --build-context "jars=$JARS" --build-context "packages=$JARS/packages" --tag grotz .
           else
             docker build --build-arg GO_CHECKS=no --tag grotz .
           fi
