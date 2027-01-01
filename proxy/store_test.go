@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +35,7 @@ func newTestStoreAt(t *testing.T, bucket *s3Bucket, cache, journal string) *stor
 		t.Fatal(err)
 	}
 	s := newStore(bucket, cache, journal)
-	s.headLimit, s.batchLimit, s.idleLimit = 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+	s.headLimit, s.batchLimit, s.idleLimit, s.readIdle = 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
 	s.scanDelay, s.scanEvery = 10*time.Millisecond, 50*time.Millisecond
 	s.breaker.first, s.breaker.most = 20*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(s.cancel)
@@ -341,7 +342,7 @@ func TestStoreTrickles(t *testing.T) {
 	s := newTestStore(t, bucket)
 	s.slack = 600 * time.Millisecond
 	// A busy machine is not a bucket that fails.
-	s.headLimit, s.batchLimit, s.idleLimit = 2*time.Second, 2*time.Second, 2*time.Second
+	s.headLimit, s.batchLimit, s.readIdle = 2*time.Second, 2*time.Second, 2*time.Second
 	trickle(server, 16*minRate)
 	for _, size := range []int{wholeBlob, wholeBlob + 1<<20} {
 		data, d := blob(size)
@@ -409,7 +410,7 @@ func TestStoreCallerLeaves(t *testing.T) {
 		for _, patience := range []time.Duration{time.Minute, 50 * time.Millisecond} {
 			server, bucket := newBucketServer(t)
 			s := newTestStore(t, bucket)
-			s.patience, s.idleLimit = patience, time.Minute
+			s.patience, s.readIdle = patience, time.Minute
 			data, d := blob(size)
 			server.set(d.key(), data)
 			server.hook(func(_ http.ResponseWriter, r *http.Request) bool {
@@ -447,7 +448,7 @@ func TestStoreSlowCallers(t *testing.T) {
 	server, bucket := newBucketServer(t)
 	s := newTestStore(t, bucket)
 	s.holdLimit = 20 * time.Millisecond
-	s.idleLimit = 5 * time.Second // the test's own server is busy
+	s.readIdle = 5 * time.Second // the test's own server is busy
 	s.slack = 10 * time.Second
 	data, d := blob(wholeBlob)
 	server.set(d.key(), data)
@@ -492,6 +493,388 @@ func TestStoreSlowCallers(t *testing.T) {
 	}
 	if s.bad.has(d) {
 		t.Error("callers that left made it missing")
+	}
+}
+
+// aBuild does what Bazel and the worker do with the inputs of one action after another: ask for all, upload
+// what is missing, and read the rest, 128 at a time. If a read fails the action begins again. It returns how
+// often that was.
+func aBuild(t *testing.T, s *store, actions ...[]digest) (again int) {
+	t.Helper()
+	for _, inputs := range actions {
+		uploaded := map[digest]bool{}
+		for round := 0; ; round++ {
+			if round == 5 {
+				t.Errorf("an action of %d inputs failed 5 times", len(inputs))
+				break
+			}
+			var read []digest
+			for i, missing := range s.missing(context.Background(), inputs) {
+				if missing {
+					uploaded[inputs[i]] = true
+				} else if !uploaded[inputs[i]] {
+					read = append(read, inputs[i])
+				}
+			}
+			var next, failed atomic.Int64
+			var wait sync.WaitGroup
+			var mu sync.Mutex
+			began := time.Now()
+			for range 128 {
+				wait.Go(func() {
+					for {
+						n := int(next.Add(1)) - 1
+						if n >= len(read) {
+							return
+						}
+						body, err := s.open(context.Background(), read[n], 0)
+						if err == nil {
+							_, err = io.Copy(io.Discard, body)
+							body.Close()
+						}
+						if err != nil {
+							failed.Add(1)
+							continue
+						}
+						mu.Lock()
+						uploaded[read[n]] = true
+						mu.Unlock()
+					}
+				})
+			}
+			wait.Wait()
+			if took := time.Since(began); took > 50*time.Second {
+				t.Errorf("the worker's minute is over: %v", took)
+			}
+			if failed.Load() == 0 {
+				break
+			}
+			again++
+		}
+	}
+	return again
+}
+
+// slowBucket has any blob, all of zeros, and sends after a wait at a rate for each call, 0 for none. With
+// few, one in so many is slow and the others aren't.
+type slowBucket struct {
+	wait    time.Duration
+	rate    int
+	few     int64
+	calls   atomic.Int64
+	headers bool // HEADs wait too
+}
+
+func (b *slowBucket) hook(w http.ResponseWriter, r *http.Request) bool {
+	_, name, _ := strings.Cut(r.URL.Path, "-")
+	size, _ := strconv.Atoi(name)
+	if size == 0 || r.Method == http.MethodPut {
+		return true
+	}
+	w.Header().Set("Content-Length", name)
+	if r.Method != http.MethodGet {
+		if b.headers {
+			time.Sleep(b.wait)
+		}
+		return false
+	}
+	wait, rate := b.wait, b.rate
+	if b.few > 0 && b.calls.Add(1)%b.few != 0 {
+		wait, rate = 20*time.Millisecond, 1<<30
+	}
+	select {
+	case <-time.After(wait):
+	case <-r.Context().Done():
+		return false
+	}
+	w.WriteHeader(http.StatusOK)
+	_ = http.NewResponseController(w).Flush()
+	if rate == 0 {
+		<-r.Context().Done()
+		return false
+	}
+	began := time.Now()
+	for sent := 0; sent < size && r.Context().Err() == nil; {
+		part := min(size-sent, len(zeros), max(1, rate/50))
+		_, _ = w.Write(zeros[:part])
+		sent += part
+		if left := time.Until(began.Add(time.Duration(float64(sent) / float64(rate) * float64(time.Second)))); left > time.Millisecond {
+			_ = http.NewResponseController(w).Flush()
+			time.Sleep(left)
+		}
+	}
+	return false
+}
+
+var zeros = make([]byte, 64<<10)
+
+// zeroBlobs are n blobs of about a size. Their sizes differ, and no two calls give the same.
+func zeroBlobs(n, size int) []digest {
+	digests := make([]digest, n)
+	hash := sha256.New()
+	at := 0
+	for i := range digests {
+		for want := size + int(zeroNext.Add(1)); at < want; {
+			part := min(want-at, len(zeros))
+			hash.Write(zeros[:part])
+			at += part
+		}
+		digests[i] = digest{[sha256.Size]byte(hash.Sum(nil)), int64(at)}
+	}
+	return digests
+}
+
+var zeroNext atomic.Int64
+
+// Whatever the speed and the sizes, a build that has all its inputs in the bucket passes. It takes no longer
+// than at a speed that counts as good, and the time that may be lost before the bucket isn't asked any more.
+func TestStoreAnySpeed(t *testing.T) {
+	for _, work := range []struct {
+		name    string
+		actions func() [][]digest
+		good    time.Duration // at 250 ms for a blob, 128 at once, and goodRate
+	}{
+		{"many small", func() [][]digest { return [][]digest{zeroBlobs(3000, 40_000)} }, 17 * time.Second},
+		{"one after the other", func() [][]digest {
+			var actions [][]digest
+			for range 60 {
+				actions = append(actions, zeroBlobs(1, 2000))
+			}
+			return actions
+		}, 15 * time.Second},
+		{"few large", func() [][]digest { return [][]digest{zeroBlobs(2, 40<<20)} }, 8 * time.Second},
+		{"mixed", func() [][]digest {
+			return [][]digest{append(zeroBlobs(500, 40_000), zeroBlobs(1, 30<<20)...), zeroBlobs(20, 3<<20), zeroBlobs(500, 100)}
+		}, 14 * time.Second},
+	} {
+		actions := work.actions()
+		for _, speed := range []*slowBucket{
+			{rate: 0},
+			{rate: 1},
+			{rate: 5000},
+			{rate: 100_000},
+			{rate: 1_200_000},
+			{rate: 6_000_000},
+			{wait: 700 * time.Millisecond, rate: 1 << 30},
+			{wait: 400 * time.Millisecond, rate: 1 << 30, headers: true},
+			{rate: 5000, few: 20},
+			{wait: 50 * time.Millisecond, rate: 50 << 20},
+		} {
+			t.Run(fmt.Sprintf("%s, %v, %d a second, one in %d", work.name, speed.wait, speed.rate, speed.few), func(t *testing.T) {
+				t.Parallel()
+				server, bucket := newBucketServer(t)
+				s := newStore(bucket, t.TempDir(), filepath.Join(t.TempDir(), "uploaded"))
+				t.Cleanup(s.cancel)
+				s.meter.budget = 3 * time.Second
+				go s.breaker.run(s.ctx)
+				server.hook(speed.hook)
+				began := time.Now()
+				again := aBuild(t, s, actions...)
+				took := time.Since(began)
+				t.Logf("%v, %d times again, %d hits, %d errors, %d opens", took, again, s.count.hits.Load(), s.count.readErrors.Load(), s.breaker.opens.Load())
+				if took > work.good+s.meter.budget+5*time.Second {
+					t.Errorf("took %v", took)
+				}
+				if speed.rate == 50<<20 && (s.breaker.opens.Load() > 0 || again > 0) {
+					t.Errorf("a good bucket: %d opens, %d times again", s.breaker.opens.Load(), again)
+				}
+			})
+		}
+	}
+}
+
+// A good bucket at 100 ms never counts as slow, also on a machine whose processors are all busy, and which
+// copies files as fast as it may.
+func TestStoreBusyMachine(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newStore(bucket, t.TempDir(), filepath.Join(t.TempDir(), "uploaded"))
+	t.Cleanup(s.cancel)
+	s.headLimit, s.batchLimit, s.batchMost = 5*time.Second, 5*time.Second, 20*time.Second // these are not the matter here
+	go s.breaker.run(s.ctx)
+	server.hook((&slowBucket{wait: 100 * time.Millisecond, rate: 1 << 30}).hook)
+	var busy sync.WaitGroup
+	done := make(chan struct{})
+	for range 2 * runtime.GOMAXPROCS(0) {
+		busy.Go(func() {
+			for n := 0; ; n++ {
+				if n%1000 == 0 {
+					select {
+					case <-done:
+						return
+					default:
+					}
+				}
+				_ = sha256.Sum256(zeros[:64])
+			}
+		})
+	}
+	for n := range uploaders {
+		data, d := blob(4<<20 + n)
+		putFile(t, s, data, hex.EncodeToString(d.hash[:]))
+		busy.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					_ = s.copyFile(file{hash: d.hash})
+				}
+			}
+		})
+	}
+	digests := zeroBlobs(4000, 40_000)
+	began := time.Now()
+	again := aBuild(t, s, digests[:2000], digests[2000:])
+	close(done)
+	busy.Wait()
+	t.Logf("%v, lost %d ms, %d MiB copied", time.Since(began), s.meter.total.Load(), s.count.uploadBytes.Load()>>20)
+	if s.count.uploadBytes.Load() == 0 {
+		t.Error("nothing was copied meanwhile")
+	}
+	if s.breaker.opens.Load() > 0 || again > 0 {
+		t.Errorf("%d opens, %d times again", s.breaker.opens.Load(), again)
+	}
+}
+
+// One read that hangs is over in a few seconds and stops no others, and one after the other does.
+func TestStoreStuckOnes(t *testing.T) {
+	m := newMeter(newBreaker(nil))
+	m.budget = 400 * time.Millisecond
+	stop := make(chan struct{})
+	var wait sync.WaitGroup
+	wait.Go(func() { // good ones all the time
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				w := m.begin(0, 0)
+				time.Sleep(20 * time.Millisecond)
+				w.end(1 << 20)
+			}
+		}
+	})
+	w := m.begin(2*time.Second, 0)
+	time.Sleep(200 * time.Millisecond)
+	w.end(0)
+	if m.breaker.isOpen() {
+		t.Error("open after one")
+	}
+	for range 5 {
+		w := m.begin(2*time.Second, 0)
+		time.Sleep(150 * time.Millisecond)
+		w.end(0)
+		time.Sleep(50 * time.Millisecond)
+	}
+	close(stop)
+	wait.Wait()
+	if !m.breaker.isOpen() {
+		t.Error("closed after many")
+	}
+}
+
+// Every time that the bucket is slow again costs less, and comes later, until it was good for a while.
+func TestBreakerRounds(t *testing.T) {
+	var good atomic.Bool
+	good.Store(true)
+	b := newBreaker(func(context.Context) error {
+		if good.Load() {
+			return nil
+		}
+		return errSlow
+	})
+	b.first, b.roundMost, b.stretch = 10*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond
+	m := newMeter(b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.run(ctx)
+	round := func() (took time.Duration) {
+		began := time.Now()
+		soon(t, "closes", func() bool { return !b.isOpen() })
+		return time.Since(began)
+	}
+	m.lose(m.budget - time.Second)
+	if b.isOpen() {
+		t.Fatal("open too early")
+	}
+	m.lose(time.Second)
+	if !b.isOpen() || b.round().Err() == nil {
+		t.Fatal("still closed, or reads go on")
+	}
+	round()
+	for i := range 3 {
+		m.lose(m.retry)
+		if !b.isOpen() {
+			t.Fatal("the next round costs as much as the first")
+		}
+		if took := round(); i == 2 && took < 150*time.Millisecond {
+			t.Errorf("closes again after %v", took)
+		}
+	}
+	time.Sleep(2 * b.stretch)
+	if b.trusted() {
+		t.Error("trusted without a read")
+	}
+	for range stretchReads {
+		b.ok(callGet)
+	}
+	if !b.trusted() {
+		t.Error("never trusted again")
+	}
+	good.Store(false)
+	m.lose(m.budget)
+	time.Sleep(100 * time.Millisecond)
+	if !b.isOpen() {
+		t.Error("closed by a probe that failed")
+	}
+}
+
+// After a slow read, a HEAD that is answered doesn't make the bucket good, nor does a GET that trickles.
+func TestStoreProbe(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	d := zeroBlobs(1, 40_000)[0]
+	s.suspect.Store(&d)
+	server.hook((&slowBucket{rate: 5000}).hook)
+	if s.probe(context.Background()) == nil {
+		t.Error("a trickle is enough")
+	}
+	server.hook((&slowBucket{rate: 50 << 20}).hook)
+	if err := s.probe(context.Background()); err != nil || s.suspect.Load() != nil {
+		t.Errorf("good again: %v", err)
+	}
+}
+
+// What can't arrive in the worker's minute is missing at the question.
+func TestStorePromises(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	server.hook((&slowBucket{}).hook)
+	hash := func(i byte) [sha256.Size]byte { return [sha256.Size]byte{i} }
+	ask := func(d ...digest) []bool { return s.missing(context.Background(), d) }
+	if got := ask(digest{hash(1), 1 << 30}); !got[0] {
+		t.Error("1 GiB at 20 MiB/s is promised")
+	}
+	s.meter.speed = 200 << 20
+	if got := ask(digest{hash(1), 1 << 30}); got[0] {
+		t.Error("1 GiB at 200 MiB/s isn't promised")
+	}
+	s.meter.speed, s.meter.slowAt, s.meter.due = goodRate, time.Now(), time.Time{}
+	var many []digest
+	for i := range byte(10) {
+		many = append(many, digest{hash(i), 100 << 20})
+	}
+	promised := 0
+	for range 2 { // asked again, no more are promised
+		promised = 0
+		for _, missing := range ask(many...) {
+			if !missing {
+				promised++
+			}
+		}
+	}
+	if promised == 0 || promised > 3 {
+		t.Errorf("%d times 100 MiB at 10 MiB/s are promised", promised)
 	}
 }
 

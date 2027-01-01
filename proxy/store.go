@@ -204,7 +204,9 @@ type store struct {
 	headLimit  time.Duration // for one HEAD
 	batchLimit time.Duration // for a whole question, plus 1 ms for each blob in it, up to batchMost
 	batchMost  time.Duration
-	idleLimit  time.Duration // for a GET or a PUT to move on
+	idleLimit  time.Duration // for a PUT to move on, four times this
+	readIdle   time.Duration // for a GET to move on
+	readLimit  time.Duration // for a whole read: the worker has a minute for all inputs of an action
 	tries      int           // for a read
 	slack      time.Duration // how far a read may be behind minRate
 	patience   time.Duration // a caller that leaves a read after waiting so long for the bucket gave up on it
@@ -213,6 +215,8 @@ type store struct {
 	scanEvery  time.Duration // at least this between two scans
 
 	breaker *breaker
+	meter   *meter
+	suspect atomic.Pointer[digest] // the last blob that couldn't be read, which shows when that has changed
 	journal *journal
 	present *memory // a HEAD or a PUT has just said that it is there
 	bad     *memory // it couldn't be read, whatever a HEAD says
@@ -240,8 +244,7 @@ const (
 	uploaders  = 16
 	queueSize  = 1 << 16
 	uploadRate = 64 << 20 // bytes a second, so that a build keeps the disk and the network
-	// Bytes a second that a read must bring, or any byte now and then would keep it going for hours. The
-	// worker gives up on all inputs of an action after a minute.
+	// Bytes a second that each read must bring, or any byte now and then would keep it going for hours.
 	minRate = 1 << 20
 )
 
@@ -249,8 +252,8 @@ func newStore(bucket *s3Bucket, dir, journalPath string) *store {
 	s := &store{
 		bucket: bucket, dir: dir,
 		headLimit: 500 * time.Millisecond, batchLimit: 500 * time.Millisecond, batchMost: 3 * time.Second,
-		idleLimit: 4 * time.Second, tries: 3,
-		slack: 10 * time.Second, patience: 30 * time.Second, holdLimit: 250 * time.Millisecond,
+		idleLimit: 4 * time.Second, readIdle: 2 * time.Second, readLimit: 25 * time.Second, tries: 3,
+		slack: 5 * time.Second, patience: 10 * time.Second, holdLimit: 250 * time.Millisecond,
 		scanDelay: 30 * time.Second, scanEvery: 5 * time.Minute,
 		journal: openJournal(journalPath, bucket.Endpoint+"/"+bucket.Bucket),
 		// Short, so that an object that is deleted is not called present for long.
@@ -265,12 +268,8 @@ func newStore(bucket *s3Bucket, dir, journalPath string) *store {
 		pace:    pacer{rate: uploadRate},
 		copying: map[[sha256.Size]byte]bool{},
 	}
-	s.breaker = newBreaker(func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, s.headLimit)
-		defer cancel()
-		_, err := bucket.Head(ctx, "cas/probe")
-		return err
-	})
+	s.breaker = newBreaker(s.probe)
+	s.meter = newMeter(s.breaker)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.noScan, s.endScan = context.WithCancel(s.ctx)
 	return s
@@ -315,7 +314,7 @@ func (s *store) missing(ctx context.Context, digests []digest) []bool {
 	for i, d := range digests {
 		switch {
 		case d.size == 0:
-		case d.size < 0 || d.size > maxBlob || s.bad.has(d):
+		case d.size < 0 || d.size > maxBlob || s.bad.has(d) || !s.meter.fits(d.size):
 			missing[i] = true
 		default:
 			missing[i] = true
@@ -335,7 +334,7 @@ func (s *store) missing(ctx context.Context, digests []digest) []bool {
 		s.count.unasked.Add(int64(len(ask)))
 		return missing
 	}
-	rest := ask[:0]
+	var rest []int
 	for _, i := range ask {
 		if s.present.has(digests[i]) {
 			missing[i] = false
@@ -366,12 +365,21 @@ func (s *store) missing(ctx context.Context, digests []digest) []bool {
 				if known {
 					asked.Add(1)
 				}
+				if found && !s.meter.promise(d.size) {
+					s.present.drop(d) // or the next question would call it present
+					found = false
+				}
 				missing[rest[n]] = !found
 			}
 		})
 	}
 	wait.Wait()
 	s.count.unasked.Add(int64(len(rest)) - asked.Load())
+	if s.breaker.isOpen() { // by now: no read would be let through
+		for _, i := range ask {
+			missing[i] = true
+		}
+	}
 	return missing
 }
 
@@ -380,7 +388,9 @@ func (s *store) head(ctx context.Context, d digest) (found, known bool) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.headLimit)
 	defer cancel()
+	waiting := s.meter.begin(0, 0)
 	object, err := s.bucket.Head(ctx, d.key())
+	waiting.end(0)
 	took := time.Since(began)
 	switch {
 	case err == nil:
@@ -526,6 +536,12 @@ func (s *store) unreadable(ctx context.Context, d digest, err error, waited time
 		return err
 	default:
 		s.count.readErrors.Add(1)
+		if waited > 0 { // otherwise it wasn't even asked for
+			s.suspect.Store(&d)
+		}
+	}
+	if !errors.Is(err, errNoObject) {
+		s.meter.failed(waited >= s.readLimit)
 	}
 	s.avoid(d)
 	if errors.Is(err, errCorrupt) {
@@ -632,7 +648,11 @@ func (r *resumed) verified() *verified {
 }
 
 // limit is for one wait for the bucket, and took notes what came of it.
-func (r *resumed) limit() time.Duration { return min(r.s.idleLimit, r.spare) }
+func (r *resumed) limit() time.Duration {
+	return min(r.s.readIdle, r.spare, r.s.readLimit-r.waited)
+}
+
+func (r *resumed) tooSlow() bool { return r.limit() <= 0 }
 
 func (r *resumed) took(since time.Time, n int) {
 	took := time.Since(since)
@@ -644,9 +664,14 @@ func (r *resumed) connect() error {
 	for {
 		r.used++
 		began := time.Now()
-		ctx, cancel := context.WithCancel(r.ctx)
+		ctx, end := context.WithCancel(r.ctx)
+		// When the breaker opens, what is under way ends: the worker would wait for each of them.
+		detach := context.AfterFunc(r.s.breaker.round(), end)
+		cancel := func() { detach(); end() }
 		idle := time.AfterFunc(r.limit(), cancel)
+		waiting := r.s.meter.begin(r.waited, r.at)
 		body, object, err := r.s.bucket.Get(ctx, r.d.key(), r.at)
+		waiting.end(0)
 		idle.Stop()
 		r.took(began, 0)
 		if err == nil && object.Size >= 0 && object.Size != r.d.size-r.at {
@@ -663,7 +688,7 @@ func (r *resumed) connect() error {
 			r.s.breaker.ok(callGet)
 			return err
 		}
-		if r.spare <= 0 {
+		if r.tooSlow() {
 			err = errSlow
 		}
 		if !r.again(err) {
@@ -678,7 +703,7 @@ func (r *resumed) again(err error) bool {
 		return false
 	}
 	r.s.breaker.fail(callGet, err)
-	return r.ctx.Err() == nil && r.spare > 0 && r.used < r.s.tries && !r.s.breaker.isOpen()
+	return r.ctx.Err() == nil && !r.tooSlow() && r.used < r.s.tries && !r.s.breaker.isOpen()
 }
 
 func (r *resumed) Read(p []byte) (int, error) {
@@ -689,11 +714,13 @@ func (r *resumed) Read(p []byte) (int, error) {
 			}
 		}
 		err := errSlow
-		if r.spare > 0 {
+		if !r.tooSlow() {
 			began := time.Now()
 			r.idle.Reset(r.limit())
 			var n int
+			waiting := r.s.meter.begin(r.waited, r.at)
 			n, err = r.body.Read(p)
+			waiting.end(n)
 			r.idle.Stop()
 			r.took(began, n)
 			r.at += int64(n)
@@ -703,7 +730,7 @@ func (r *resumed) Read(p []byte) (int, error) {
 			if r.at == r.d.size {
 				return 0, io.EOF
 			}
-			if r.spare <= 0 {
+			if r.tooSlow() {
 				err = errSlow
 			}
 		}
@@ -754,6 +781,7 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.avoid(parseDigests(body)[0])
 		if r.URL.RawQuery == "late" {
+			s.meter.failed(true)
 			s.count.readErrors.Add(1) // the call itself ended as if the caller had left
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -1374,21 +1402,270 @@ func (j *journal) close() {
 	}
 }
 
-// breaker stops all calls to the bucket after a few failures in a row, and lets them go on when a
-// question of its own is answered in time.
+// probe says whether the bucket can be used again. After a read that failed or was slow, an answer alone says
+// little: some of that blob must come in good time.
+func (s *store) probe(ctx context.Context) error {
+	d := s.suspect.Load()
+	if d == nil {
+		ctx, cancel := context.WithTimeout(ctx, s.headLimit)
+		defer cancel()
+		_, err := s.bucket.Head(ctx, "cas/probe")
+		return err
+	}
+	size := min(d.size, wholeBlob)
+	ctx, cancel := context.WithTimeout(ctx, 2*s.headLimit+time.Duration(size)*time.Second/(goodRate/2))
+	defer cancel()
+	body, _, err := s.bucket.Get(ctx, d.key(), 0)
+	if err == nil {
+		defer body.Close()
+		_, err = io.CopyN(io.Discard, body, size)
+		if err == io.EOF { // shorter than it should be, and here it is only about time
+			err = nil
+		}
+	}
+	if err == nil || errors.Is(err, errNoObject) {
+		s.suspect.CompareAndSwap(d, nil)
+	}
+	return err
+}
+
+// meter adds up how much time builds lose to a slow bucket, over all calls that they wait for. Each call
+// alone can be in time, or a little late, and thousands of them still take minutes. Time is lost
+//
+//   - while any call is stuck: a second late, and with less than a quarter of its share of goodRate. An
+//     action can be waiting for just that one, whatever else goes well.
+//   - else, in proportion, while calls are older than firstByte, unless goodRate comes in over all of them.
+//
+// A tenth of the time without loss is taken off again, so that a slow one now and then doesn't add up over
+// hours. At budget the breaker opens. Only time that the meter itself got to run counts, so a busy processor
+// isn't taken for a slow bucket.
+type meter struct {
+	breaker *breaker
+	budget  time.Duration
+	retry   time.Duration // the budget after the breaker has opened, until the bucket has done well for a while
+
+	mu      sync.Mutex
+	waiting map[*waiting]bool
+	running bool
+	last    time.Time
+	bytes   int64         // since the last look
+	paid    time.Duration // what the bytes that came are worth at goodRate, up to a second
+	lost    time.Duration
+	total   atomic.Int64 // milliseconds, for ever
+
+	// What comes in a second when the bucket is kept busy, and by when all that was promised could be here.
+	speed     float64
+	busy      time.Duration
+	busyOld   time.Duration
+	busyBytes int64
+	slowAt    time.Time
+	due       time.Time
+}
+
+const (
+	meterTick = 50 * time.Millisecond
+	firstByte = 250 * time.Millisecond
+	// Bytes a second, over all reads at once. A client's own upload hardly brings more.
+	goodRate   = 10 << 20
+	firstSpeed = 2 * goodRate // until it is known
+	// At the speed seen lately: for one blob, and for all that is promised at once. The worker tries again
+	// with what it has when its minute is over, but not for ever.
+	blobTime    = 20 * time.Second
+	promiseTime = 30 * time.Second
+)
+
+func newMeter(b *breaker) *meter {
+	m := &meter{breaker: b, budget: 10 * time.Second, retry: 2 * time.Second, waiting: map[*waiting]bool{}, speed: firstSpeed}
+	return m
+}
+
+// waiting is a call, or a part of one, that waits for the bucket. before and got are what the same read has
+// waited for and got so far.
+type waiting struct {
+	m      *meter
+	since  time.Time
+	before time.Duration
+	got    int64
+}
+
+func (m *meter) begin(before time.Duration, got int64) *waiting {
+	w := &waiting{m: m, since: time.Now(), before: before, got: got}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.waiting[w] = true
+	if !m.running {
+		m.running = true
+		m.last = w.since
+		time.AfterFunc(meterTick, m.look)
+	}
+	return w
+}
+
+func (w *waiting) end(n int) {
+	w.m.mu.Lock()
+	defer w.m.mu.Unlock()
+	delete(w.m.waiting, w)
+	w.m.bytes += int64(n)
+}
+
+// look runs every meterTick while there are calls.
+func (m *meter) look() {
+	m.mu.Lock()
+	now := time.Now()
+	took := min(now.Sub(m.last), 2*meterTick)
+	m.last = now
+	calls, old, stuck := len(m.waiting), 0, false
+	for w := range m.waiting {
+		waited := w.before + now.Sub(w.since)
+		if waited > firstByte {
+			old++
+		}
+		if waited > firstByte+time.Second+time.Duration(float64(w.got)*float64(calls)/(goodRate/4)*float64(time.Second)) {
+			stuck = true
+		}
+	}
+	m.paid = min(time.Second, m.paid+time.Duration(float64(m.bytes)/goodRate*float64(time.Second)))
+	lost := time.Duration(0)
+	if stuck {
+		lost = took
+	} else if old > 0 {
+		lost = took * time.Duration(old) / time.Duration(calls)
+		pays := min(lost, m.paid)
+		m.paid -= pays
+		lost -= pays
+	}
+	if calls > 0 {
+		m.measure(took, old*2 > calls)
+	}
+	m.bytes = 0
+	if calls == 0 {
+		m.running = false
+	} else {
+		time.AfterFunc(meterTick, m.look)
+	}
+	m.mu.Unlock()
+	if lost > 0 {
+		m.lose(lost)
+	} else if calls > 0 {
+		m.mu.Lock()
+		m.lost = max(0, m.lost-took/10)
+		m.mu.Unlock()
+	}
+}
+
+// measure keeps the speed. Less than before says something only if the calls had to wait for it.
+func (m *meter) measure(took time.Duration, old bool) {
+	m.busy += took
+	m.busyBytes += m.bytes
+	if old {
+		m.busyOld += took
+	}
+	if m.busy < 500*time.Millisecond {
+		return
+	}
+	speed := float64(m.busyBytes) / m.busy.Seconds()
+	if speed > m.speed {
+		m.speed += (speed - m.speed) / 2
+	} else if m.busyOld > m.busy*3/4 {
+		m.speed = max(goodRate, m.speed+(speed-m.speed)/2)
+		m.slowAt = time.Now()
+	}
+	m.busy, m.busyOld, m.busyBytes = 0, 0, 0
+}
+
+// lose notes lost time, and opens the breaker when it is too much.
+func (m *meter) lose(lost time.Duration) {
+	if m.breaker.isOpen() {
+		return
+	}
+	budget := m.budget
+	if !m.breaker.trusted() {
+		budget = m.retry
+	}
+	m.mu.Lock()
+	m.lost += lost
+	m.total.Add(lost.Milliseconds())
+	enough := m.lost >= budget
+	if enough {
+		m.lost = 0
+	}
+	m.mu.Unlock()
+	if enough {
+		m.breaker.open(callGet, errSlow)
+	}
+}
+
+// failed is for a read that ended badly: the action that needs the blob begins again. slow is for one that
+// took all the time there is.
+func (m *meter) failed(slow bool) {
+	if slow {
+		m.lose(m.budget)
+	} else {
+		m.lose(time.Second)
+	}
+}
+
+// current is the speed to reckon with. A slow one is believed for five minutes.
+func (m *meter) current() float64 {
+	if m.speed < firstSpeed && time.Since(m.slowAt) > 5*time.Minute {
+		m.speed = firstSpeed
+	}
+	return m.speed
+}
+
+// fits says whether a blob can arrive in time.
+func (m *meter) fits(size int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return float64(size) <= m.current()*blobTime.Seconds()
+}
+
+// promise says whether a blob can arrive in time together with all others that were promised just now.
+func (m *meter) promise(size int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	due := m.due
+	if due.Before(now) {
+		due = now
+	}
+	due = due.Add(time.Millisecond + time.Duration(float64(size)/m.current()*float64(time.Second)))
+	if due.Sub(now) > promiseTime {
+		return false
+	}
+	m.due = due
+	return true
+}
+
+// breaker stops all calls to the bucket after a few failures in a row, or when they have cost too much time
+// (meter), and lets them go on when a probe does well. Each time that it opens again it stays open for
+// longer, until the bucket has done well for a good stretch: every round costs the builds something.
 type breaker struct {
-	probe func(context.Context) error
-	first time.Duration // before the first question, then twice as long each time
-	most  time.Duration
+	probe     func(context.Context) error
+	first     time.Duration // before the first probe, and four times as long with each round
+	roundMost time.Duration
+	most      time.Duration // between two probes, which are twice as far apart each time
+	stretch   time.Duration // the good stretch, which needs some reads too
 
 	mu       sync.Mutex
 	failures [3]int        // in a row, by kind of call: a HEAD that works says little about a GET
 	closed   chan struct{} // closed while calls may go; made anew when they stop
 	opened   chan struct{} // tells run
 	opens    atomic.Int64
+	rounds   int
+	// No build waits for a PUT, so these don't keep it open for longer than most. A bucket that only takes no
+	// files still has those that it has.
+	putRounds int
+	since     time.Time // when calls were let go again
+	reads     int       // good ones since then
+	going     context.Context
+	stop      context.CancelFunc // ends the reads under way
 }
 
-const breakerFailures = 5
+const (
+	breakerFailures = 5
+	stretchReads    = 20
+)
 
 const (
 	callHead = iota
@@ -1397,8 +1674,9 @@ const (
 )
 
 func newBreaker(probe func(context.Context) error) *breaker {
-	b := &breaker{probe: probe, first: time.Second, most: 30 * time.Second,
-		closed: make(chan struct{}), opened: make(chan struct{}, 1)}
+	b := &breaker{probe: probe, first: time.Second, roundMost: 10 * time.Minute, most: 30 * time.Second,
+		stretch: 10 * time.Minute, closed: make(chan struct{}), opened: make(chan struct{}, 1)}
+	b.going, b.stop = context.WithCancel(context.Background())
 	close(b.closed)
 	return b
 }
@@ -1407,6 +1685,13 @@ func (b *breaker) gate() chan struct{} {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.closed
+}
+
+// round is a context that ends when the breaker opens.
+func (b *breaker) round() context.Context {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.going
 }
 
 func (b *breaker) isOpen() bool {
@@ -1432,21 +1717,51 @@ func (b *breaker) ok(call int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.failures[call] = 0
+	if call == callGet {
+		b.reads++
+	}
 }
 
 func (b *breaker) fail(call int, err error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.failures[call]++
+	enough := b.failures[call] >= breakerFailures
+	b.mu.Unlock()
+	if enough {
+		b.open(call, err)
+	}
+}
+
+// trusted says whether the bucket has done well for so long that earlier trouble is forgotten.
+func (b *breaker) trusted() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.forgive()
+}
+
+func (b *breaker) forgive() bool {
+	if b.reads >= stretchReads && time.Since(b.since) > b.stretch {
+		b.rounds, b.putRounds = 0, 0
+	}
+	return b.rounds == 0
+}
+
+func (b *breaker) open(call int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	select {
 	case <-b.closed:
 	default:
-		return // stopped already
+		return // open already
 	}
-	if b.failures[call] < breakerFailures {
-		return
+	b.forgive()
+	if call == callPut {
+		b.putRounds++
+	} else {
+		b.rounds++
 	}
 	b.closed = make(chan struct{})
+	b.stop()
 	b.opens.Add(1)
 	log.Printf("store: the bucket doesn't answer as it should, so builds go on without it: %v", err)
 	select {
@@ -1456,33 +1771,38 @@ func (b *breaker) fail(call int, err error) {
 }
 
 func (b *breaker) run(ctx context.Context) {
-	delay := b.first
-	var last time.Time // when calls were let go
 	for {
 		select {
 		case <-b.opened:
 		case <-ctx.Done():
 			return
 		}
-		if time.Since(last) > time.Minute {
-			delay = b.first
+		b.mu.Lock()
+		delay := b.first
+		for n := 1; n < b.rounds && delay < b.roundMost; n++ {
+			delay = min(4*delay, b.roundMost)
 		}
-		for {
+		for n := 1; n < b.putRounds && delay < b.most; n++ {
+			delay = min(4*delay, b.most)
+		}
+		b.mu.Unlock()
+		for next := b.first; ; next = min(2*next, b.most) {
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
 				return
 			}
-			delay = min(2*delay, b.most)
 			if err := b.probe(ctx); err == nil || errors.Is(err, errNoObject) {
 				break
 			}
+			delay = min(2*next, b.most)
 		}
 		b.mu.Lock()
 		clear(b.failures[:])
+		b.going, b.stop = context.WithCancel(context.Background())
+		b.since, b.reads = time.Now(), 0
 		close(b.closed)
 		b.mu.Unlock()
-		last = time.Now()
 		log.Print("store: the bucket answers again")
 	}
 }
@@ -1561,6 +1881,7 @@ func (s *store) writeMetrics(w io.Writer) {
 		{"grotz_store_upload_queue", "", "gauge", int64(len(s.queue)) + s.active.Load()},
 		{"grotz_store_scans_total", "", "counter", c.scans.Load()},
 		{"grotz_store_breaker_open", "", "gauge", open},
+		{"grotz_store_lost_milliseconds_total", "", "counter", s.meter.total.Load()},
 		{"grotz_store_breaker_opens_total", "", "counter", s.breaker.opens.Load()},
 	} {
 		if m.name != previous {

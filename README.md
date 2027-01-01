@@ -286,13 +286,21 @@ file that the rule deletes before it is read; Bazel then has to upload it again.
   its user can reach the store's socket. It is started again when it ends. If the store ends, its blobs are
   missing until the next start.
 
-**R2 can cost hits, not builds.** A file counts as present only if R2 said so in the last 30 s. A question has
-half a second, and a millisecond more for each file in it, up to 3 s; what isn't answered by then is missing,
-and Bazel uploads it. After 5 failures in a row R2 isn't asked at all until it answers again. Every file from
-R2 is hashed before its last byte is given out. A read that stands still for 4 s is tried twice more, and one
-that is 10 s behind 1 MB a second is given up; the file is then missing for a minute, so Bazel uploads it. A
-wrong one is logged and counted, and is missing until the next copy replaces it. It isn't deleted, because a
-slow reader could then delete the good copy.
+**R2 can cost hits and a little time, not builds.** A file counts as present only if R2 said so in the last 30
+s, and if it can arrive, at the speed seen lately, in the minute that the worker has for all inputs of an
+action. A question has half a second, and a millisecond more for each file in it, up to 3 s. What isn't
+answered by then is missing, and Bazel uploads it. Every file from R2 is hashed before its last byte is given
+out. A wrong one is logged and counted, and is missing until the next copy replaces it. It isn't deleted,
+because a slow reader could then delete the good copy.
+
+**A slow R2 costs a build about 10 s**, and up to about 20 s with the action that has to begin again. The
+store adds up the time that builds wait because of R2, over all calls together: while one stands still, or
+while calls take more than 250 ms each and bring less than 10 MB a second in all. At 10 s, or after 5 failures
+in a row, reads under way end, and R2 isn't asked until a read of a file that was slow goes well. If it is
+slow again, that costs 2 s, and R2 is left alone for four times as long each time, up to 10 minutes, until it
+has done well for 10 minutes. What is just fast enough isn't stopped: then 1000 small files take 2 s, and 1 GB
+takes 100 s. A file that couldn't be read is missing for a minute. `grotz_store_lost_milliseconds_total` has
+the time lost.
 
 **What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
 in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.

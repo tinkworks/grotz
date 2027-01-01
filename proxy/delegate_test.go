@@ -230,7 +230,7 @@ func TestDelegateGivesUp(t *testing.T) {
 		for _, leaves := range []bool{false, true} {
 			server, bucket := newBucketServer(t)
 			s := newTestStore(t, bucket)
-			s.idleLimit, s.slack = 10*time.Second, 10*time.Second // it would wait for longer than the delegate
+			s.readIdle, s.slack = 10*time.Second, 10*time.Second // it would wait for longer than the delegate
 			data, d := blob(size)
 			server.set(d.key(), data)
 			reading := make(chan struct{}, 1)
@@ -246,6 +246,7 @@ func TestDelegateGivesUp(t *testing.T) {
 				return false
 			})
 			g, call := startDelegate(t, s)
+			g.notice = 2 * time.Second // on a busy machine too
 			if leaves {
 				g.read, g.idle = 10*time.Second, 10*time.Second
 				ctx, cancel := context.WithCancel(context.Background())

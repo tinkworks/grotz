@@ -67,7 +67,7 @@ metrics() { curl -fsS --max-time 10 -H "x-grotz-key: $GROTZ_KEY" http://localhos
 metric() { metrics | awk -v name="$1" '$1 == name { print $2 }'; }
 # copied: everything is in the bucket.
 copied() {
-  for _ in {1..120}; do
+  for _ in {1..240}; do
     if [[ $(metric grotz_store_upload_queue) == 0 && $(metric grotz_store_breaker_open) == 0 ]]; then return; fi
     sleep 0.5
   done
@@ -89,6 +89,26 @@ files() {
 rate() { docker exec "$wire" sh -c "echo $1 > /tmp/new && mv /tmp/new /tmp/rate"; }
 # sent: how many bytes came from the bucket.
 sent() { docker exec "$wire" cat /tmp/sent; }
+# only_in_bucket FILE...: puts new files there, as if an earlier build had.
+only_in_bucket() {
+  local sum file
+  rm -rf "$tmp/cas"
+  mkdir "$tmp/cas"
+  while read -r sum file; do
+    cp "${file#\*}" "$tmp/cas/$sum-$(($(wc -c < "${file#\*}")))"
+  done < <(openssl dgst -sha256 -r "$@")
+  tar -C "$tmp/cas" -cf - . | docker run --rm --interactive --volume "$bucket:/bucket" --entrypoint sh "$image" \
+    -c 'tar -C /bucket/blobs/cas --no-same-owner -xf - 2> /dev/null'
+}
+# many N: a package with one action that reads N files of 41 kB, which are only in the bucket.
+many() {
+  rm -rf r2
+  mkdir -p r2/many
+  head -c $(($1 * 41000)) /dev/urandom | split -b 41000 -a 4 - r2/many/
+  only_in_bucket r2/many/*
+  echo 'genrule(name = "many", srcs = glob(["many/*"]), outs = ["sum"], cmd = "cat r2/many/* | cksum > $@", tags = ["manual"])' \
+    > r2/BUILD.bazel
+}
 sha() { openssl dgst -sha256 -r "$1" | cut -c1-64; }
 
 start --env R2_BUCKET # one setting isn't all
@@ -179,40 +199,51 @@ for n in 1 2; do
 done
 echo "ok: the next build reads from it, and a lost and a changed blob are uploaded again"
 
-# during WHAT FUNCTION: a build of new files, one of them, of 40 MB, only in the bucket, and FUNCTION while
-# the store reads that one at 2 MB a second.
+reads() { metric "grotz_store_reads_total{result=\"$1\"}"; }
+# during WHAT FUNCTION: a build of new files, one of them, of 80 MB, only in the bucket, and FUNCTION while
+# the store reads that one at up to 20 MB a second.
 during() {
-  files 1 2 3 4 5 6 7 8 40
-  local start=$SECONDS building status=0 before read='' sum
-  sum=$(sha r2/in40)
-  docker run --rm --interactive --volume "$bucket:/bucket" --entrypoint sh "$image" \
-    -c "cat > /bucket/blobs/cas/$sum-40000000" < r2/in40
-  rate 2000000
+  files 1 2 3 4 5 6 7 8 80
+  local start building status=0 before read='' sum
+  sum=$(sha r2/in80)
+  only_in_bucket r2/in80
+  rate 20000000
   start=$SECONDS
   before=$(sent)
-  remote build --jobs=4 //r2:use{40,1,2,3,4,5,6,7,8} &
+  remote build --jobs=4 //r2:use{80,1,2,3,4,5,6,7,8} &
   building=$!
   for _ in {1..100}; do
     if [[ $(($(sent) - before)) -gt 4000000 ]]; then
       read=yes
       break
     fi
-    sleep 0.2
+    sleep 0.1
   done
   [[ -n $read ]] || fail "$1: nothing was read from the bucket"
-  [[ -z $(docker exec "$name" find /data/worker/cache -name "$sum" -size 40000000c) ]] ||
+  [[ -z $(docker exec "$name" find /data/worker/cache -name "$sum" -size 80000000c) ]] ||
     fail "$1: the file had arrived before"
   "$2"
   wait $building || status=$?
   [[ $status == 0 ]] || fail "$1: the build failed"
-  [[ $((SECONDS - start)) -lt 90 ]] || fail "$1: the build took $((SECONDS - start)) s"
+  [[ $((SECONDS - start)) -lt 60 ]] || fail "$1: the build took $((SECONDS - start)) s"
   [[ $(logged 'Removed worker') == 0 ]] || fail "$1: the server dropped the worker"
   echo "ok: $1, $((SECONDS - start)) s"
 }
-reads() { metric "grotz_store_reads_total{result=\"$1\"}"; }
 hits=$(reads hit) errors=$(reads error)
-during "the bucket is slow, but not too slow" true
-[[ $(reads hit) -gt $hits && $(reads error) == "$errors" ]] || fail "a slow read didn't come to its end"
+during "the bucket is as fast as it should be" true
+[[ $(reads hit) -gt $hits && $(reads error) == "$errors" ]] || fail "a good read didn't come to its end"
+
+# Each of these reads takes 7 s, in which no byte is late. All of them would take minutes.
+many 3000
+rate 6000
+began=$SECONDS
+remote build //r2:many || fail "many small inputs trickle: the build failed"
+took=$((SECONDS - began))
+[[ $took -lt 45 ]] || fail "many small inputs trickle: the build took $took s"
+[[ $(metric grotz_store_breaker_opens_total) == 1 ]] || fail "many small inputs trickle: the bucket was still asked"
+echo "ok: many small inputs trickle, $took s"
+rate 0
+copied "after many small inputs trickled"
 
 pause() { docker pause "$bucket" > /dev/null; }
 during "the bucket hangs" pause
@@ -227,11 +258,11 @@ rate 0
 copied "after the bucket hung"
 
 errors=$(reads error)
-trickle() { rate 5000; }
-during "the bucket trickles" trickle
-[[ $(reads error) -gt $errors ]] || fail "the read that trickled wasn't counted"
+trickle() { rate 1200000; } # 80 MB in the worker's minute for all inputs: not possible
+during "the bucket is too slow for a large file" trickle
+[[ $(reads error) -gt $errors ]] || fail "the slow read wasn't counted"
 rate 0
-copied "after the bucket trickled"
+copied "after the bucket was slow"
 
 kill_delegate() {
   for _ in {1..10}; do
