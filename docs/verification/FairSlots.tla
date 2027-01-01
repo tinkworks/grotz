@@ -26,6 +26,7 @@ CONSTANTS
                   \* that came first, as it was), "byname" (a tie by name) or "oldest" (first in, first out)
     HandsOver,    \* a slot goes to another call for the same action when the call that has it ends
     FreesUnseen,  \* a call that leaves just as it is let through gives its slot back
+    KeepsCap,     \* the cap is Slots for each machine; otherwise one more once there are two
     CountsHeld    \* the scaler counts held calls as queued
 
 \* What the configs use: tenant a has two calls for one action and one for another, tenant b has two.
@@ -104,9 +105,11 @@ Chosen(queue, slots, log) ==
           [] Rule = "byname" -> First(queue, IF \E c \in fewest : Tenant(c) = "a"
                                              THEN {c \in fewest : Tenant(c) = "a"} ELSE fewest)
 
+Cap(machines) == Slots * machines + IF KeepsCap \/ machines = 1 THEN 0 ELSE 1
+
 RECURSIVE Filled(_, _, _, _, _)
 Filled(s, queue, slots, log, machines) ==
-    IF Cardinality(slots) >= Slots * machines \/ queue = <<>>
+    IF Cardinality(slots) >= Cap(machines) \/ queue = <<>>
     THEN [state |-> s, held |-> queue, charged |-> slots, served |-> log]
     ELSE LET n == Chosen(queue, slots, log)
          IN  Filled([c \in Calls |-> IF s[c] = "waiting" /\ Action(c) = Action(n) THEN "ready" ELSE s[c]],

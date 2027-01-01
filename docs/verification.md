@@ -16,7 +16,7 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 
 | Spec | What it is of | What it claims | State of the code |
 | --- | --- | --- | --- |
-| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `OneImage`, `RemovedSafely`, `Ends` | not written yet ([#95](https://github.com/tinkworks/grotz/issues/95)) |
+| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | not written yet ([#95](https://github.com/tinkworks/grotz/issues/95)) |
 | [`TenantKeys`](verification/TenantKeys.tla) | `tenant.sh`'s `add`, `rotate-key` and `remove` of pool tenants | `DeadStaysDead` | holds for one copy of the list (`TenantKeys.today.cfg`); the rest is for [#97](https://github.com/tinkworks/grotz/issues/97) |
 | [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
 | [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `CapKept`, `FewestFirst`, `TakeTurns`, `EveryCallServed`, `HeldWakes` | in review ([#91](https://github.com/tinkworks/grotz/issues/91)) |
@@ -41,7 +41,8 @@ daily clean-up are one procedure, and a kill between two steps loses nothing.
 - `SomebodyServes`: one machine always takes new calls. One that sleeps counts, as a call wakes it. After a
   crash it still has to start.
 - `FilesFollow`: when a build's next call goes to another machine, the files of all results it was given are
-  in R2.
+  in R2, but for those a crash took first. `LostAlone`: a crash takes such files only while its machine is the only
+  open one.
 - `OneImage`: an executor only runs actions of the machine whose image it has.
 - `RemovedSafely`: only a closed machine without calls is removed, and never the last proven one. Proven
   means that it served alone for a day.
@@ -65,7 +66,14 @@ The rules, and what happens without each (`BlueGreen.no-<rule>.cfg`):
 | `proven`: the last proven machine stays until another is proven | Blue goes at once, and a rollback has nothing to go back to |
 | `volumes`: a rerun also removes volumes without a machine | A command killed after it made the volume leaves one that is paid for, for ever |
 
-Not in it: R2 being down or losing a file, and how long anything takes, the limit of the wait for uploads
+**The exception.** Before a deploy, blue gives a result at once and copies its files to R2 afterwards. If it crashes in
+between, they are gone, and no rule of a deploy brings them back (`BlueGreen.crash.cfg`). The same happens without a
+deploy, as a crash empties the disk. So the deploy goes on, and the build has to run those actions again. The code of #95
+must not take the empty queue of a restarted blue for "all is in R2": it notices that blue has started anew since the
+deploy began, says so in its log, tells it to hold again if it doesn't, and goes on. Its test kills blue during that wait,
+with a build running.
+
+Not in it: what a build does about files that a crash took; R2 being down or losing a file, and how long anything takes, the limit of the wait for uploads
 included; whether Fly does what it says, such as how soon an opened machine gets calls; a lease that runs
 out while its command still works; changes of secrets during a deploy; a self-test that passes a bad image; executors
 that stop or crash; a machine that is given another image in place (`fly deploy`), which a
@@ -122,10 +130,11 @@ machine crashes, objects expire or go bad, and R2 is up, down, or answers a HEAD
 | `.fullqueue` | A full upload queue drops a file, and doesn't make the upload wait |
 | `.nolimit` | A HEAD that takes too long means "missing" |
 | `.forgets` | A file that couldn't be read is "missing" for a while, whatever a HEAD says |
+| `.breaker` | So is one whose read the open breaker ended before R2 was asked |
 
 Not in it: time. That the day's margin outlasts a build, and that a client asks again within the minute
 in which a failed file is remembered, are assumed. Nor are there several clients at once, files of different sizes,
-parts of a file, the breaker's own rules, or the action cache. The disk loses files at most twice, as a build that
+parts of a file, when the breaker opens and closes, or the action cache. The disk loses files at most twice, as a build that
 loses them for ever can't end.
 
 ## FairSlots
@@ -149,6 +158,7 @@ action share a slot.
 | `.leak` | A call that leaves as it is let through must give its slot back |
 | `.nohandover` | A slot must go to another call for the same action when its owner ends |
 | `.nowake` | The scaler must count held calls, as Buildfarm's own queue stays empty |
+| `.overcap` | One slot too many with two machines is noticed |
 | `.resume` | Known limit: a WaitExecution after a broken connection goes above the cap |
 | `.twice` | Known limit: an action takes two slots when one of its two callers comes back with WaitExecution |
 | `.relay` | Known limit: calls for one action that never stop coming keep its slot for ever |

@@ -46,6 +46,7 @@ VARIABLES
     mode,    \* "free", "hold" (see the rule) or "drain" (also holds, and ends its connections)
     link,    \* "none", "idle" (a client is still connected) or "call" (a call is open)
     saved,   \* the files of every result it gave are in R2
+    lost,    \* a crash took files of results it gave, before they were in R2
     proven,  \* it has served alone for the day a rollback is kept for
     exec,    \* the machine whose work and image an executor was given, in one update
     job,     \* the machine whose action it runs
@@ -54,10 +55,10 @@ VARIABLES
     want,    \* the goal to run again with
     asks, faults
 
-machine == <<at, open, test, mode, link, saved, proven>>
+machine == <<at, open, test, mode, link, saved, lost, proven>>
 pool == <<exec, job>>
 tool == <<goal, step, want>>
-vars == <<at, open, test, mode, link, saved, proven, exec, job, goal, step, want, asks, faults>>
+vars == <<at, open, test, mode, link, saved, lost, proven, exec, job, goal, step, want, asks, faults>>
 
 Init ==
     /\ at = [m \in Machines |-> IF m = First THEN "up" ELSE "none"]
@@ -66,6 +67,7 @@ Init ==
     /\ mode = [m \in Machines |-> "free"]
     /\ link = [m \in Machines |-> "none"]
     /\ saved = [m \in Machines |-> TRUE]
+    /\ lost = [m \in Machines |-> FALSE]
     /\ proven = [m \in Machines |-> m = First]
     /\ exec = [e \in Executors |-> First]
     /\ job = [e \in Executors |-> None]
@@ -168,42 +170,42 @@ Do(c) ==
     /\ UNCHANGED <<goal, want, asks, faults>>
     /\ CASE what = "volume" ->
               /\ at' = IF at[x] = "none" THEN [at EXCEPT ![x] = "disk"] ELSE at
-              /\ Only(<<open, test, mode, link, saved, proven, pool>>)
+              /\ Only(<<open, test, mode, link, saved, lost, proven, pool>>)
          [] what = "create" ->
               /\ at' = IF at[x] = "disk" THEN [at EXCEPT ![x] = "up"] ELSE at
               /\ open' = IF at[x] = "disk" /\ ~Has("closed") THEN [open EXCEPT ![x] = TRUE] ELSE open
               /\ mode' = IF at[x] = "disk" /\ Has("hold") THEN [mode EXCEPT ![x] = "hold"] ELSE mode
-              /\ Only(<<test, link, saved, proven, pool>>)
+              /\ Only(<<test, link, saved, lost, proven, pool>>)
          [] what = "test" ->
               /\ IF There(x)
                    THEN /\ at' = [at EXCEPT ![x] = "up"]
                         /\ \E r \in {"pass", "fail"} : test' = [test EXCEPT ![x] = r]
                    ELSE UNCHANGED <<at, test>>
-              /\ Only(<<open, mode, link, saved, proven, pool>>)
+              /\ Only(<<open, mode, link, saved, lost, proven, pool>>)
          [] what \in {"hold", "free"} ->
               /\ IF There(x)
                    THEN at' = [at EXCEPT ![x] = "up"] /\ mode' = [mode EXCEPT ![x] = what]
                    ELSE UNCHANGED <<at, mode>>
-              /\ Only(<<open, test, link, saved, proven, pool>>)
+              /\ Only(<<open, test, link, saved, lost, proven, pool>>)
          [] what = "flush" ->  \* waits
               /\ saved[x]
               /\ Only(<<machine, pool>>)
          [] what = "open" ->
               /\ open' = [open EXCEPT ![x] = There(x)]
-              /\ Only(<<at, test, mode, link, saved, proven, pool>>)
+              /\ Only(<<at, test, mode, link, saved, lost, proven, pool>>)
          [] what = "close" ->
               /\ open' = [open EXCEPT ![x] = FALSE]
-              /\ Only(<<at, test, mode, link, saved, proven, pool>>)
+              /\ Only(<<at, test, mode, link, saved, lost, proven, pool>>)
          [] what = "drain" ->
               /\ mode' = IF Up(x) THEN [mode EXCEPT ![x] = "drain"] ELSE mode
               /\ link' = IF link[x] = "idle" THEN [link EXCEPT ![x] = "none"] ELSE link
-              /\ Only(<<at, open, test, saved, proven, pool>>)
+              /\ Only(<<at, open, test, saved, lost, proven, pool>>)
          [] what = "stop" ->  \* waits for the open calls, or for the time limit, and for the uploads
               /\ ~Up(x) \/ (saved[x] /\ (link[x] # "call" \/ Has("limit")))
               /\ at' = IF Up(x) THEN [at EXCEPT ![x] = "down"] ELSE at
               /\ link' = [link EXCEPT ![x] = "none"]
               /\ mode' = IF Up(x) THEN [mode EXCEPT ![x] = Rested(x)] ELSE mode
-              /\ Only(<<open, test, saved, proven, pool>>)
+              /\ Only(<<open, test, saved, lost, proven, pool>>)
          [] what = "roll" ->  \* an action it still had goes back to its machine's queue
               /\ exec' = [exec EXCEPT ![x] = goal[c]]
               /\ job' = [job EXCEPT ![x] = None]
@@ -211,10 +213,10 @@ Do(c) ==
          [] what = "remove" ->  \* Fly refuses to remove a running machine
               /\ at' = IF at[x] = "down" THEN [at EXCEPT ![x] = "left"] ELSE at
               /\ open' = IF at[x] = "down" THEN [open EXCEPT ![x] = FALSE] ELSE open
-              /\ Only(<<test, mode, link, saved, proven, pool>>)
+              /\ Only(<<test, mode, link, saved, lost, proven, pool>>)
          [] what = "wipe" ->
               /\ at' = IF at[x] \in {"disk", "left"} THEN [at EXCEPT ![x] = "gone"] ELSE at
-              /\ Only(<<open, test, mode, link, saved, proven, pool>>)
+              /\ Only(<<open, test, mode, link, saved, lost, proven, pool>>)
 
 -----------------------------------------------------------------------------
 (* Everything else that happens *)
@@ -227,19 +229,19 @@ NewCall(m) ==
     /\ (There(m) /\ open[m]) \/ (Up(m) /\ link[m] = "idle")
     /\ at' = [at EXCEPT ![m] = "up"]
     /\ link' = [link EXCEPT ![m] = "call"]
-    /\ UNCHANGED <<open, test, mode, saved, proven, pool, tool, asks, faults>>
+    /\ UNCHANGED <<open, test, mode, saved, lost, proven, pool, tool, asks, faults>>
 
 \* A call ends with a result. Unless the machine holds results back, its files may not be in R2 yet.
 EndCall(m) ==
     /\ link[m] = "call"
     /\ link' = [link EXCEPT ![m] = IF mode[m] = "drain" THEN "none" ELSE "idle"]
     /\ saved' = IF mode[m] = "free" THEN [saved EXCEPT ![m] = FALSE] ELSE saved
-    /\ UNCHANGED <<at, open, test, mode, proven, pool, tool, asks, faults>>
+    /\ UNCHANGED <<at, open, test, mode, lost, proven, pool, tool, asks, faults>>
 
 Save(m) ==
     /\ Up(m) /\ ~saved[m]
     /\ saved' = [saved EXCEPT ![m] = TRUE]
-    /\ UNCHANGED <<at, open, test, mode, link, proven, pool, tool, asks, faults>>
+    /\ UNCHANGED <<at, open, test, mode, link, lost, proven, pool, tool, asks, faults>>
 
 \* A machine without calls stops itself, in order: what it has goes to R2 first.
 Sleep(m) ==
@@ -247,7 +249,7 @@ Sleep(m) ==
     /\ at' = [at EXCEPT ![m] = "down"]
     /\ link' = [link EXCEPT ![m] = "none"]
     /\ mode' = [mode EXCEPT ![m] = Rested(m)]
-    /\ UNCHANGED <<open, test, saved, proven, pool, tool, asks, faults>>
+    /\ UNCHANGED <<open, test, saved, lost, proven, pool, tool, asks, faults>>
 
 \* A crash loses its calls and what wasn't in R2, as today. The next start is NewCall's, or Fly's.
 Crash(m) ==
@@ -257,7 +259,8 @@ Crash(m) ==
     /\ at' = [at EXCEPT ![m] = "down"]
     /\ link' = [link EXCEPT ![m] = "none"]
     /\ mode' = [mode EXCEPT ![m] = Rested(m)]
-    /\ saved' = [saved EXCEPT ![m] = TRUE]
+    /\ saved' = [saved EXCEPT ![m] = TRUE]  \* nothing is left that could be waited for
+    /\ lost' = [lost EXCEPT ![m] = @ \/ ~saved[m]]
     /\ UNCHANGED <<open, test, proven, pool, tool, asks>>
 
 \* Fly starts a machine that is stopped and closed: its restart policy, or a host that comes back.
@@ -266,7 +269,7 @@ Wake(m) ==
     /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ at' = [at EXCEPT ![m] = "up"]
-    /\ UNCHANGED <<open, test, mode, link, saved, proven, pool, tool, asks>>
+    /\ UNCHANGED <<open, test, mode, link, saved, lost, proven, pool, tool, asks>>
 
 Kill(c) ==
     /\ goal[c] # None
@@ -293,7 +296,7 @@ Prove(m) ==
     /\ open[m] /\ test[m] = "pass" /\ ~proven[m]
     /\ \A o \in Machines \ {m} : ~open[o]
     /\ proven' = [proven EXCEPT ![m] = TRUE]
-    /\ UNCHANGED <<at, open, test, mode, link, saved, pool, tool, asks, faults>>
+    /\ UNCHANGED <<at, open, test, mode, link, saved, lost, pool, tool, asks, faults>>
 
 Next ==
     \/ \E c \in Commands : Look(c) \/ Do(c) \/ Rerun(c) \/ Kill(c) \/ \E g \in Machines : Ask(c, g)
@@ -319,8 +322,17 @@ OnlyTestedServe == \A m \in Machines : open[m] \/ link[m] # "none" => test[m] = 
 \* There is always a machine that takes new calls (asleep counts: a call wakes it).
 SomebodyServes == \E m \in Machines : There(m) /\ open[m] /\ mode[m] # "drain"
 
-\* A build whose next call goes to another machine finds the files of every result it was given.
+\* A build whose next call goes to another machine finds the files of every result it was given, but for
+\* those that a crash took. Those are on no machine: without a deploy they would be gone too.
 FilesFollow == \A m, o \in Machines : m # o /\ ~saved[m] => ~open[o]
+
+\* And a crash takes files of a result only while its machine is the only open one, as it would without a
+\* deploy. Once two are open, no result is given whose files could be lost.
+LostAlone ==
+    [][\A m \in Machines : lost'[m] /\ ~lost[m] => \A o \in Machines \ {m} : ~open[o]]_vars
+
+\* Not kept, and no rule can: without the exception for a crash.
+EveryFileFollows == \A m, o \in Machines : m # o /\ (~saved[m] \/ lost[m]) => ~open[o]
 
 \* An executor runs actions of the machine that has its image, and of no other.
 OneImage == \A e \in Executors : job[e] \in {None, exec[e]}

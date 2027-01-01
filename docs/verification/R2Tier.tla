@@ -29,6 +29,7 @@ CONSTANTS
     DropsWhenFull,      \* a full queue drops a file; otherwise the upload waits for room
     LimitsWaits,        \* a HEAD that isn't answered in time is "missing"; otherwise it is waited for
     RemembersFailures,  \* a blob that couldn't be read is "missing" for a while, whatever a HEAD says
+    RemembersUnasked,   \* that holds too for a read that the open breaker ended before the bucket was asked
     KeepsObjects        \* a reader never deletes an object, a corrupt one neither: the next copy replaces it.
                         \* Otherwise a second reader, whose deletion arrives late, deletes the new copy
 
@@ -137,8 +138,10 @@ ReadR2(b) ==
 \* a missing input, and the client begins again.
 ReadFails(b) ==
     /\ Running /\ got[b] = "no" /\ b \notin disk
-    /\ doubt' = IF RemembersFailures THEN doubt \cup {b} ELSE doubt
-    /\ recall' = recall \ {b}
+    \* The breaker is open only while the bucket makes trouble. It isn't modeled but for this.
+    /\ \E asked \in IF RemembersUnasked \/ r2up = "up" THEN {TRUE} ELSE BOOLEAN :
+         /\ doubt' = IF RemembersFailures /\ asked THEN doubt \cup {b} ELSE doubt
+         /\ recall' = IF asked THEN recall \ {b} ELSE recall
     /\ deleting' = IF ~KeepsObjects /\ r2up = "up" /\ object[b] = "bad" THEN deleting \cup {b} ELSE deleting
     /\ said' = [c \in Blobs |-> "unasked"]
     /\ got' = [c \in Blobs |-> "no"]

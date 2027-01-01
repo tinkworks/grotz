@@ -74,12 +74,12 @@ check_all() {
   cores=$(getconf _NPROCESSORS_ONLN)
   results=$(mktemp -d)
   trap 'rm -rf "$results"' EXIT
-  while IFS=$'\t' read -r spec config want _; do
+  while IFS=$'\t' read -r spec config want _ || [[ -n $spec ]]; do
     [[ -n $spec && $spec != \#* ]] || continue
     while (($(jobs -rp | wc -l) * 2 + 2 > (cores > 2 ? cores : 2))); do sleep 0.05; done
     count=$((count + 1))
     { check_one "$spec" "$config" "$want" > "$results/$count" 2>&1 && touch "$results/$count.ok"; } &
-  done < <(cat "$@")
+  done < <(awk 1 "$@") # not cat: a list may lack its last newline
   wait
   for ((i = 1; i <= count; i++)); do
     cat "$results/$i"
@@ -97,7 +97,7 @@ case ${1:-} in
     forgotten=
     for config in docs/verification/*.cfg; do
       name=$(basename "$config")
-      awk -F '\t' -v name="$name" '$2 == name { found = 1 } END { exit !found }' "${lists[@]}" \
+      awk -F '\t' -v name="$name" '$1 != "" && $1 !~ /^#/ && $2 == name { found = 1 } END { exit !found }' "${lists[@]}" \
         || { echo "verify.sh: $name is in neither list" >&2; forgotten=yes; }
     done
     [[ -z $forgotten ]] || exit 1

@@ -14,6 +14,7 @@ BlueGreen.tla	BlueGreen.no-byname.cfg	invariant OneImage	executors use the app's
 BlueGreen.tla	BlueGreen.no-proven.cfg	property RemovedSafely	blue goes before green has proven itself
 BlueGreen.tla	BlueGreen.no-limit.cfg	property Ends	a call that never ends
 BlueGreen.tla	BlueGreen.no-volumes.cfg	property Ends	a volume whose machine was never made
+BlueGreen.tla	BlueGreen.crash.cfg	invariant EveryFileFollows	known limit: files that a crash took, before they were in R2
 TenantKeys.tla	TenantKeys.cfg	pass	every rule, two copies of the list
 TenantKeys.tla	TenantKeys.today.cfg	pass	tenant.sh as it is, one copy of the list
 TenantKeys.tla	TenantKeys.older-copy.cfg	invariant DeadStaysDead	an older copy of the list, never at the same time
@@ -30,6 +31,7 @@ R2Tier.tla	R2Tier.nohash.cfg	invariant NothingCorrupt	what comes from the bucket
 R2Tier.tla	R2Tier.fullqueue.cfg	property Finishes	an upload waits for room in the queue
 R2Tier.tla	R2Tier.nolimit.cfg	property Finishes	a HEAD without a time limit
 R2Tier.tla	R2Tier.forgets.cfg	property Finishes	a blob that can't be read is asked for again at once
+R2Tier.tla	R2Tier.breaker.cfg	property Finishes	a read that the open breaker ended is not remembered
 FairSlots.tla	FairSlots.cfg	pass	every rule holds
 FairSlots.tla	FairSlots.liveness.cfg	pass	one slot for each machine
 FairSlots.tla	FairSlots.arrival.cfg	property TakeTurns	the rule before: a tie goes to the call that came first
@@ -38,6 +40,7 @@ FairSlots.tla	FairSlots.tie.cfg	property EveryCallServed	a tie always goes to th
 FairSlots.tla	FairSlots.leak.cfg	invariant OneSlotEach	a call that leaves as it is let through keeps its slot
 FairSlots.tla	FairSlots.nohandover.cfg	invariant OneSlotEach	a slot isn't handed to others for the same action
 FairSlots.tla	FairSlots.nowake.cfg	property HeldWakes	the scaler doesn't count held calls
+FairSlots.tla	FairSlots.overcap.cfg	property CapKept	one slot too many with two machines
 FairSlots.tla	FairSlots.resume.cfg	property CapAlways	known limit: WaitExecution goes above the cap
 FairSlots.tla	FairSlots.twice.cfg	invariant OneSlotPerAction	known limit: one action takes two slots
 FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop
