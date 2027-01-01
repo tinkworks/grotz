@@ -34,7 +34,7 @@ RUN /buildfarm/build.sh --arch "$TARGETARCH" /out
 
 # Valkey, the BSD-licensed fork of Redis. Built on Debian 13, but it needs no glibc newer than Ubuntu
 # 24.04's: the check below fails the build if a later release does.
-FROM valkey/valkey:9.2.2-trixie@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91 AS valkey
+FROM valkey/valkey:9.2.2-trixie@sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d AS valkey
 
 # For tests and builds that run git, curl, zip, unzip or zstd (rules_android calls unzip). The snapshot pins them: Ubuntu's package list as it was at that moment.
 # A stage of its own, so that CI can download them once for all its images (ci.yml): the snapshot's server can take minutes.
