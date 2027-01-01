@@ -15,7 +15,7 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,6 +30,9 @@ jobs:
         run: test/history-queries.sh
         timeout-minutes: 2
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
+      - name: The Go tools, vetted and tested as the image's build does it
+        run: docker build --target tools .
+        timeout-minutes: 5
 
   # The command-line tool, crates/. The steps are those of the other tinkworks Rust repositories.
   rust:
@@ -113,13 +116,14 @@ jobs:
         with:
           path: ${{ env.JARS }}
           key: jars-amd64-${{ hashFiles('buildfarm/**', 'Dockerfile') }}
+      # Without the Go tools' own tests, which the job lint runs once for all groups.
       - name: Build the image
         run: |
           if [[ -d $JARS/out ]] && (cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"); then
             # The directory stands in for the Dockerfile's stage `jars`.
-            docker build --build-context "jars=$JARS" --tag grotz .
+            docker build --build-arg GO_CHECKS=no --build-context "jars=$JARS" --tag grotz .
           else
-            docker build --tag grotz .
+            docker build --build-arg GO_CHECKS=no --tag grotz .
           fi
       - if: matrix.group == 'serving'
         name: It must not start without a key
@@ -168,10 +172,10 @@ jobs:
       - if: matrix.group == 'stops'
         run: test/stops.sh grotz
         timeout-minutes: 10
-      - if: matrix.group == 'stops'
+      - if: matrix.group == 'bucket'
         run: test/evicted.sh grotz
         timeout-minutes: 10
-      - if: matrix.group == 'stops'
+      - if: matrix.group == 'bucket'
         name: A tenant over its storage limit
         run: test/limits.sh grotz
         timeout-minutes: 10
