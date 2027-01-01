@@ -12,6 +12,8 @@ RUN CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 g
 # every file is in use fails the action with RESOURCE_EXHAUSTED after a time, instead of waiting for room
 # forever (#18), and the server never stops reading an upload because it missed that the worker is ready
 # for more (#76). A full cache doesn't delete a file that was stored again, and logs why an input is missing.
+# An upload that ends before its digest's size, or whose write was cancelled inside, is answered with an
+# error, where the client waited until its timeout (#87).
 # buildfarm/build.sh pins the source, Bazel and the jars. It runs on the machine that
 # builds the image and cross-compiles the jars' native library, so that an amd64 image builds on an ARM
 # Mac too.
