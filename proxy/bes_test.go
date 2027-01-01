@@ -327,6 +327,113 @@ func TestBesIsInTheHistory(t *testing.T) {
 	}
 }
 
+// A build can say nothing for longer than a client may take to read an acknowledgement.
+func TestBesSilence(t *testing.T) {
+	sink := &pageSink{}
+	g := newBesIngest(nil, sink.send)
+	g.ackWait = 100 * time.Millisecond
+	url := serveBes(t, g, "owner/repo")
+	out, in := io.Pipe()
+	go func() {
+		in.Write(besRequest(fixtureID, 1, progress("x\n")))
+		time.Sleep(6 * g.ackWait)
+		in.Write(besRequest(fixtureID, 2, wrapped(numberField(20, 1))))
+		in.Close()
+	}()
+	wantAcks(t, publish(t, url, out), 1, 2)
+	if page := sink.last(t); page.State != stateFinished {
+		t.Errorf("page: %+v", page)
+	}
+}
+
+// A client that never reads its acknowledgements loses its stream, and so its place.
+func TestBesUnreadAcknowledgements(t *testing.T) {
+	g := newBesIngest(nil, (&pageSink{}).send)
+	g.ackWait = 200 * time.Millisecond
+	url := serveBes(t, g, "owner/repo")
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{Protocols: protocols, HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: 64 << 10}}}
+	out, in := io.Pipe()
+	defer out.Close()
+	sent := make(chan int, 1)
+	go func() {
+		n := 0
+		for ; ; n++ {
+			if _, err := in.Write(besRequest(fixtureID, n+1, nil)); err != nil {
+				break
+			}
+		}
+		sent <- n
+	}()
+	response, err := client.Post(url+besStream, "application/grpc", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	select {
+	case n := <-sent:
+		t.Logf("ended after %d events", n)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the stream is still open")
+	}
+}
+
+// One tenant's broken-off builds take no room from another's, and its newest ones stay.
+func TestBesBrokenOffBuilds(t *testing.T) {
+	g := newBesIngest(nil, (&pageSink{}).send)
+	now := time.Unix(1798814076, 0)
+	g.now = func() time.Time { now = now.Add(time.Millisecond); return now }
+	id := func(i int) string { return fmt.Sprintf("%08x%s", i, fixtureID[8:]) }
+	breakOff := func(tenant string, i int) *besConn {
+		conn := &besConn{tenant: tenant, kept: g.enter(tenant)}
+		g.keep(conn, streamID(id(i)), 1, progress("x\n"))
+		g.leave(conn)
+		return conn
+	}
+	for i := range 300 {
+		breakOff("a/a", i)
+	}
+	if len(g.builds) != maxBesTenantStreams || g.builds["t/a/a/"+id(299)] == nil || g.builds["t/a/a/"+id(299-maxBesTenantStreams)] != nil {
+		t.Errorf("%d builds of one tenant", len(g.builds))
+	}
+	for tenant := range 20 {
+		for i := range maxBesTenantStreams {
+			if conn := breakOff(fmt.Sprintf("b/%d", tenant), i); conn.build == nil {
+				t.Fatalf("tenant %d, build %d: no room", tenant, i)
+			}
+		}
+	}
+	if len(g.builds) > 2*maxBesStreams {
+		t.Errorf("%d builds", len(g.builds))
+	}
+}
+
+// One tenant's event is being scrubbed, which can take long: nobody else waits for it.
+func TestBesTenantsDoNotWaitForEachOther(t *testing.T) {
+	g := newBesIngest(nil, (&pageSink{}).send)
+	busy := &besConn{tenant: "a/a", kept: g.enter("a/a")}
+	g.keep(busy, streamID(fixtureID), 1, progress("x\n"))
+	busy.build.mu.Lock() // as while it scrubs
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The same build over a new connection, which may wait for it, but not with everybody's lock.
+		go g.keep(&besConn{tenant: "a/a", kept: true}, streamID(fixtureID), 2, progress("x\n"))
+		time.Sleep(50 * time.Millisecond)
+		g.look(g.now().Add(time.Hour))
+		conn := &besConn{tenant: "b/b", kept: g.enter("b/b")}
+		g.keep(conn, streamID(fixtureID), 1, wrapped(numberField(20, 1)))
+		g.leave(conn)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("another tenant waits")
+	}
+	busy.build.mu.Unlock()
+}
+
 func TestBesLifecycle(t *testing.T) {
 	url := serveBes(t, newBesIngest(nil, nil), "owner/repo")
 	request, _ := http.NewRequest(http.MethodPost, url+besLifecycle, strings.NewReader("\x00\x00\x00\x00\x02hi"))
@@ -362,7 +469,7 @@ func TestBesBounds(t *testing.T) {
 	}
 
 	conn := &besConn{tenant: "a/a"}
-	b := newBesBuild("k", conn, fixtureID, time.Now())
+	b := newBesBuild(conn, fixtureID, time.Now())
 	for i := range maxPageFailures + 5 {
 		b.take(wrapped(joined(bytesField(1, bytesField(5, bytesField(1, fmt.Appendf(nil, "//:t%d", i)))), bytesField(8, nil))))
 		b.take(progress(fmt.Sprintf("ERROR: //:t%d: it failed\n%s\n", i, strings.Repeat("long ", maxPageError/4))))
@@ -478,18 +585,150 @@ func TestScrubAcrossBorders(t *testing.T) {
 	}
 }
 
+func TestScrubKnowsSecrets(t *testing.T) {
+	scrub := newScrubber(nil)
+	// Put together here, so that no scanner takes them for real ones.
+	x := strings.Repeat("aB3", 14)
+	for _, test := range []struct{ line, want string }{
+		{"DB_PASS=hunter2", "DB_PASS=[removed]"},
+		{"db-pass: hunter2", "db-pass: [removed]"},
+		{"pass=hunter2", "pass=[removed]"},
+		{"password = hunter2", "password = [removed]"},
+		{"password: hunter2", "password: [removed]"},
+		{`password = "correct horse`, "password = [removed]"},
+		{"PASSWD='a b' x", "PASSWD=[removed] x"},
+		{"api_key = hunter2", "api_key = [removed]"},
+		{"aws_secret_access_key = " + x, "aws_secret_access_key = [removed]"},
+		{"token = abcdefg1", "token = [removed]"},
+		{`"client_secret": "hunter2"`, `"client_secret": [removed]`},
+		{"mysql --password hunter2 db", "mysql --password [removed] db"},
+		{"curl -u me:hunter2 x", "curl -u [removed] x"},
+		{"https://" + x + "@github.com/a", "https://[removed]@github.com/a"},
+		{"https://me:hunter2@example.com/a", "https://[removed]@example.com/a"},
+		{"postgresql://me:hunter2@db/x", "postgresql://[removed]@db/x"},
+		{"GET /x?token=hunter2", "GET /x?token=[removed]"},
+		{"GET /x?a=b&sig=hunter2&c=d", "GET /x?a=b&sig=[removed]&c=d"},
+		{"https://hooks.slack.com/" + "services/T0/B0/x", "https://hooks.slack.com/services/[removed]"},
+		{"//registry.example/:_authToken=hunter2", "//registry.example/:_authToken=[removed]"},
+		{"_auth=hunter2", "_auth=[removed]"},
+		{"Authorization: Bearer hunter2", "Authorization: [removed]"},
+		{"got Bearer " + x, "got Bearer [removed]"},
+		{"got Basic aHVudGVyMg==", "got Basic [removed]"},
+		{"Cookie: a=b; c=d", "Cookie: [removed]"},
+		{"x npm_" + x + " x", "x [removed] x"},
+		{"x glpat" + "-" + x + " x", "x [removed] x"},
+		{"x ghp_" + x + " x", "x [removed] x"},
+		{"x github_pat_" + x + " x", "x [removed] x"},
+		{"x AKIA" + "ABCDEFGHIJKLMNOP x", "x [removed] x"},
+		{"x sk-" + "proj-" + x + " x", "x [removed] x"},
+		{"x sk_" + "live_" + x + " x", "x [removed] x"},
+		{"x xoxb" + "-1234-" + x + " x", "x [removed] x"},
+		{"x xapp" + "-1-" + x + " x", "x [removed] x"},
+		{"x AIza" + x + " x", "x [removed] x"},
+		{"x GOCSPX" + "-" + x + " x", "x [removed] x"},
+		{"x cfut_" + x + " x", "x [removed] x"},
+		{"x v1.0-" + strings.Repeat("0a", 12) + "-" + strings.Repeat("0a", 73) + " x", "x [removed] x"},
+		{"x fo1_" + x + " x", "x [removed] x"},
+		{"x FlyV1 fm2_" + x + ",fm2_" + x + " x", "x [removed] x"},
+		{"x fm2_" + x + " x", "x [removed] x"},
+		{"x hvs." + x + " x", "x [removed] x"},
+		{"x pypi-" + x + " x", "x [removed] x"},
+		{"x eyJ" + x + "." + x + "." + x + " x", "x [removed] x"},
+		{"-----BEGIN PRIVATE " + `KEY-----\nabc\n-----END PRIVATE KEY----- x`, "[removed] x"},
+	} {
+		if got := scrub.line(test.line); got != test.want {
+			t.Errorf("%q became %q, want %q", test.line, got, test.want)
+		}
+	}
+}
+
+func TestScrubPrivateKeys(t *testing.T) {
+	for _, kind := range []string{"-----X RSA PRIVATE KEY-----", "-----X PRIVATE KEY-----", "-----X OPENSSH PRIVATE KEY-----", "-----X PGP PRIVATE KEY BLOCK-----", "---- X SSH2 ENCRYPTED PRIVATE KEY ----"} {
+		b := newBesBuild(&besConn{}, fixtureID, time.Now())
+		b.take(progress("one\n" + strings.Replace(kind, "X", "BEGIN", 1) + "\nVersion: 1\n\nhunter2\n=abcd\n" + strings.Replace(kind, "X", "END", 1) + "\ntwo\n"))
+		if got := b.contents().Terminal; got != "one\n[removed]\ntwo\n" {
+			t.Errorf("%s: %q", kind, got)
+		}
+	}
+}
+
 func TestScrubLeavesErrorsReadable(t *testing.T) {
 	scrub := newScrubber(nil)
 	for _, line := range []string{
 		"greeting.cc:3:5: error: 'token::kind' is not a member of 'foo::key'",
+		"error: no member named 'password' in 'foo::password::hash'",
 		"let token = lexer.next();",
 		"assert key == other.key",
+		"if password == other {",
 		"ERROR: no such target '//keys:token_test': target 'token_test' not declared",
 		"//keys:secret_test    FAILED in 0.0s",
+		"ERROR: /src/pass/BUILD:3:8: Compiling pass.cc failed: (Exit 1)",
+		"3 passed, 2 failed; compass=north bypass = 1",
+		"test_pass (suite.Case) ... ok",
+		"error: expected token: ';' before '}'",
+		"key: value",
+		"basic authentication is not supported",
+		"fetching git+ssh://git@github.com/a/b",
+		"see https://example.com/a?b=c and //pkg@1.2:lib",
+		"risk-assessment-of-the-whole-project",
+		"glibc-compatibility-layer-for-everyone",
+		"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"user: the name is missing",
 	} {
 		if got := scrub.line(line); got != line {
 			t.Errorf("%q became %q", line, got)
 		}
+	}
+}
+
+// Of a large event, the middle is left out, but what it begins or ends still counts.
+func TestScrubLargeEvents(t *testing.T) {
+	scrub := newScrubber(nil)
+	filler := strings.Repeat("password=hunter2 token: 'hunter2' https://me:hunter2@example.com a filler\n", 1<<20/75)
+	key := "-----BEGIN PRIVATE " + "KEY-----\n" + strings.Repeat("hunter2\n", 20)
+	for _, test := range []struct{ name, text string }{
+		{"filler", "first\n" + strings.Repeat(filler, 3) + "last\n"},
+		{"a key that begins in the middle", "first\n" + filler + key + strings.Repeat("\n", 300) + "-----END PRIVATE KEY-----\nlast\n"},
+		{"a command", "first\n" + filler + "  (cd /x && \\\n  exec env - \\\n" + strings.Repeat("    ANYTHING=hunter2 \\\n", 4000) + "  /bin/true)\n" + filler + "last\n"},
+		{"a key that begins there and ends in the end", "first\n" + filler + "-----BEGIN PRIVATE " + "KEY-----\n" + strings.Repeat(strings.Repeat("hunter2", 200)+"\n", 250) + "-----END PRIVATE KEY-----\nlast\n"},
+	} {
+		var out strings.Builder
+		l := lineScrubber{scrub: &scrub, out: func(line string) { out.WriteString(line + "\n") }}
+		start := time.Now()
+		l.write([]byte(test.text))
+		t.Logf("%s: %d bytes in %v", test.name, len(test.text), time.Since(start))
+		got := out.String()
+		if !strings.HasPrefix(got, "first\n") || !strings.HasSuffix(got, "last\n") || !strings.Contains(got, " lines are left out]\n") {
+			t.Errorf("%s: %.100q ... %q", test.name, got, got[max(len(got)-100, 0):])
+		}
+		if strings.Contains(got, "hunter2") || len(got) > maxPageTerminal*3/2 {
+			t.Errorf("%s: a secret, or %d bytes", test.name, len(got))
+		}
+	}
+}
+
+func TestScrubLongCommands(t *testing.T) {
+	long := strings.Repeat("x", maxScrubLine+10)
+	scrub := newScrubber(nil)
+	for _, variable := range []string{"A=" + long, "A='" + long + " " + long + "'", "A='" + long + "\nit'\\''s " + long + "'"} {
+		var got []string
+		l := lineScrubber{scrub: &scrub, out: func(line string) { got = append(got, line) }}
+		text := "  (cd /x && \\\n  exec env - \\\n    " + variable + " \\\n    B=hunter2 \\\n  /bin/true)\nafter\n"
+		for len(text) > 0 { // in pieces
+			n := min(len(text), 50_000)
+			l.write([]byte(text[:n]))
+			text = text[n:]
+		}
+		if !reflect.DeepEqual(got, []string{"after"}) {
+			t.Errorf("%d lines: %.100q", len(got), got)
+		}
+	}
+	// A private key that begins at the end of a long line.
+	var got []string
+	l := lineScrubber{scrub: &scrub, out: func(line string) { got = append(got, line) }}
+	l.write([]byte("a " + long + "-----BEGIN PRIVATE " + "KEY-----\nhunter2\n-----END PRIVATE KEY-----\nafter\n"))
+	if !reflect.DeepEqual(got, []string{"a [the rest of the line is cut]", "after"}) {
+		t.Errorf("%.200q", got)
 	}
 }
 
@@ -509,7 +748,7 @@ func TestScrubLongLines(t *testing.T) {
 }
 
 func TestErrorsOfTargets(t *testing.T) {
-	b := newBesBuild("k", &besConn{}, fixtureID, time.Now())
+	b := newBesBuild(&besConn{}, fixtureID, time.Now())
 	b.failure([]byte("@@//a:b"))
 	b.take(progress("[1 / 2] Compiling\nERROR: /src/a/BUILD:1:8: Compiling x.cc failed: (Exit 1): gcc failed: error executing CppCompile command (from cc_library rule target //a:b) gcc -c x.cc\n" +
 		"x.cc:1: error\nERROR: a program's own\nmore\nINFO: Found 1 target...\nnot an error\n" +
@@ -524,7 +763,7 @@ func TestErrorsOfTargets(t *testing.T) {
 }
 
 func TestFlakyTestIsNoFailure(t *testing.T) {
-	b := newBesBuild("k", &besConn{}, fixtureID, time.Now())
+	b := newBesBuild(&besConn{}, fixtureID, time.Now())
 	b.test([]byte("//:t"), 4, 1, 5, false)
 	if len(b.page.Failures) != 1 {
 		t.Fatal("a failed attempt isn't shown")
@@ -560,7 +799,7 @@ func FuzzBes(f *testing.F) {
 				t.Fatal("a broken acknowledgement")
 			}
 			// A build's events again, whatever the frame around them says.
-			b := newBesBuild("k", conn, fixtureID, time.Now())
+			b := newBesBuild(conn, fixtureID, time.Now())
 			b.take(event)
 			b.take(wrapped(message))
 		}

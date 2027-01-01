@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -238,6 +239,49 @@ func TestPublisherNeverReplacesAFinishedPage(t *testing.T) {
 	run(pageLine("../a", stateFinished, "x") + "nonsense\n")
 	if len(s3.writes) != 3 {
 		t.Errorf("written: %v", s3.writes)
+	}
+}
+
+// A second build with the same id is refused, and the log says so once: by serve while it still remembers the
+// first, and by the bucket after that.
+func TestSecondBuildWithTheSameID(t *testing.T) {
+	s3, start, logged := newFakeS3(t)
+	var serveLog bytes.Buffer
+	log.SetOutput(&serveLog)
+	defer log.SetOutput(os.Stderr)
+	var lines bytes.Buffer
+	g := newBesIngest(nil, func(line []byte, _ bool) { lines.Write(line) })
+	build := func(text string) {
+		conn := &besConn{tenant: "a/a", kept: g.enter("a/a")}
+		for i := 1; i <= 3; i++ {
+			g.keep(conn, streamID(fixtureID), int64(i), progress(text+"\n"))
+		}
+		g.keep(conn, streamID(fixtureID), 4, wrapped(numberField(20, 1)))
+		g.leave(conn)
+		start().run(&lines, 10*time.Second)
+	}
+	count := func() (serve, bucket int) {
+		return strings.Count(serveLog.String(), "which stays"), strings.Count(strings.Join(*logged, "\n"), "which stays")
+	}
+
+	build("real")
+	if serve, bucket := count(); serve != 0 || bucket != 0 || len(s3.writes) != 1 {
+		t.Fatalf("the first: %d and %d lines, writes %v", serve, bucket, s3.writes)
+	}
+	build("at once")
+	if serve, bucket := count(); serve != 1 || bucket != 0 {
+		t.Errorf("right after the end: %d and %d lines", serve, bucket)
+	}
+	g.look(g.now())
+	if len(g.builds) != 0 {
+		t.Fatal("the first build is still remembered")
+	}
+	build("later")
+	if serve, bucket := count(); serve != 1 || bucket != 1 {
+		t.Errorf("later: %d and %d lines", serve, bucket)
+	}
+	if body := s3.bodies["/pages/t/a/a/"+fixtureID]; len(s3.writes) != 1 || !strings.Contains(body, "real") {
+		t.Errorf("the page was replaced: %v", s3.writes)
 	}
 }
 

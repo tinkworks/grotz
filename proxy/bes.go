@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -36,7 +37,7 @@ const (
 	// A build that says nothing for so long is gone: an action may take 10 minutes, a test an hour. Until
 	// then an open stream keeps the machine awake.
 	besSilence = 2 * time.Hour
-	// A client that doesn't read its acknowledgements.
+	// For a client to read its acknowledgements.
 	besAckWait = time.Minute
 	// Later events of a longer build aren't kept.
 	maxBesBuild = 24 * time.Hour
@@ -53,7 +54,10 @@ type besIngest struct {
 	secrets []string // never on a page; each caller's own key is added to them
 	send    func(line []byte, final bool)
 	now     func() time.Time
+	ackWait time.Duration // besAckWait; tests change it
 
+	// Held for moments only, since every event of every tenant takes it. So no build's lock is taken while
+	// this is held, and nothing is scrubbed; the other way round is fine.
 	mu      sync.Mutex
 	builds  map[string]*besBuild // by page key
 	streams map[string]int       // open and kept, by tenant
@@ -64,7 +68,7 @@ type besIngest struct {
 
 func newBesIngest(secrets []string, send func(line []byte, final bool)) *besIngest {
 	return &besIngest{
-		secrets: secrets, send: send, now: time.Now,
+		secrets: secrets, send: send, now: time.Now, ackWait: besAckWait,
 		builds: map[string]*besBuild{}, streams: map[string]int{}, stop: make(chan struct{}),
 	}
 }
@@ -75,7 +79,7 @@ func (g *besIngest) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/grpc")
 	if r.URL.Path == besLifecycle {
 		// It says that a build is queued, has started or has ended. The stream says it better.
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(besAckWait))
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.ackWait))
 		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxBesEvent))
 		_, _ = w.Write(make([]byte, 5)) // an empty message
 		w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
@@ -90,6 +94,7 @@ type besConn struct {
 	tenant  string
 	secrets []string
 	kept    bool // it is within the bounds
+	refused bool // there was no room for its build
 	last    int64
 	build   *besBuild
 }
@@ -104,6 +109,7 @@ func (g *besIngest) stream(w http.ResponseWriter, r *http.Request) {
 	_ = control.Flush()
 	frames := &besFrames{in: bufio.NewReaderSize(r.Body, 64<<10)}
 	var deadline time.Time
+	waits := false // the write deadline is set
 	for {
 		if now := time.Now(); deadline.Sub(now) < besSilence-time.Minute {
 			deadline = now.Add(besSilence)
@@ -125,14 +131,21 @@ func (g *besIngest) stream(w http.ResponseWriter, r *http.Request) {
 		if conn.kept && whole && complete {
 			g.keep(conn, id, sequence, event)
 		}
+		if !waits {
+			waits = true
+			_ = control.SetWriteDeadline(time.Now().Add(g.ackWait))
+		}
 		if _, err := w.Write(besAck(id, sequence)); err != nil {
 			return
 		}
 		if !frames.another() {
-			_ = control.SetWriteDeadline(time.Now().Add(besAckWait))
 			if control.Flush() != nil {
 				return
 			}
+			// The server resets a stream at its write deadline even if nothing waits to be written, and a
+			// build can be silent for longer.
+			waits = false
+			_ = control.SetWriteDeadline(time.Time{})
 		}
 	}
 }
@@ -154,18 +167,22 @@ func (g *besIngest) leave(conn *besConn) {
 	if !conn.kept {
 		return
 	}
+	b := conn.build
 	g.mu.Lock()
+	left := b != nil && b.owner == conn && !b.over
+	if left {
+		b.left = g.now()
+	}
 	g.open--
 	if g.streams[conn.tenant]--; g.streams[conn.tenant] == 0 {
 		delete(g.streams, conn.tenant)
 	}
 	g.mu.Unlock()
-	if b := conn.build; b != nil {
+	if left {
 		b.mu.Lock()
-		if b.owner == conn && !b.done {
-			b.left = g.now()
+		if !b.done {
 			// Bazel always ends with a last event, except when it is killed.
-			b.publish(g, b.sawEnd, stateLost)
+			b.publish(g, b.sawEnd, false)
 		}
 		b.mu.Unlock()
 	}
@@ -179,65 +196,108 @@ func (g *besIngest) keep(conn *besConn, id []byte, sequence int64, event []byte)
 		}
 	}()
 	now := g.now()
+	invocation := string(lengthField(id, 6))
 	if conn.build == nil {
-		key, ok := pageKey(conn.tenant, string(lengthField(id, 6)))
-		if !ok {
+		key, ok := pageKey(conn.tenant, invocation)
+		if !ok || conn.refused {
 			return
 		}
-		if conn.build = g.attach(conn, key, string(lengthField(id, 6)), sequence, now); conn.build == nil {
+		var over bool
+		conn.build, over = g.attach(conn, key, invocation, now)
+		switch {
+		case conn.build == nil:
+			conn.refused = true
+			log.Print("results: too many builds are unfinished; one gets no page")
 			return
+		case over:
+			// A second build with this id, or Bazel sends the end again because its acknowledgement was lost.
+			// Once the build is forgotten, the bucket finds the same out (errFinished).
+			log.Print("results: events were not kept: " + errFinished.Error())
 		}
 	}
 	b := conn.build
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.owner != conn {
-		if !b.done && now.Sub(b.taken) > besLate && !b.page.Rival {
-			b.page.Rival, b.dirty = true, true
-		}
+	if !g.owns(conn, b, now) {
 		return
 	}
-	if b.done || sequence <= b.last || now.Sub(b.began) > maxBesBuild || string(lengthField(id, 6)) != b.page.Invocation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.done || sequence <= b.last || now.Sub(b.began) > maxBesBuild || invocation != b.page.Invocation {
 		return
+	}
+	if sequence > b.last+1 {
+		b.page.Partial = true // the machine restarted in the middle of the build, for example
 	}
 	b.last = sequence
 	b.page.Seen = now.UnixMilli()
 	failures := b.failed
 	last := b.take(event)
 	b.dirty = true
-	switch {
-	case last:
-		b.publish(g, true, stateLost)
-	case failures == 0 && b.failed > 0, now.Sub(b.sent) >= besEvery:
-		b.publish(g, false, stateRunning)
+	if last || failures == 0 && b.failed > 0 || now.Sub(b.sent) >= besEvery {
+		b.publish(g, last, false)
 	}
+}
+
+// owns says whether a stream is the one that counts for its build. If another has replaced it, and it still
+// sends, there are two clients.
+func (g *besIngest) owns(conn *besConn, b *besBuild, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if b.owner != conn && !b.over && now.Sub(b.taken) > besLate {
+		b.rival = true
+	}
+	return b.owner == conn
 }
 
 // attach finds the build of a stream that begins, or makes it. Bazel opens a second stream for a build
 // when the first one broke, and sends again what wasn't acknowledged. The newest stream counts, since the
 // old one may be a dead connection that nobody has noticed, and the page says that there was more than one.
-func (g *besIngest) attach(conn *besConn, key, invocation string, sequence int64, now time.Time) *besBuild {
+// A build that is over stays as it is, and over says so.
+func (g *besIngest) attach(conn *besConn, key, invocation string, now time.Time) (b *besBuild, over bool) {
+	made := newBesBuild(conn, invocation, now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if b := g.builds[key]; b != nil {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.owner, b.taken, b.left = conn, now, time.Time{}
-		b.page.Connections++
-		if sequence > b.last+1 {
-			b.page.Partial = true
+		if b.over {
+			return b, true
 		}
-		return b
+		b.owner, b.taken, b.left = conn, now, time.Time{}
+		b.connections++
+		return b, false
 	}
-	if len(g.builds) >= 2*maxBesStreams {
-		log.Print("results: too many builds are unfinished; one gets no page")
-		return nil
+	if !g.makeRoom(conn.tenant) {
+		return nil, false
 	}
-	b := newBesBuild(key, conn, invocation, now)
-	// The machine restarted in the middle of the build.
-	b.page.Partial = sequence > 1
-	g.builds[key] = b
-	return b
+	g.builds[key] = made
+	return made, false
+}
+
+// makeRoom forgets builds whose stream broke off, for a new one of tenant: its own oldest if it has too
+// many, and if there are too many in all, the oldest of the tenant that has the most. Their pages are
+// written already.
+func (g *besIngest) makeRoom(tenant string) bool {
+	count := map[string]int{}
+	for _, b := range g.builds {
+		count[b.tenant]++
+	}
+	for count[tenant] >= maxBesTenantStreams || len(g.builds) >= 2*maxBesStreams {
+		oldest := ""
+		var found *besBuild
+		for key, b := range g.builds {
+			if !b.over && b.left.IsZero() || count[tenant] >= maxBesTenantStreams && b.tenant != tenant {
+				continue
+			}
+			if found == nil || count[b.tenant] > count[found.tenant] ||
+				count[b.tenant] == count[found.tenant] && b.left.Before(found.left) {
+				oldest, found = key, b
+			}
+		}
+		if found == nil {
+			return false
+		}
+		delete(g.builds, oldest)
+		count[found.tenant]--
+	}
+	return true
 }
 
 // run writes the pages of long builds now and then, and forgets builds that are over.
@@ -255,14 +315,23 @@ func (g *besIngest) run() {
 }
 
 func (g *besIngest) look(now time.Time) {
+	var open []*besBuild
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	for key, b := range g.builds {
-		b.mu.Lock()
-		if b.done || !b.left.IsZero() && now.Sub(b.left) > besComeBack {
+		if b.over || !b.left.IsZero() && now.Sub(b.left) > besComeBack {
 			delete(g.builds, key)
-		} else if b.left.IsZero() && b.dirty && now.Sub(b.sent) >= besEvery {
-			b.publish(g, false, stateRunning)
+		} else if b.left.IsZero() {
+			open = append(open, b)
+		}
+	}
+	g.mu.Unlock()
+	for _, b := range open {
+		// One that is busy with an event sends its page itself.
+		if !b.mu.TryLock() {
+			continue
+		}
+		if !b.done && b.dirty && now.Sub(b.sent) >= besEvery {
+			b.publish(g, false, false)
 		}
 		b.mu.Unlock()
 	}
@@ -272,26 +341,37 @@ func (g *besIngest) look(now time.Time) {
 func (g *besIngest) close() {
 	g.stopped.Do(func() { close(g.stop) })
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, b := range g.builds {
+	builds := slices.Collect(maps.Values(g.builds))
+	g.mu.Unlock()
+	for _, b := range builds {
 		b.mu.Lock()
 		if !b.done && b.dirty {
-			b.publish(g, false, stateLost)
+			b.publish(g, false, true)
 		}
 		b.mu.Unlock()
 	}
 }
 
-// publish hands the page on. The build's lock is held.
-func (b *besBuild) publish(g *besIngest, final bool, state string) {
+// publish hands the page on: the last one, or how the build stands. stopping says that this process ends.
+// The build's lock is held.
+func (b *besBuild) publish(g *besIngest, final, stopping bool) {
 	b.sent, b.dirty = g.now(), false
+	g.mu.Lock()
+	b.page.Connections, b.page.Rival = b.connections, b.rival
+	switch {
+	case final:
+		b.page.State = stateFinished
+		b.done, b.over = true, true
+	case stopping || !b.left.IsZero():
+		b.page.State = stateLost
+	default:
+		b.page.State = stateRunning
+	}
+	g.mu.Unlock()
 	if final {
-		b.done = true
 		b.stdout.flush()
 		b.stderr.flush()
-		state = stateFinished
 	}
-	b.page.State = state
 	page := b.contents()
 	var line bytes.Buffer
 	encoder := json.NewEncoder(&line)

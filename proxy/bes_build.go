@@ -98,12 +98,19 @@ type runner struct {
 
 // besBuild is a build whose events arrive.
 type besBuild struct {
+	// Under besIngest.mu.
+	tenant      string
+	owner       *besConn  // the stream that counts
+	taken       time.Time // when owner took it over
+	left        time.Time // when owner ended; zero while it is open
+	over        bool      // the same as done
+	connections int
+	rival       bool
+
+	// The rest is under mu, which is held while an event is scrubbed.
 	mu     sync.Mutex
-	owner  *besConn // the stream that counts
-	last   int64    // the highest sequence number taken
+	last   int64 // the highest sequence number taken
 	began  time.Time
-	taken  time.Time // when owner took it over
-	left   time.Time // when owner ended; zero while it is open
 	sent   time.Time
 	dirty  bool
 	sawEnd bool // BuildFinished
@@ -127,11 +134,11 @@ type errorText struct {
 	cut   bool
 }
 
-func newBesBuild(key string, conn *besConn, invocation string, now time.Time) *besBuild {
+func newBesBuild(conn *besConn, invocation string, now time.Time) *besBuild {
 	b := &besBuild{
-		owner: conn, began: now, taken: now, sent: now, scrub: newScrubber(conn.secrets),
+		tenant: conn.tenant, owner: conn, connections: 1, began: now, taken: now, sent: now, scrub: newScrubber(conn.secrets),
 		failures: map[string]*failure{}, passed: map[string]int{},
-		page: buildPage{Tenant: conn.tenant, Invocation: invocation, State: stateRunning, Connections: 1},
+		page: buildPage{Tenant: conn.tenant, Invocation: invocation, State: stateRunning},
 	}
 	b.stdout = lineScrubber{scrub: &b.scrub, out: b.line}
 	b.stderr = lineScrubber{scrub: &b.scrub, out: b.line}
@@ -140,8 +147,8 @@ func newBesBuild(key string, conn *besConn, invocation string, now time.Time) *b
 
 // short keeps a name: no control codes, no keys, one line.
 func (b *besBuild) short(value []byte) string {
-	if len(value) > 4*maxPageLabel {
-		value = value[:4*maxPageLabel]
+	if len(value) > maxScrubName {
+		return "[a name that is too long]" // not its beginning, which could end within a secret
 	}
 	s := b.scrub.line(strings.Join(strings.Fields(plain(string(value))), " "))
 	if r := []rune(s); len(r) > maxPageLabel {

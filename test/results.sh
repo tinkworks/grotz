@@ -113,12 +113,22 @@ shows "default-src 'none'"
 if grep -qiE "$GROTZ_KEY|made-up-password|<script" "$tmp/page"; then fail "a secret or a script is on the page"; fi
 echo "ok: a failed build's page names the target and its error, without the key"
 
+# refused COUNT: the log has said so COUNT times.
+refused() {
+  for _ in {1..40}; do
+    if [[ $(docker logs "$name" 2>&1 | grep -c 'results: .*which stays') -ge $1 ]]; then return 0; fi
+    sleep 0.5
+  done
+  fail "a build with the id of a finished one was not refused ($1)"
+}
+# The proxy remembers a build for up to 5 s after its end, and refuses the second one itself. After that the
+# bucket does.
 build --invocation_id=$id //results:works || fail "//results:works failed"
-for _ in {1..40}; do
-  if logged 'results: .*which stays'; then break; fi
-  sleep 0.5
-done
-logged 'results: .*which stays' || fail "a second build with the same id was not refused"
+refused 1
+sleep 6
+# With something to do: Bazel 9.3.3 crashes in a build without changes that has the last build's id.
+build --invocation_id=$id --action_env=GROTZ_SALT=later //results:works || fail "//results:works failed"
+refused 2
 page $id
 shows '<h1 class="bad">Failed</h1>'
 echo "ok: a finished page stays"
