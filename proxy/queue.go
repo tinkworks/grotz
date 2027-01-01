@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"net/http"
 	"strings"
 )
@@ -10,15 +12,19 @@ const (
 	executePathSuffix = "Execution/Execute"
 	// An Execute response can inline outputs; anything larger than this is not inspected.
 	maxSniffFrame = 4 << 20
+	// The name the main machine's worker has in buildfarm.yml.
+	mainWorker = "127.0.0.1:8981"
 )
 
-// queueSniffer reassembles the gRPC response frames of an Execute call and reads the operation's
-// queue wait from the final ExecuteResponse: execution_metadata.worker_start_timestamp minus
-// queued_timestamp. It is best-effort and never affects the call.
+// queueSniffer reassembles the gRPC response frames of an Execute call and reads from the final
+// ExecuteResponse how long the action queued, which worker ran it and for how long. It is
+// best-effort and never affects the call.
 type queueSniffer struct {
 	buf      []byte
 	disabled bool
 	queueMs  *int64
+	worker   string
+	execMs   *int64
 }
 
 func newQueueSniffer(path string) *queueSniffer {
@@ -53,9 +59,7 @@ func (s *queueSniffer) Write(p []byte) {
 		if len(s.buf) < 5+size {
 			return
 		}
-		if ms := operationQueueMillis(s.buf[5 : 5+size]); ms != nil {
-			s.queueMs = ms
-		}
+		s.read(s.buf[5 : 5+size])
 		s.buf = s.buf[5+size:]
 	}
 }
@@ -76,35 +80,50 @@ func (w *sniffWriter) Write(p []byte) (int, error) {
 
 func (w *sniffWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// operationQueueMillis reads google.longrunning.Operation.response (5) -> Any.value (2) ->
-// ExecuteResponse.result (1) -> ActionResult.execution_metadata (9) -> queued_timestamp (2) and
-// worker_start_timestamp (3).
-func operationQueueMillis(operation []byte) *int64 {
-	response := lengthField(operation, 5)
-	if response == nil {
-		return nil
-	}
-	executeResponse := lengthField(response, 2) // google.protobuf.Any.value
-	if executeResponse == nil {
-		return nil
-	}
-	result := lengthField(executeResponse, 1)
-	if result == nil {
-		return nil
-	}
-	metadata := lengthField(result, 9)
+// read takes what it can from google.longrunning.Operation.response (5) -> Any.value (2) ->
+// ExecuteResponse.result (1) -> ActionResult.execution_metadata (9): worker (1), queued_timestamp
+// (2), worker_start_timestamp (3), execution_start_timestamp (7) and
+// execution_completed_timestamp (8). A result from the cache (ExecuteResponse.cached_result, 2)
+// names the run that made it, so its worker and run time aren't this call's.
+func (s *queueSniffer) read(operation []byte) {
+	executeResponse := lengthField(lengthField(operation, 5), 2)
+	metadata := lengthField(lengthField(executeResponse, 1), 9)
 	if metadata == nil {
+		return
+	}
+	if ms := millisBetween(metadata, 2, 3); ms != nil {
+		s.queueMs = ms
+	}
+	if cached, _ := varintField(executeResponse, 2); cached != 0 {
+		return
+	}
+	if name := lengthField(metadata, 1); len(name) > 0 {
+		s.worker = workerName(string(name))
+	}
+	if ms := millisBetween(metadata, 7, 8); ms != nil {
+		s.execMs = ms
+	}
+}
+
+// workerName is what the history keeps of a worker's name. An executor's holds its app's name,
+// which is a secret, so only a short hash of it is kept.
+func workerName(name string) string {
+	if name == mainWorker {
+		return "main"
+	}
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:6])
+}
+
+// millisBetween is the time from one Timestamp field of data to another, never below zero, or nil
+// if either is missing.
+func millisBetween(data []byte, from, to uint64) *int64 {
+	start, okStart := timestampField(data, from)
+	end, okEnd := timestampField(data, to)
+	if !okStart || !okEnd {
 		return nil
 	}
-	queued, okQueued := timestampField(metadata, 2)
-	start, okStart := timestampField(metadata, 3)
-	if !okQueued || !okStart {
-		return nil
-	}
-	ms := (start - queued) / int64(1e6)
-	if ms < 0 {
-		ms = 0
-	}
+	ms := max((end-start)/int64(1e6), 0)
 	return &ms
 }
 
