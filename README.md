@@ -216,7 +216,8 @@ fly apps destroy "$app"          # deletes it, with its volume
 With a [Neon](https://neon.com) database, the proxy keeps a row for every call that has the key, in a
 table `calls`: when it started, the method, its gRPC status, how long it took, the bytes each way, and
 what Bazel says about it (tool and version, invocation, action id, mnemonic, target, configuration), and
-the `x-grotz-client` header. So
+the `x-grotz-client` header; for a call with a tenant's key, the tenant; and for a remote action, which
+machine ran it and for how long. So
 **the targets and action ids of every project that builds here go to Neon.** Calls without the key and
 Fly's health checks aren't kept.
 
@@ -243,19 +244,132 @@ select invocation, min(at) as started, count(*) as calls,
 from calls group by invocation order by started desc limit 20;
 ```
 
-Who uses it, by repository and kind of client (`client` is `owner/repo/kind`; calls without the header
-have none). Awake minutes are the minutes in which the client made a call, not the machine's own time:
+Three columns say who called and which machine did the work:
 
+- `tenant`: whose key the call had, as `owner/repo`. It is null for the old shared key, like every row
+  from before tenants; the queries call both `legacy`.
+- `worker`: the machine that ran a remote action: `main` for the main machine, and for an executor the
+  first 12 hex digits of the SHA-256 of its worker's name. That name holds the app's name, which
+  isn't stored in clear; someone who can read this database could still work it out from the hash. To
+  find an executor's rows:
+  `printf %s '<EXECUTOR_NAME>:8982' | shasum -a 256 | cut -c1-12`.
+- `exec_ms`: how long the action's program ran, without the queue and the fetching of inputs.
+
+`worker` and `exec_ms` are null on every other call, for a result that came from the cache, and when
+the proxy didn't see the answer: it was too large to inspect, or Bazel had to pick the call up again
+with `WaitExecution`. The proxy adds new columns to an existing table by itself.
+
+Who uses what, by tenant and client over the last 30 days (`client` is what the caller says it is, and
+empty without the header). `cache_hits` are the action cache lookups that found a result, and
+`remote_actions` the `Execute` calls:
+
+<!-- test: usage -->
 ```sql
-select split_part(client, '/', 1) || '/' || split_part(client, '/', 2) as repository,
-  nullif(split_part(client, '/', 3), '') as kind,
-  count(*) as calls, sum(bytes_out) as bytes_out,
-  count(distinct date_trunc('minute', at)) as active_minutes
-from calls group by 1, 2 order by bytes_out desc;
+select coalesce(tenant, 'legacy') as tenant, client, count(*) as requests,
+  sum(bytes_in) as bytes_in, sum(bytes_out) as bytes_out,
+  count(*) filter (where method like '%/GetActionResult' and status = 0) as cache_hits,
+  count(*) filter (where method like '%Execution/Execute') as remote_actions,
+  max(at) as last_use
+from calls where at > now() - interval '30 days'
+group by 1, 2 order by 1, requests desc;
 ```
 
-The column `client` was added later: older rows have none, and the proxy adds it to an existing table
-by itself.
+What each tenant wrote to the cache a day, and its share of that day. This counts what clients
+uploaded: what remote actions write goes to the cache without passing the proxy, so it isn't here,
+and a share of these bytes is not a share of everything the cache took in:
+
+<!-- test: written -->
+```sql
+select day, tenant, bytes_written,
+  round(100.0 * bytes_written / nullif(sum(bytes_written) over (partition by day), 0), 1) as percent
+from (
+  select (at at time zone 'UTC')::date as day, coalesce(tenant, 'legacy') as tenant,
+    sum(bytes_in) as bytes_written
+  from calls
+  where at > now() - interval '30 days' and method like any (array['%.ByteStream/Write',
+    '%.ContentAddressableStorage/BatchUpdateBlobs', '%.ActionCache/UpdateActionResult'])
+  group by 1, 2
+) as daily
+order by day desc, bytes_written desc;
+```
+
+Cost per tenant and month, in dollars, at the prices in "What it costs". It is an estimate from the
+calls:
+
+- The main machine counts as awake from each call until 10 minutes after it ends (`IDLE_MINUTES`). A
+  minute with calls is split evenly among the tenants that had one then, and all awake minutes,
+  those that nobody claimed too, are shared out in proportion.
+- An executor counts as awake while it ran actions and for 5 minutes after each. Its minutes are
+  split by its tenants' `exec_ms`.
+- The volumes are shared out in proportion to the machine minutes. Set `volume_gb` to what you have.
+
+<!-- test: cost -->
+```sql
+with price as (
+  select 0.7332 as machine_hour, 0.15 as gb_month,
+    200 as volume_gb, -- the main machine's; add 40 for each executor
+    interval '10 minutes' as main_idle, interval '5 minutes' as executor_idle
+), call as (
+  select date_trunc('month', at, 'UTC') as month, coalesce(tenant, 'legacy') as tenant, worker, exec_ms,
+    at as began, at + millis * interval '1 millisecond' as ended
+  from calls
+), span as ( -- the calls, to the minute
+  select distinct month, tenant, date_trunc('minute', began) as first,
+    date_trunc('minute', ended) as last, date_trunc('minute', ended + main_idle) as asleep
+  from call, price
+), main_awake as (
+  select month, count(distinct minute) as minutes
+  from span, generate_series(first, asleep - interval '1 minute', interval '1 minute') as minute
+  group by month
+), claimed as (
+  select distinct month, tenant, minute
+  from span, generate_series(first, last, interval '1 minute') as minute
+), claims as (
+  select month, tenant, sum(1.0 / tenants) as minutes
+  from (select month, tenant, count(*) over (partition by month, minute) as tenants from claimed) as c
+  group by month, tenant
+), main as (
+  select month, tenant,
+    a.minutes * c.minutes / sum(c.minutes) over (partition by month) as minutes
+  from claims as c join main_awake as a using (month)
+), ran as (
+  select month, worker, tenant, greatest(exec_ms, 1) as exec_ms,
+    ended - exec_ms * interval '1 millisecond' as began, ended
+  from call where worker <> 'main' and exec_ms is not null
+), executor_awake as (
+  select month, worker, count(distinct minute) as minutes
+  from ran, price, generate_series(date_trunc('minute', began),
+    date_trunc('minute', ended + executor_idle) - interval '1 minute', interval '1 minute') as minute
+  group by month, worker
+), executor as (
+  select month, tenant, sum(a.minutes * share) as minutes
+  from (
+    select month, worker, tenant,
+      sum(exec_ms) / sum(sum(exec_ms)) over (partition by month, worker) as share
+    from ran group by month, worker, tenant
+  ) as s join executor_awake as a using (month, worker)
+  group by month, tenant
+), used as (
+  select month, tenant, main.minutes as main_minutes, coalesce(executor.minutes, 0) as executor_minutes
+  from main left join executor using (month, tenant)
+), cost as (
+  select used.*, (main_minutes + executor_minutes) / 60 * machine_hour as machine_usd,
+    volume_gb * gb_month * (main_minutes + executor_minutes)
+      / sum(main_minutes + executor_minutes) over (partition by month) as volume_usd
+  from used, price
+)
+select to_char(month at time zone 'UTC', 'YYYY-MM') as month, tenant,
+  round(main_minutes, 1) as main_minutes, round(executor_minutes, 1) as executor_minutes,
+  round(machine_usd, 2) as machine_usd, round(volume_usd, 2) as volume_usd,
+  round(machine_usd + volume_usd, 2) as total_usd
+from cost order by 1, total_usd desc;
+```
+
+What the rows can't say: when a machine really started and stopped, so the time to start, wakes by
+scanners, deploys and metrics reads are missing; an executor's real idle wait, which is learned and
+can be 1 minute or more than 5; executor time of actions without `worker` (all rows from before the
+column); and the image and outgoing traffic, which are small. A month without calls has no rows,
+though its volumes are billed, and the current month is charged its volumes in full.
 
 The slowest actions, by mnemonic:
 

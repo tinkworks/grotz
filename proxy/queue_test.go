@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,8 +82,55 @@ func TestQueueSnifferStopsOnLargeOrCompressedFrame(t *testing.T) {
 	}
 }
 
+// testExecuted is a final Operation with this execution metadata.
+func testExecuted(cached bool, metadata ...[]byte) []byte {
+	var data []byte
+	for _, f := range metadata {
+		data = append(data, f...)
+	}
+	response := field(1, field(9, data))
+	if cached {
+		response = append(response, testVarintField(2, 1)...)
+	}
+	return testGrpcFrame(field(5, field(2, response)))
+}
+
+func TestSnifferWorkerAndExecution(t *testing.T) {
+	queued := field(2, testTimestamp(1000, 0))
+	taken := field(3, testTimestamp(1001, 0))
+	began := field(7, testTimestamp(1002, 500_000_000))
+	ended := field(8, testTimestamp(1005, 0))
+	// A made-up name in the shape of an executor's.
+	const executor = "executor-app.internal:8982"
+	for _, c := range []struct {
+		name   string
+		frame  []byte
+		worker string
+		execMs string
+	}{
+		{"main", testExecuted(false, field(1, []byte("127.0.0.1:8981")), queued, taken, began, ended), "main", "2500"},
+		// printf %s executor-app.internal:8982 | shasum -a 256 | cut -c1-12
+		{"executor", testExecuted(false, field(1, []byte(executor)), began, ended), "dac0a0d027ba", "2500"},
+		{"absent", testExecuted(false, queued, taken), "", "nil"},
+		{"no end", testExecuted(false, field(1, []byte("127.0.0.1:8981")), began), "main", "nil"},
+		{"ends before it begins", testExecuted(false, field(7, testTimestamp(1005, 0)), field(8, testTimestamp(1002, 0))), "", "0"},
+		{"cached", testExecuted(true, field(1, []byte(executor)), queued, taken, began, ended), "", "nil"},
+	} {
+		sniffer := newQueueSniffer("/Execution/Execute")
+		sniffer.Write(c.frame)
+		execMs := "nil"
+		if sniffer.execMs != nil {
+			execMs = fmt.Sprint(*sniffer.execMs)
+		}
+		if sniffer.worker != c.worker || execMs != c.execMs {
+			t.Errorf("%s: worker %q, exec_ms %s; want %q, %s", c.name, sniffer.worker, execMs, c.worker, c.execMs)
+		}
+	}
+}
+
 func TestQueueMillisRecorded(t *testing.T) {
-	body := testGrpcFrame(testOperationResponse(1000, 0, 1002, 0))
+	body := testExecuted(false, field(1, []byte("127.0.0.1:8981")), field(2, testTimestamp(1000, 0)),
+		field(3, testTimestamp(1002, 0)), field(7, testTimestamp(1002, 0)), field(8, testTimestamp(1003, 0)))
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/grpc")
 		_, _ = w.Write(body)
@@ -112,6 +160,9 @@ func TestQueueMillisRecorded(t *testing.T) {
 	call := <-lines
 	if call.QueueMillis == nil || *call.QueueMillis != 2000 {
 		t.Errorf("queue_ms = %v, want 2000", call.QueueMillis)
+	}
+	if call.Worker != "main" || call.ExecMillis == nil || *call.ExecMillis != 1000 {
+		t.Errorf("worker %q, exec_ms %v, want main and 1000", call.Worker, call.ExecMillis)
 	}
 	rec.close()
 }
