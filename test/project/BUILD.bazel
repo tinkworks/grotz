@@ -13,6 +13,25 @@ cc_test(
     deps = [":greeting"],
 )
 
+# The platforms of two tenants (#70), for tenants.sh: the usual one, and the property that puts a tenant's
+# actions into its own part of the action cache. Only a build that asks for one uses it (.bazelrc).
+[
+    platform(
+        name = "%s_%s" % (tenant, platform_name),
+        exec_properties = {"grotz-tenant": "test/" + tenant},
+        parents = ["@toolchains_buildbuddy//platforms:" + platform_name],
+        tags = ["manual"],
+    )
+    for tenant in [
+        "one",
+        "two",
+    ]
+    for platform_name in [
+        "linux_x86_64",
+        "linux_arm64",
+    ]
+]
+
 # What an action can reach. It fails where something isn't kept apart.
 cc_test(
     name = "isolation_test",

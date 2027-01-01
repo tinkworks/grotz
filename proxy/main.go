@@ -1,5 +1,6 @@
 // Command proxy stands between the internet and Buildfarm, which has no way to check who is
-// connecting. Every call needs the key in the x-grotz-key header.
+// connecting. Every call needs a key in the x-grotz-key header: the shared one, or with x-grotz-tenant the
+// tenant's own (tenant.go).
 //
 //	proxy listen COMMAND...   open the public port, then run COMMAND cut off from the network
 //	proxy serve               check keys and forward calls; exits with 0 when nobody is building
@@ -39,6 +40,8 @@ const (
 	// Prometheus ports inside the network namespace (buildfarm.yml and start.sh).
 	serverMetrics = "127.0.0.1:9091"
 	workerMetrics = "127.0.0.1:9090"
+	// Buildfarm's server, in there too.
+	buildfarmServer = "127.0.0.1:8980"
 )
 
 func main() {
@@ -81,7 +84,7 @@ func readKey() ([32]byte, error) {
 // because a socket belongs to the namespace it was made in. Callers queue on it until `serve`
 // takes over, so the first call after a wake-up waits instead of failing.
 func listen(command []string) error {
-	if _, err := readKey(); err != nil {
+	if _, err := readTenants(); err != nil {
 		return err
 	}
 	listener, err := net.Listen("tcp", ":8080")
@@ -92,7 +95,8 @@ func listen(command []string) error {
 	if err != nil {
 		return err
 	}
-	// Before the port loses close-on-exec below, so that the history doesn't get it too.
+	// Before the port loses close-on-exec below, so that the history doesn't get it too. Neither child gets
+	// GROTZ_ROOT or GROTZ_REVOKED: each has an environment of its own.
 	environment := os.Environ()
 	var pipes []*os.File
 	if os.Getenv("DATABASE_URL") != "" {
@@ -187,7 +191,7 @@ func startHistory(environment []string, pipes *[]*os.File) []string {
 }
 
 func serve() error {
-	want, err := readKey()
+	who, err := readTenants()
 	if err != nil {
 		return err
 	}
@@ -253,22 +257,11 @@ func serve() error {
 		go servePrivate(listener, port, networks)
 	}
 
-	cleartextHTTP2 := new(http.Protocols)
-	cleartextHTTP2.SetUnencryptedHTTP2(true)
-	forward := &httputil.ReverseProxy{
-		Rewrite: func(r *httputil.ProxyRequest) {
-			r.SetURL(&url.URL{Scheme: "http", Host: "127.0.0.1:8980"})
-			r.Out.Header.Del(keyHeader)
-		},
-		Transport: &http.Transport{Protocols: cleartextHTTP2, DisableCompression: true},
-		// No FlushInterval. Streams are flushed at once without it, and with it an error's headers
-		// are sometimes flushed before its end, which Bazel reports as "unexpected EOS".
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if r.Context().Err() == nil {
-				log.Printf("buildfarm: %v", err)
-			}
-			refuse(w, r, "14", "buildfarm did not answer", http.StatusBadGateway)
-		},
+	transport := newTransport()
+	// What a tenant may not do is refused before it waits for a slot.
+	forward := fair.handler(newBuildfarmProxy(buildfarmServer, transport))
+	if who.root != nil {
+		forward = &namespaces{next: forward, transport: transport, buildfarm: "http://" + buildfarmServer}
 	}
 
 	watch := newWatcher(recordsDir, dumpsDir)
@@ -276,19 +269,15 @@ func serve() error {
 
 	var active, lastUsed atomic.Int64
 	lastUsed.Store(time.Now().Add(min(wakeGrace, idle) - idle).UnixNano())
-	calls := fair.handler(forward)
-	next := calls
+	next := forward
 	if rec != nil {
-		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(calls, w, r) })
+		next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rec.serve(forward, w, r) })
 	}
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
 			return // 200 and nothing else
 		}
-		if !keyOK(want, r) {
-			// Don't wait for a body that never ends.
-			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
-			refuse(w, r, "16", "missing or wrong "+keyHeader, http.StatusUnauthorized)
+		if r = who.admit(w, r); r == nil {
 			return
 		}
 		active.Add(1)
@@ -297,7 +286,7 @@ func serve() error {
 			active.Add(-1)
 		}()
 		if strings.HasSuffix(r.URL.Path, executePathSuffix) {
-			repo := repoOf(cleanClient(lastValue(r.Header, clientHeader)))
+			repo := builderOf(r.Context(), cleanClient(lastValue(r.Header, clientHeader)))
 			id := decodeMetadata(r.Header.Get(metadataHeader)).Invocation
 			seen.start(repo, id, time.Now())
 			defer func() { seen.end(repo, id, time.Now()) }()
@@ -345,6 +334,33 @@ func serve() error {
 	}
 	<-stopped
 	return nil
+}
+
+// newTransport makes calls to Buildfarm: HTTP/2 without TLS.
+func newTransport() *http.Transport {
+	cleartextHTTP2 := new(http.Protocols)
+	cleartextHTTP2.SetUnencryptedHTTP2(true)
+	return &http.Transport{Protocols: cleartextHTTP2, DisableCompression: true}
+}
+
+// newBuildfarmProxy forwards calls to Buildfarm, without the key and the tenant.
+func newBuildfarmProxy(address string, transport http.RoundTripper) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(&url.URL{Scheme: "http", Host: address})
+			r.Out.Header.Del(keyHeader)
+			r.Out.Header.Del(tenantHeader)
+		},
+		Transport: transport,
+		// No FlushInterval. Streams are flushed at once without it, and with it an error's headers
+		// are sometimes flushed before its end, which Bazel reports as "unexpected EOS".
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() == nil {
+				log.Printf("buildfarm: %v", err)
+			}
+			refuse(w, r, "14", "buildfarm did not answer", http.StatusBadGateway)
+		},
+	}
 }
 
 // forwardMetrics returns the Prometheus text from a loopback metrics server in the namespace. The key

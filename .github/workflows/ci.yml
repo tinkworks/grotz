@@ -78,6 +78,9 @@ jobs:
         timeout-minutes: 10
       - run: test/evicted.sh grotz
         timeout-minutes: 10
+      - name: Two tenants, each with its own results
+        run: test/tenants.sh grotz
+        timeout-minutes: 10
       - name: A full cache fails the action instead of waiting for room
         run: test/full.sh grotz
         timeout-minutes: 5
