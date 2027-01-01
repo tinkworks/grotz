@@ -1,0 +1,4 @@
+# Configs that take longer, as models.tsv: only for `scripts/verify.sh all`.
+# spec	config	result	note
+FairSlots.tla	FairSlots.five.cfg	pass	FairSlots.cfg with five calls
+FairSlots.tla	FairSlots.liveness-five.cfg	pass	FairSlots.liveness.cfg with five calls: minutes

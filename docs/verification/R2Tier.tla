@@ -29,9 +29,8 @@ CONSTANTS
     DropsWhenFull,      \* a full queue drops a file; otherwise the upload waits for room
     LimitsWaits,        \* a HEAD that isn't answered in time is "missing"; otherwise it is waited for
     RemembersFailures,  \* a blob that couldn't be read is "missing" for a while, whatever a HEAD says
-    DeletesInTurn       \* a corrupt object is deleted before its blob is copied again, never after. store.go
-                        \* keeps this for one reader. A second one, who finds the same object corrupt later,
-                        \* deletes the new copy
+    KeepsObjects        \* a reader never deletes an object, a corrupt one neither: the next copy replaces it.
+                        \* Otherwise a second reader, whose deletion arrives late, deletes the new copy
 
 VARIABLES
     r2up,       \* "up"; "down": nothing is answered in time; "half": it answers a HEAD but no GET or PUT
@@ -42,7 +41,7 @@ VARIABLES
     queue,      \* blobs waiting for the uploader
     recall,     \* blobs found in the bucket just now (store.go: present)
     doubt,      \* blobs that couldn't be read just now (store.go: bad)
-    deleting,   \* corrupt objects whose deletion is on its way
+    deleting,   \* corrupt objects whose deletion is on its way: none with KeepsObjects
     said,       \* what the client was last told of each blob, and by whom
     got,        \* what the action has read of each blob
     losses
@@ -140,7 +139,7 @@ ReadFails(b) ==
     /\ Running /\ got[b] = "no" /\ b \notin disk
     /\ doubt' = IF RemembersFailures THEN doubt \cup {b} ELSE doubt
     /\ recall' = recall \ {b}
-    /\ deleting' = IF r2up = "up" /\ object[b] = "bad" THEN deleting \cup {b} ELSE deleting
+    /\ deleting' = IF ~KeepsObjects /\ r2up = "up" /\ object[b] = "bad" THEN deleting \cup {b} ELSE deleting
     /\ said' = [c \in Blobs |-> "unasked"]
     /\ got' = [c \in Blobs |-> "no"]
     /\ UNCHANGED <<r2up, bucket, disk, queue, losses>>
@@ -152,7 +151,6 @@ Read(b) == ReadDisk(b) \/ ReadR2(b) \/ ReadFails(b)
 
 Put(b) ==
     /\ b \in queue /\ b \in disk /\ r2up = "up"
-    /\ b \notin deleting \/ ~DeletesInTurn
     /\ object' = [object EXCEPT ![b] = "good"]
     /\ old' = old \ {b}
     /\ recall' = recall \cup {b}
@@ -181,10 +179,10 @@ Delete(b) ==
     /\ UNCHANGED <<r2up, spoiled, disk, queue, recall, doubt, client, losses>>
 
 \* What is remembered for a while is forgotten. TIME: a blob is in doubt for a minute. The client, whose
-\* action failed, asks again sooner, and the deletion is over by then (3 s at most).
+\* action failed, asks again sooner.
 Forget(b) ==
     /\ \/ b \in recall /\ recall' = recall \ {b} /\ UNCHANGED doubt
-       \/ b \in doubt \ deleting /\ said[b] # "unasked" /\ doubt' = doubt \ {b} /\ UNCHANGED recall
+       \/ b \in doubt /\ said[b] # "unasked" /\ doubt' = doubt \ {b} /\ UNCHANGED recall
     /\ UNCHANGED <<r2up, bucket, disk, queue, deleting, client, losses>>
 
 -----------------------------------------------------------------------------

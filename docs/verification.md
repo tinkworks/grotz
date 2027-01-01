@@ -5,7 +5,8 @@ keys. Tests try a few orders of events. These specifications are checked in ever
 [tlala](https://github.com/tinkworks/tlala), which reads TLA+.
 
 ```bash
-scripts/verify.sh                                  # every config, about a second
+scripts/verify.sh                                  # what CI runs, some seconds
+scripts/verify.sh all                              # the slow configs too, minutes
 bin=$(scripts/verify.sh tlala)                     # the pinned tlala, for anything else
 "$bin" check docs/verification/BlueGreen.tla --config docs/verification/BlueGreen.no-lease.cfg
 ```
@@ -17,13 +18,15 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 | --- | --- | --- | --- |
 | [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `OneImage`, `RemovedSafely`, `Ends` | not written yet ([#95](https://github.com/tinkworks/grotz/issues/95)) |
 | [`TenantKeys`](verification/TenantKeys.tla) | `tenant.sh`'s `add`, `rotate-key` and `remove` of pool tenants | `DeadStaysDead` | holds for one copy of the list (`TenantKeys.today.cfg`); the rest is for [#97](https://github.com/tinkworks/grotz/issues/97) |
+| [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
+| [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `CapKept`, `FewestFirst`, `TakeTurns`, `EveryCallServed`, `HeldWakes` | in review ([#91](https://github.com/tinkworks/grotz/issues/91)) |
 
 ## How it is laid out
 
 `<Spec>.tla` has `<Spec>.cfg`, where all rules hold, and a `<Spec>.<name>.cfg` for each variant.
-`models.tsv` lists every config with the result it must have. Most must fail: each leaves out one rule,
-which shows that the rule is needed and that the spec would notice. A config that isn't in the list is an
-error. The list has the form of `tlala check-all`, which 0.1.7 doesn't have yet.
+`models.tsv` lists the configs with the result each must have, and `models-slow.tsv` those too slow for CI. Most must fail: each leaves out one rule,
+which shows that the rule is needed and that the spec would notice. A config that is in neither list is an
+error. A list has the form of `tlala check-all`, which 0.1.7 doesn't have yet.
 
 A new or changed spec: keep it to seconds, leave out each important rule once, and say here what it
 doesn't cover. Change the spec first when the procedure changes.
@@ -97,3 +100,59 @@ The rules that close it, none of them in `tenant.sh`:
 Not in it: how the proxy reads the list and checks a key (its Go tests), `GROTZ_ROOT` and `init-root`,
 tenants with their own app, somebody who changes the app's secrets by hand, and a list file that is
 edited by hand.
+
+## R2Tier
+
+One client builds as Bazel does: it asks which inputs are there, uploads the missing ones, and has the
+action run, which reads them all. If one can't be read, it begins again. Meanwhile the disk loses files, the
+machine crashes, objects expire or go bad, and R2 is up, down, or answers a HEAD and nothing else.
+
+- `TruthfulWhenSaid`: a file that is said to be present is on the disk or in the bucket at that moment.
+- `StaysInR2`: if it was the bucket that had it, it is still there when the action reads it, neither expired nor
+  deleted. It can have gone bad. Nothing is promised of a file that was only on the disk.
+- `NothingCorrupt`: no action reads a corrupt input.
+- `Finishes`: the build ends, even if R2 or the uploader stands still for ever.
+
+| Config | The rule it leaves out |
+| --- | --- |
+| `.unasked` | "Present" only for what a HEAD or an upload has just found in the bucket |
+| `.nomargin` | An object that will expire soon is "missing" |
+| `.latedelete` | A reader never deletes an object. Before, it deleted a corrupt one, and a second reader's late deletion took the good copy that had replaced it |
+| `.nohash` | What comes from the bucket is hashed |
+| `.fullqueue` | A full upload queue drops a file, and doesn't make the upload wait |
+| `.nolimit` | A HEAD that takes too long means "missing" |
+| `.forgets` | A file that couldn't be read is "missing" for a while, whatever a HEAD says |
+
+Not in it: time. That the day's margin outlasts a build, and that a client asks again within the minute
+in which a failed file is remembered, are assumed. Nor are there several clients at once, files of different sizes,
+parts of a file, the breaker's own rules, or the action cache. The disk loses files at most twice, as a build that
+loses them for ever can't end.
+
+## FairSlots
+
+The proxy forwards only as many Execute calls as the machines awake can work on, and holds the rest. A free slot
+goes to the tenant with the fewest, and between equals to the one that was served least recently. Calls for one
+action share a slot.
+
+- `NoIdleSlot`: no call is held while a slot is free, so a tenant alone gets every slot.
+- `OneSlotEach`: no slot is leaked, and forwarded calls for the same work have exactly one.
+- `CapKept`: no Execute call goes above the cap. WaitExecution may.
+- `FewestFirst`, `TakeTurns`: the two halves of the rule for a free slot.
+- `EveryCallServed`: every held call is forwarded in the end or its client leaves, if no action is asked for without a
+  break for ever.
+- `HeldWakes`: while calls are held, an executor wakes.
+
+| Config | What it shows |
+| --- | --- |
+| `.arrival` | The rule before: a tie went to the call that came first, so a tenant with many calls waiting got slot after slot |
+| `.fifo`, `.tie` | First in, first out isn't fair, and a tie that always goes the same way starves a tenant |
+| `.leak` | A call that leaves as it is let through must give its slot back |
+| `.nohandover` | A slot must go to another call for the same action when its owner ends |
+| `.nowake` | The scaler must count held calls, as Buildfarm's own queue stays empty |
+| `.resume` | Known limit: a WaitExecution after a broken connection goes above the cap |
+| `.twice` | Known limit: an action takes two slots when one of its two callers comes back with WaitExecution |
+| `.relay` | Known limit: calls for one action that never stop coming keep its slot for ever |
+
+Not in it: time, so neither how long a call waits nor how long an executor stays awake; the keepalives of held calls;
+a restart of the proxy or of Buildfarm; an executor that is asked to wake and never comes; how many slots a machine
+should have; more than two tenants. The quick configs have three or four calls, the slow ones five.

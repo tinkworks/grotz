@@ -3,8 +3,9 @@
 (* Fair shares of the machine (#91): the proxy forwards only as many       *)
 (* Execute calls as the machines awake can work on, and holds the rest     *)
 (* (proxy/admit.go). When a slot is free, it goes to the tenant that has   *)
-(* the fewest, and between equals to the call that came first. The scaler  *)
-(* (proxy/scale.go) wakes executors, counting held calls as queued.        *)
+(* the fewest, and between equals to the one that was served least         *)
+(* recently. The scaler (proxy/scale.go) wakes executors, counting held    *)
+(* calls as queued.                                                        *)
 (* docs/verification.md says what is claimed and what is left out.         *)
 (*                                                                         *)
 (* As in the code, calls for the same action take one slot together, a     *)
@@ -21,13 +22,19 @@ CONSTANTS
     Calls,        \* <<tenant, action, number>>: a client's call, which can come again and again
     Slots,        \* for each machine
     Executors,    \* machines that are woken, beside the one that is always awake
-    Rule,         \* who gets a free slot: "fewest" (the code), "oldest", or "byname" (fewest, but a tie by name)
+    Rule,         \* who gets a free slot: "fewest" (the design), "arrival" (fewest, but a tie goes to the call
+                  \* that came first, as it was), "byname" (a tie by name) or "oldest" (first in, first out)
     HandsOver,    \* a slot goes to another call for the same action when the call that has it ends
     FreesUnseen,  \* a call that leaves just as it is let through gives its slot back
     CountsHeld    \* the scaler counts held calls as queued
 
 \* What the configs use: tenant a has two calls for one action and one for another, tenant b has two.
 TwoTenants == {<<"a", 1, 1>>, <<"a", 1, 2>>, <<"a", 2, 1>>, <<"b", 1, 1>>, <<"b", 2, 1>>}
+
+\* Fewer, so that it takes seconds: a's calls are for two actions, or for one, or both.
+TwoActions == {<<"a", 1, 1>>, <<"a", 2, 1>>, <<"b", 1, 1>>}
+TwoCallers == {<<"a", 1, 1>>, <<"a", 1, 2>>, <<"b", 1, 1>>}
+OneAgainstThree == {<<"a", 1, 1>>, <<"a", 1, 2>>, <<"a", 2, 1>>, <<"b", 1, 1>>}
 
 Tenant(c) == c[1]
 Action(c) == <<c[1], c[2]>>   \* tenants don't share actions: each has its own namespace (#70)
@@ -38,13 +45,14 @@ VARIABLES
     state,     \* of each call, see States
     held,      \* the waiting calls, oldest first
     charged,   \* the calls that take a slot
+    served,    \* the tenants that were given a slot from the line, the latest one last
     answered,  \* forwarded calls whose action is done: they are about to end
     broken,    \* calls that broke off while Buildfarm had their action: they know its operation's name
     running,   \* the actions that Buildfarm has
     awake,     \* machines that are awake
     counted    \* as the proxy knows it from the metrics, late
 
-vars == <<state, held, charged, answered, broken, running, awake, counted>>
+vars == <<state, held, charged, served, answered, broken, running, awake, counted>>
 buildfarm == <<running, awake, counted>>
 
 States == {
@@ -68,13 +76,14 @@ Waiting(queue) == {queue[i] : i \in 1..Len(queue)}
 TypeOK ==
     /\ state \in [Calls -> States]
     /\ Waiting(held) = {c \in Calls : state[c] = "waiting"} /\ Len(held) <= Cardinality(Calls)
+    /\ Len(served) <= Cardinality(Tenants) /\ \A i \in 1..Len(served) : served[i] \in Tenants
     /\ charged \subseteq Calls /\ answered \subseteq InFlight(state) /\ broken \subseteq Calls
     /\ running \subseteq Actions
     /\ awake \in 1..1 + Executors /\ counted \in 1..1 + Executors
 
 Init ==
     /\ state = [c \in Calls |-> "away"]
-    /\ held = <<>> /\ charged = {} /\ answered = {} /\ broken = {} /\ running = {}
+    /\ held = <<>> /\ charged = {} /\ served = <<>> /\ answered = {} /\ broken = {} /\ running = {}
     /\ awake = 1 /\ counted = 1
 
 -----------------------------------------------------------------------------
@@ -82,26 +91,33 @@ Init ==
 
 First(queue, S) == queue[CHOOSE i \in 1..Len(queue) : queue[i] \in S /\ \A j \in 1..i - 1 : queue[j] \notin S]
 
-Chosen(queue, slots) ==
+\* How recently a tenant was served; 0 for one that never was.
+Turn(log, t) == IF \E i \in 1..Len(log) : log[i] = t THEN CHOOSE i \in 1..Len(log) : log[i] = t ELSE 0
+Logged(log, t) == Append(SelectSeq(log, LAMBDA u : u # t), t)
+
+Chosen(queue, slots, log) ==
     LET fewest == {c \in Waiting(queue) : \A d \in Waiting(queue) : Has(slots, Tenant(c)) <= Has(slots, Tenant(d))}
-    IN  CASE Rule = "fewest" -> First(queue, fewest)
+    IN  CASE Rule = "fewest" ->
+                First(queue, {c \in fewest : \A d \in fewest : Turn(log, Tenant(c)) <= Turn(log, Tenant(d))})
+          [] Rule = "arrival" -> First(queue, fewest)
           [] Rule = "oldest" -> queue[1]
           [] Rule = "byname" -> First(queue, IF \E c \in fewest : Tenant(c) = "a"
                                              THEN {c \in fewest : Tenant(c) = "a"} ELSE fewest)
 
-RECURSIVE Filled(_, _, _, _)
-Filled(s, queue, slots, machines) ==
+RECURSIVE Filled(_, _, _, _, _)
+Filled(s, queue, slots, log, machines) ==
     IF Cardinality(slots) >= Slots * machines \/ queue = <<>>
-    THEN [state |-> s, held |-> queue, charged |-> slots]
-    ELSE LET n == Chosen(queue, slots)
+    THEN [state |-> s, held |-> queue, charged |-> slots, served |-> log]
+    ELSE LET n == Chosen(queue, slots, log)
          IN  Filled([c \in Calls |-> IF s[c] = "waiting" /\ Action(c) = Action(n) THEN "ready" ELSE s[c]],
                     SelectSeq(queue, LAMBDA c : Action(c) # Action(n)),
-                    slots \cup {n}, machines)
+                    slots \cup {n}, Logged(log, Tenant(n)), machines)
 
 \* Fills the free slots. The calls that wait for the same action go along for nothing.
 Dispatch(s, queue, slots, machines) ==
-    LET filled == Filled(s, queue, slots, machines)
+    LET filled == Filled(s, queue, slots, served, machines)
     IN  state' = filled.state /\ held' = filled.held /\ charged' = filled.charged
+        /\ served' = filled.served
 
 \* admit.go: leave. The call is in the state `to` afterwards.
 Leave(c, to) ==
@@ -120,7 +136,7 @@ Arrive(c) ==
     /\ state[c] \in {"away", "asks"}
     /\ LET s == [state EXCEPT ![c] = "ready"]
        IN  IF Mates(s, c) # {}
-           THEN state' = s /\ UNCHANGED <<held, charged>>
+           THEN state' = s /\ UNCHANGED <<held, charged, served>>
            ELSE Dispatch([state EXCEPT ![c] = "waiting"], Append(held, c), charged, counted)
     /\ broken' = broken \ {c}
     /\ UNCHANGED <<answered, buildfarm>>
@@ -131,7 +147,7 @@ Resume(c) ==
     /\ LET s == [state EXCEPT ![c] = "resumed"]
        IN  state' = s /\ charged' = IF Mates(s, c) = {} THEN charged \cup {c} ELSE charged
     /\ broken' = broken \ {c}
-    /\ UNCHANGED <<held, answered, buildfarm>>
+    /\ UNCHANGED <<held, served, answered, buildfarm>>
 
 \* The client leaves, or its connection breaks, at any moment.
 Break(c) ==
@@ -148,7 +164,7 @@ Forward(c) ==
     /\ state[c] = "ready"
     /\ state' = [state EXCEPT ![c] = "forwarded"]
     /\ running' = running \cup {Action(c)}
-    /\ UNCHANGED <<held, charged, answered, broken, awake, counted>>
+    /\ UNCHANGED <<held, charged, served, answered, broken, awake, counted>>
 
 \* An action ends, and all calls that wait for it are answered.
 Finish(a) ==
@@ -156,7 +172,7 @@ Finish(a) ==
     /\ running' = running \ {a}
     /\ answered' = answered \cup {c \in Calls : Action(c) = a /\ state[c] \in {"forwarded", "resumed"}}
     /\ broken' = {c \in broken : Action(c) # a}
-    /\ UNCHANGED <<state, held, charged, awake, counted>>
+    /\ UNCHANGED <<state, held, charged, served, awake, counted>>
 
 End(c) ==
     /\ c \in answered
@@ -169,13 +185,13 @@ Wake ==
     /\ awake < 1 + Executors
     /\ (held # <<>> /\ CountsHeld) \/ Cardinality(running) > Slots * awake
     /\ awake' = awake + 1
-    /\ UNCHANGED <<state, held, charged, answered, broken, running, counted>>
+    /\ UNCHANGED <<state, held, charged, served, answered, broken, running, counted>>
 
 \* An executor with nothing to do stops, at any time: how long it waits first isn't modeled.
 Stop ==
     /\ awake > 1 /\ Cardinality(running) <= Slots * (awake - 1)
     /\ awake' = awake - 1
-    /\ UNCHANGED <<state, held, charged, answered, broken, running, counted>>
+    /\ UNCHANGED <<state, held, charged, served, answered, broken, running, counted>>
 
 \* admit.go: setMachines.
 Count ==
@@ -217,6 +233,15 @@ CapKept ==
 FewestFirst ==
     [][\A c \in Waiting(held) \cap charged', d \in Waiting(held') :
         Has(charged', Tenant(c)) <= Has(charged', Tenant(d)) + 1]_vars
+
+\* Between tenants with equally many, they take turns. Only for steps that fill one slot.
+TakeTurns ==
+    [][LET new == Waiting(held) \cap charged'
+           before == charged' \ new
+       IN  Cardinality(new) = 1 =>
+             \A c \in new, d \in Waiting(held') :
+                 Has(before, Tenant(c)) = Has(before, Tenant(d)) =>
+                     Turn(served, Tenant(c)) <= Turn(served, Tenant(d))]_vars
 
 \* Every held call is forwarded in the end, or its client left: if no action is asked for without a break for
 \* ever, by calls of which each comes before the last one ended.

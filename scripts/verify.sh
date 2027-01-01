@@ -2,6 +2,7 @@
 # Checks the TLA+ specs in docs/verification/ with tlala (docs/verification.md).
 #
 #   scripts/verify.sh          every config of docs/verification/models.tsv, those that must fail too
+#   scripts/verify.sh all      those of models-slow.tsv too, which take minutes
 #   scripts/verify.sh tlala    prints the path of the pinned tlala, for anything else it can do
 #
 # The binary (version in ci/tools.txt, SHA-256 in ci/tools.sha256) is downloaded once, to the user's
@@ -46,51 +47,65 @@ tlala_bin() {
   echo "$bin"
 }
 
-# check_all: the list is as `tlala check-all` reads it, a command that 0.1.7 doesn't have yet. Once the
-# pinned version has it, it can do this.
+# check_one SPEC CONFIG WANT: one line of a list. Says what came out, and fails if it isn't WANT.
+check_one() {
+  local spec=$1 config=$2 want=$3 out got status=0
+  out=$("$tlala" check "docs/verification/$spec" --config "docs/verification/$config" --workers 2 2>&1 < /dev/null) || status=$?
+  case $status in
+    0) got=pass ;;
+    11) got=deadlock ;;
+    # "Error: Invariant NAME is violated." and "Error: Temporal property NAME is violated."
+    12) got="invariant $(sed -n 's/^Error: Invariant \(.*\) is violated\.$/\1/p' <<< "$out")" ;;
+    13) got="property $(sed -n 's/^Error: .*property \(.*\) is violated\.$/\1/p' <<< "$out")" ;;
+    *) got="exit code $status" ;;
+  esac
+  if [[ $got != "$want" ]]; then
+    printf '%s\n%s: %s, but the list says %s\n' "$out" "$config" "$got" "$want"
+    return 1
+  fi
+  echo "$config: $got, as it must. $(grep 'distinct states' <<< "$out" || true)"
+}
+
+# check_all LIST...: the lists are as `tlala check-all` reads them, a command that 0.1.7 doesn't have yet.
+# Several configs at a time, with two threads each, and no more threads than cores. What they say comes at
+# the end, in the order of the list.
 check_all() {
-  local spec config want out got status failed=0 count=0
+  local spec config want cores count=0 failed=0 i
+  cores=$(getconf _NPROCESSORS_ONLN)
+  results=$(mktemp -d)
+  trap 'rm -rf "$results"' EXIT
   while IFS=$'\t' read -r spec config want _; do
     [[ -n $spec && $spec != \#* ]] || continue
+    while (($(jobs -rp | wc -l) * 2 + 2 > (cores > 2 ? cores : 2))); do sleep 0.05; done
     count=$((count + 1))
-    status=0
-    out=$("$tlala" check "docs/verification/$spec" --config "docs/verification/$config" 2>&1 < /dev/null) || status=$?
-    case $status in
-      0) got=pass ;;
-      11) got=deadlock ;;
-      # "Error: Invariant NAME is violated." and "Error: Temporal property NAME is violated."
-      12) got="invariant $(sed -n 's/^Error: Invariant \(.*\) is violated\.$/\1/p' <<< "$out")" ;;
-      13) got="property $(sed -n 's/^Error: .*property \(.*\) is violated\.$/\1/p' <<< "$out")" ;;
-      *) got="exit code $status" ;;
-    esac
-    if [[ $got == "$want" ]]; then
-      echo "$config: $got, as it must. $(grep 'distinct states' <<< "$out" || true)"
-    else
-      failed=1
-      printf '%s\n%s: %s, but the list says %s\n' "$out" "$config" "$got" "$want" >&2
-    fi
-  done < "$list"
-  ((count > 0)) || { echo "verify.sh: nothing in $list" >&2; return 1; }
+    { check_one "$spec" "$config" "$want" > "$results/$count" 2>&1 && touch "$results/$count.ok"; } &
+  done < <(cat "$@")
+  wait
+  for ((i = 1; i <= count; i++)); do
+    cat "$results/$i"
+    [[ -e $results/$i.ok ]] || failed=1
+  done
+  ((count > 0)) || { echo "verify.sh: nothing in $*" >&2; return 1; }
   return "$failed"
 }
 
 case ${1:-} in
-  "")
+  "" | all)
     tlala=$(tlala_bin)
-    list=docs/verification/models.tsv
-    # A config that the list forgot is an error: nothing would check it.
+    lists=(docs/verification/models.tsv docs/verification/models-slow.tsv)
+    # A config that the lists forgot is an error: nothing would check it.
     forgotten=
     for config in docs/verification/*.cfg; do
       name=$(basename "$config")
-      awk -F '\t' -v name="$name" '$2 == name { found = 1 } END { exit !found }' "$list" \
-        || { echo "verify.sh: $name is not in $list" >&2; forgotten=yes; }
+      awk -F '\t' -v name="$name" '$2 == name { found = 1 } END { exit !found }' "${lists[@]}" \
+        || { echo "verify.sh: $name is in neither list" >&2; forgotten=yes; }
     done
     [[ -z $forgotten ]] || exit 1
-    check_all
+    if [[ ${1:-} == all ]]; then check_all "${lists[@]}"; else check_all "${lists[0]}"; fi
     ;;
   tlala) tlala_bin ;;
   *)
-    sed -n '2,8s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+    sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
     exit 2
     ;;
 esac
