@@ -28,7 +28,7 @@ type queueSniffer struct {
 	execMs   *int64
 	// onResponse, if set, gets each ExecuteResponse (usage.go).
 	onResponse func(executeResponse []byte)
-	heldMs   *int64 // how long the proxy held the call back (admit.go)
+	heldMs     *int64 // how long the proxy held the call back (admit.go)
 }
 
 func newQueueSniffer(path string) *queueSniffer {

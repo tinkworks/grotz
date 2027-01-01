@@ -29,8 +29,12 @@ fi
 # Answers the main machine's wake requests on port 8080 (fly-executor.toml.in), which is what starts
 # this machine, so it goes first. It ends with 0 once the worker has been idle for
 # EXECUTOR_IDLE_MINUTES, and then this stops the worker in order and the machine stops
-# (proxy/scale.go). Only the key and the idle time go to it.
-env -i PATH="$PATH" GROTZ_KEY="$key" EXECUTOR_IDLE_MINUTES="${EXECUTOR_IDLE_MINUTES:-5}" \
+# (proxy/scale.go). Only the key, the idle time and whether MAIN_HOST is one machine go to it. While one
+# machine takes over from another, MAIN_HOST is the name of one (ID.vm.APP.internal), and the other can
+# ask this one too: with another image that is refused, and the work for MAIN_HOST goes on.
+one_main=
+if [[ $MAIN_HOST == *.vm.*.internal ]]; then one_main=yes; fi
+env -i PATH="$PATH" GROTZ_KEY="$key" EXECUTOR_IDLE_MINUTES="${EXECUTOR_IDLE_MINUTES:-5}" MAIN_IS_ONE_MACHINE="$one_main" \
   setpriv --reuid 65534 --regid 65534 --clear-groups --bounding-set=-all --no-new-privs \
   /usr/local/bin/proxy awake &
 awake=$!

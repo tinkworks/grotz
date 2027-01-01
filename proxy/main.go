@@ -69,10 +69,12 @@ func main() {
 		err = storeMain()
 	case len(os.Args) == 2 && os.Args[1] == "delegate":
 		err = delegateMain()
+	case (len(os.Args) == 3 || len(os.Args) == 4) && os.Args[1] == "machine":
+		err = machine(filepath.Join(recordsDir, controlSocket), os.Args[2:], os.Stdout)
 	case len(os.Args) == 4 && os.Args[1] == "forward":
 		err = forward(os.Args[2], os.Args[3])
 	default:
-		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy results | proxy wake | proxy awake | proxy store | proxy delegate | proxy forward LISTEN TARGET")
+		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy results | proxy wake | proxy awake | proxy store | proxy delegate | proxy machine status|test|hold|free|drain [SECONDS] | proxy forward LISTEN TARGET")
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -293,8 +295,9 @@ func serve() error {
 	}
 
 	transport := newTransport()
+	change := startHandover(transport)
 	// What a tenant may not do is refused before it waits for a slot.
-	forward := fair.handler(newBuildfarmProxy(buildfarmServer, transport))
+	forward := fair.handler(change.handler(newBuildfarmProxy(buildfarmServer, transport)))
 	if who.root != nil {
 		forward = &namespaces{next: forward, transport: transport, buildfarm: "http://" + buildfarmServer}
 	}
@@ -317,6 +320,11 @@ func serve() error {
 		if r = who.admit(w, r); r == nil {
 			return
 		}
+		if !change.enter() {
+			turnAway(w, r)
+			return
+		}
+		defer change.leave()
 		active.Add(1)
 		defer func() {
 			lastUsed.Store(time.Now().UnixNano())
@@ -370,7 +378,13 @@ func serve() error {
 	go func() {
 		defer close(stopped)
 		for range time.Tick(time.Second) {
-			quiet := time.Since(time.Unix(0, lastUsed.Load()))
+			if change.over() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = server.Shutdown(ctx)
+				return
+			}
+			quiet := min(time.Since(time.Unix(0, lastUsed.Load())), time.Since(change.askedAt()))
 			if idle > 0 && active.Load() == 0 && quiet > idle {
 				log.Print("no calls, going to sleep")
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
