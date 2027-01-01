@@ -80,7 +80,11 @@ jobs:
           mkdir -p "$JARS/out"
           docker build --target jars --tag jars .
           docker run --rm --entrypoint tar jars -C /out -c . | tar -x -C "$JARS/out"
-          cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"
+          (cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256")
+          # Ubuntu's packages too, which apt has checked: their server took from 11 to 153 s in the groups of one run.
+          mkdir -p "$JARS/packages/out"
+          docker build --target packages --tag packages .
+          docker run --rm --entrypoint tar packages -C /out -c . | tar -x -C "$JARS/packages/out"
       - if: steps.jars.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -120,8 +124,8 @@ jobs:
       - name: Build the image
         run: |
           if [[ -d $JARS/out ]] && (cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"); then
-            # The directory stands in for the Dockerfile's stage `jars`.
-            docker build --build-arg GO_CHECKS=no --build-context "jars=$JARS" --tag grotz .
+            # The directories stand in for the Dockerfile's stages `jars` and `packages`.
+            docker build --build-arg GO_CHECKS=no --build-context "jars=$JARS" --build-context "packages=$JARS/packages" --tag grotz .
           else
             docker build --build-arg GO_CHECKS=no --tag grotz .
           fi
