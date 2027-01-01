@@ -14,8 +14,8 @@ package main
 //
 // Known limits:
 //   - A slot is free when its call ends, not when its action does. Buildfarm goes on with an action whose
-//     caller has gone, so a tenant that cancels a build and starts another can have twice its share at work
-//     until the old actions end.
+//     caller has gone, so a tenant that cancels a build and starts another can have one more share at work
+//     for each build it cancelled, until those actions end.
 //   - When many connections break at once, their slots go to held calls. Then Bazel comes back with
 //     WaitExecution, which is never held, and more than the limit is forwarded until enough calls end.
 //   - A call that breaks off while it is held has lost its place, and goes to the back of its tenant's line.

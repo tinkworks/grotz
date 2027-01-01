@@ -698,7 +698,7 @@ until an action of the others ends. All calls with the old shared key are one te
 Known limits:
 
 - A slot is free when its call ends. Buildfarm goes on with the actions of a cancelled build, so a tenant that
-  cancels and starts again can have up to twice its share at work until the old actions end.
+  cancels and starts again can have one more share at work for each build it cancelled, until those actions end.
 - When all connections break at once, Bazel asks for the actions that run already, and those calls are never
   held. Others may have got their slots, so for a while more than the limit is forwarded.
 - A call that breaks off while it is held goes to the back of its tenant's line.
