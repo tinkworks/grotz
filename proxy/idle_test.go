@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -86,8 +88,12 @@ func TestBuilderIsTheTenantOrTheLegacyRepository(t *testing.T) {
 		{withTenant(legacy, "o/mine"), "o/other/ci", "o/mine"}, // the header has no say
 		{withTenant(legacy, "o/mine"), "", "o/mine"},
 	} {
-		if got := builderOf(c.ctx, c.client); got != c.want {
-			t.Errorf("builderOf(%q, %q) = %q, want %q", tenantOf(c.ctx), c.client, got, c.want)
+		r := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(c.ctx)
+		if c.client != "" {
+			r.Header.Set(clientHeader, c.client)
+		}
+		if got, _ := buildOf(r); got != c.want {
+			t.Errorf("a call of %q by %q is a build of %q, want %q", tenantOf(c.ctx), c.client, got, c.want)
 		}
 	}
 }

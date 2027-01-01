@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -68,6 +69,12 @@ func builderOf(ctx context.Context, client string) string {
 		return tenant
 	}
 	return repoOf(client)
+}
+
+// buildOf says whose build an admitted call belongs to, and which of Bazel's invocations it is.
+func buildOf(r *http.Request) (builder, invocation string) {
+	builder = builderOf(r.Context(), cleanClient(lastValue(r.Header, clientHeader)))
+	return builder, decodeMetadata(r.Header.Get(metadataHeader)).Invocation
 }
 
 // start notes that an Execute call of a repository's invocation began at now. A new invocation
