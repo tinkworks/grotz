@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\x0aD\x0a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x10\x0a\x12D\x0a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x10\x0a2\x02\x08<J\x04saltR-\x0a\x11\x0a\x08OSFamily\x12\x05linux\x0a\x18\x0a\x0cgrotz-tenant\x12\x08acme/one")

@@ -41,8 +41,7 @@ const (
 	maxLimit  = 1e6     // GB
 	maxAmount = 1 << 56 // of anything in one hour; 48 of them still fit in an int64
 
-	maxLimitTenant = 200
-	everyTenant    = "*" // in GROTZ_LIMITS: the tenants it doesn't name, but not the legacy one
+	everyTenant = "*" // in GROTZ_LIMITS: the tenants it doesn't name, but not the legacy one
 )
 
 // The calls that add to the cache. Everything else is a read and never limited.
@@ -60,10 +59,7 @@ var errOverLimit = errors.New("over the hard limit")
 // limit is what a tenant may write in the window, in bytes.
 type limit struct{ soft, hard int64 }
 
-var (
-	limitTenant = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
-	limitAmount = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]{1,3})?$`)
-)
+var limitAmount = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]{1,3})?$`)
 
 // parseLimits reads GROTZ_LIMITS: owner/repo=SOFT:HARD in GB, with commas between them. * stands for the
 // tenants that aren't named, and legacy for the old shared key. Its errors don't repeat what it can't read,
@@ -76,7 +72,7 @@ func parseLimits(list string) (map[string]limit, error) {
 	for i, item := range strings.Split(list, ",") {
 		malformed := func(why string) error { return fmt.Errorf("%s: entry %d %s", limitsEnv, i+1, why) }
 		name, amounts, _ := strings.Cut(item, "=")
-		if name != everyTenant && name != legacyTenant && (len(name) > maxLimitTenant || !limitTenant.MatchString(name)) {
+		if name != everyTenant && name != legacyTenant && !validTenant(name) {
 			return nil, malformed("is not owner/repo=SOFT:HARD, *=SOFT:HARD or legacy=SOFT:HARD")
 		}
 		if _, twice := limits[name]; twice {

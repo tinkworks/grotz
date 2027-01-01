@@ -74,6 +74,12 @@ jobs:
         timeout-minutes: 10
       - run: test/evicted.sh grotz
         timeout-minutes: 10
+      - name: Two tenants, each with its own results
+        run: test/tenants.sh grotz
+        timeout-minutes: 10
+      - name: A tenant over its storage limit
+        run: test/limits.sh grotz
+        timeout-minutes: 10
       - name: A full cache fails the action instead of waiting for room
         run: test/full.sh grotz
         timeout-minutes: 5
@@ -83,8 +89,5 @@ jobs:
       - name: The executor role over the private link
         run: test/executor-role.sh grotz
         timeout-minutes: 15
-      - name: A tenant over its storage limit
-        run: test/limits.sh grotz
-        timeout-minutes: 10
       - if: always()
         run: docker logs --tail 200 grotz
