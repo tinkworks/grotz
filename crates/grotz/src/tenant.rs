@@ -276,7 +276,7 @@ pub(crate) fn list(settings: &Settings) -> Result<()> {
     }
     if lines.is_empty() {
         // Not on stdout, which has one tenant a line.
-        eprintln!("grotz: no tenants yet; 'grotz tenant add OWNER/REPO' makes one");
+        eprintln!("grotz: no tenants of the shared app yet; 'grotz tenant add OWNER/REPO' makes one");
     }
     say(&lines)
 }

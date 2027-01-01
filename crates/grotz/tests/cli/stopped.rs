@@ -130,7 +130,7 @@ fn without_fly_nothing_is_changed_and_it_says_why() {
     fs::remove_file(home.0.join("fly")).unwrap();
     let output = home.run("add a/b");
     assert!(!output.status.success() && !home.config("revoked").exists());
-    assert!(err(&output).contains("can't be run: it isn't here. Install it"), "{}", err(&output));
+    assert!(err(&output).contains("can't be run: it isn't here, or what runs it isn't. Install it"), "{}", err(&output));
 }
 
 #[test]

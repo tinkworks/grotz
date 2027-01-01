@@ -103,7 +103,7 @@ impl Fly {
         let program = self.program.display();
         if error.kind() == std::io::ErrorKind::NotFound {
             return Error::new(format!(
-                "{program} can't be run: it isn't here. Install it (https://fly.io/docs/flyctl/install/), then 'fly auth login'"
+                "{program} can't be run: it isn't here, or what runs it isn't. Install it (https://fly.io/docs/flyctl/install/), then 'fly auth login'"
             ));
         }
         Error::new(format!("{program} can't be run: {error}"))
