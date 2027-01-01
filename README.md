@@ -342,6 +342,72 @@ Traffic between machines in the same region is free, so put those machines in `i
 `.flycast`, not `.internal`: only the first goes through Fly's proxy, which wakes grotz. The key is
 needed all the same.
 
+### Files in R2
+
+The cache is one volume, and it starts empty after a crash or with an image that changes Buildfarm, its
+settings, the packages or the sandbox. With a [Cloudflare R2](https://developers.cloudflare.com/r2/) bucket
+behind it, every file that enters the cache is also copied there, and what the volume doesn't have is read
+from there. Results (the action cache) are not in the bucket: after such a start the actions run again, and
+only their inputs needn't be uploaded again.
+
+It is off, and not even a process more runs, until four secrets are set: `R2_ENDPOINT`
+(`https://<account>.r2.cloudflarestorage.com`), `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, of
+a token that may read and write objects in that bucket only. Put them in a file, and import it, so that they
+aren't on a command line:
+
+```bash
+test/r2-live.sh r2.env                            # optional: latencies, and whether the bucket checks hashes
+fly secrets import --app "$app" < r2.env
+```
+
+**If the bucket has a lifecycle rule that deletes objects, set `R2_EXPIRE_DAYS` to its days** (at least 3), and
+change both together. grotz can't read the rule. It calls objects missing in their last day, and copies a file
+that is still in the cache again after half the time. With a wrong number, or none, a build can be promised a
+file that the rule deletes before it is read; Bazel then has to upload it again.
+
+- `proxy store` runs outside the network namespace, as its own user, and is the only process with the
+  bucket's key. It copies new files, 16 at once and at most 64 MB a second together.
+- `proxy delegate` runs inside it, without the key, and is Buildfarm's read-only storage behind the cache. Only
+  its user can reach the store's socket. It is started again when it ends. If the store ends, its blobs are
+  missing until the next start.
+
+**R2 can cost hits and a little time, not builds.** A file counts as present only if R2 said so in the last 30
+s, and if it can arrive, at the speed seen lately, in the minute that the worker has for all inputs of an
+action. A question has half a second, and a millisecond more for each file in it, up to 3 s. What isn't
+answered by then is missing, and Bazel uploads it. Every file from R2 is hashed before its last byte is given
+out. A wrong one is logged and counted, and is missing until the next copy replaces it. It isn't deleted,
+because a slow reader could then delete the good copy.
+
+**A slow R2 costs a build about 10 s**, and up to about 20 s with the action that has to begin again. The
+store adds up the time that builds wait because of R2, over all calls together: while one stands still, or
+while calls take more than 250 ms each and bring less than 10 MB a second in all. At 10 s, or after 5 failures
+in a row, reads under way end, and R2 isn't asked until a read of a file that was slow goes well. If it is
+slow again, that costs 2 s, and R2 is left alone for four times as long each time, up to 10 minutes, until it
+has done well for 10 minutes. What is just fast enough isn't stopped: then 1000 small files take 2 s, and 1 GB
+takes 100 s. A file that couldn't be read is missing for a minute. `grotz_store_lost_milliseconds_total` has
+the time lost.
+
+**What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
+in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.
+It reads no file and asks R2 nothing but whether one small object is still there, which tells it if the
+bucket was emptied. A million names take a few seconds. The machine doesn't stay awake for copies: it has
+the 10 minutes after the last call, and at a stop 12 s for what still waits.
+
+**Cost.** R2 takes $4.50 for a million PUTs and $0.36 for a million reads or HEADs, after 1 and 10 million free
+each month, about $0.02 for a GB each month, and nothing for reading out; Fly takes $0.02 for each GB sent there.
+For a file below about 200 KB the PUT costs more than a month of storage. A million files of 2 KB cost
+$4.50 once, and then 4 cents a month. Small files are copied all the same: an action with one input or output
+missing gains nothing from the others. With `R2_EXPIRE_DAYS`, a file that stays in the cache is copied again
+every half of that time, and each copy costs a PUT and its bytes: with 30 days, a million files that stay cost
+$9 a month. `grotz_store_upload_size_bytes` counts them by size.
+
+The counters are at `/metrics/store`, with the key as for the others below: reads (`hit`, `miss`, `error`,
+`corrupt`), uploads, drops, the queue, bytes, how long calls take, and `grotz_store_breaker_open`, 1 while R2
+isn't asked.
+
+Don't use Bazel's `--remote_cache_compression` with it: Buildfarm can't read a file compressed that is only in
+R2. The read fails, and for the next minute the file is missing, so that Bazel uploads it or makes it again.
+
 ## Turn it off
 
 ```bash
@@ -815,6 +881,45 @@ again costs a few seconds and waiting costs the machine's hour. A tenant with fe
 without the header, get 5 minutes. The main machine stays awake while a
 build runs, since Bazel's calls are open, and keeps executing actions itself.
 
+## Sharing the machine
+
+Buildfarm runs actions in the order they came, so a build of a thousand actions holds up everybody who comes
+after it. With `GROTZ_FAIR=1` on the main machine, the proxy forwards at most 24 `Execute` calls for each
+machine awake (16 run and 8 fetch their inputs) and holds the rest. When one ends, the next comes from the
+tenant with the fewest forwarded, and between equals from the one whose last turn is longest ago; within a
+tenant the oldest goes first. So two tenants that both have enough
+to do get half each, and one alone gets everything. Nothing that runs is stopped: a tenant that arrives waits
+until an action of the others ends. All calls with the old shared key are one tenant.
+
+- Bazel needs no setting. It sees a held action as queued: after 20 s, and every 20 s from then on, the proxy
+  sends what Buildfarm would. If the connection breaks meanwhile, Bazel sends the action again.
+- A slot can be taken without any work behind it, for example by an action that asks for more cores than any
+  machine has. So once a call has waited 30 s and its tenant has less than its even share (the slots divided by
+  the tenants that wait or have one, at least 1), every tenant gets its share at once, above the limit, until a
+  slot comes free again. Those calls wait in Buildfarm's queue, behind what is there.
+- Calls for an action that is running already take no slot: Buildfarm runs it once for all of them.
+- Held calls wake executors as queued ones do. A new executor gets work once Buildfarm counts it, up to 30 s
+  after it has started.
+- `held_ms` in the history is how long a call was held, 0 if it wasn't, and null without `GROTZ_FAIR`; `queue_ms`
+  doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken` and
+  `grotz_held_calls`.
+- `GROTZ_FAIR_SLOTS` replaces the 24, for machines of another size.
+
+Known limits:
+
+- A slot is free when its call ends. Buildfarm goes on with the actions of a cancelled build, so a tenant that
+  cancels and starts again can have one more share at work for each build it cancelled, until those actions end.
+- When all connections break at once, Bazel asks for the actions that run already, and those calls are never
+  held. Others may have got their slots, so for a while more than the limit is forwarded.
+- A call that breaks off while it is held goes to the back of its tenant's line.
+- A call whose client takes nothing of its answer for 30 seconds is ended, so that it gives its slot back.
+- If a tenant's own calls keep its whole share without working, its other calls wait for them. That goes for all
+  who use the old shared key together.
+- The even share bounds how many actions of a tenant Buildfarm has, not how long they take. Behind actions of an
+  hour each, a tenant's share waits in Buildfarm's queue until one ends or an executor comes.
+- Calls that have just gone above the limit can be missing from the queue's length for up to 30 s, so a second or
+  later executor can wake that much later.
+
 ## Against BuildBuddy
 
 - No CI runner, and results pages only as far as "Build results" says. Without it, leave out the `--bes_*` flags.
@@ -993,6 +1098,7 @@ test/tenants.sh grotz                      # the same; two tenants, each with it
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
 test/results.sh grotz                      # the same; pages of builds, in a local S3 server
+test/r2.sh grotz                           # the same; the second tier, with a bucket in a container
 ```
 
 ## License

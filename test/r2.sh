@@ -1,0 +1,340 @@
+#!/bin/bash
+# The second tier of the cache, in a bucket (#67): a build fills it, and after the machine and its volume are
+# lost the next build reads from it. A bucket that hangs, loses a blob or gives wrong bytes, and the death
+# of each process of the tier, cost time and no build. Needs Docker and bazelisk (as `bazel`).
+#
+#   test/r2.sh IMAGE [amd64|arm64]
+#
+# The bucket is a Versity S3 Gateway (Apache-2.0) over a directory, which checks signatures and hashes. grotz
+# gets to it through a forwarder that can send as slowly as it is told.
+set -euo pipefail
+
+image=$1
+arch=${2:-amd64}
+name=grotz-r2
+bucket=grotz-r2-bucket # the container, its network and its volume
+wire=grotz-r2-wire
+gateway=versity/versitygw:v1.0.20@sha256:c2f9b9289d237b85736214dfbef376b7d092b8540e1456d547aaa35dd03ad0b3
+cd "$(dirname "$0")/project"
+GROTZ_KEY=$(openssl rand -hex 32)
+R2_ACCESS_KEY_ID=test$(openssl rand -hex 8)
+R2_SECRET_ACCESS_KEY=$(openssl rand -hex 32)
+export GROTZ_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+export R2_ENDPOINT=http://$wire:7070 R2_BUCKET=blobs
+tmp=$(mktemp -d)
+log=$tmp/log
+printf 'common --remote_header=x-grotz-key=%s\n' "$GROTZ_KEY" > "$tmp/rc"
+remove_grotz() {
+  docker rm --force "$name" > /dev/null 2>&1 || true
+  docker volume rm --force "$name" > /dev/null 2>&1 || true
+}
+cleanup() {
+  bazel --output_base="$tmp/gates" shutdown > /dev/null 2>&1 || true
+  chmod -R u+w "$tmp" 2> /dev/null || true
+  remove_grotz
+  docker rm --force "$bucket" "$wire" > /dev/null 2>&1 || true
+  docker volume rm --force "$bucket" > /dev/null 2>&1 || true
+  docker network rm "$bucket" > /dev/null 2>&1 || true
+  rm -rf "$tmp" r2
+}
+trap cleanup EXIT
+fail() {
+  tail -40 "$log" >&2 || true
+  docker logs "$name" 2>&1 | grep -E 'WARNING|SEVERE|start: |store: |delegate: ' | cut -c1-300 | tail -40 >&2 || true
+  metrics | grep -vE '^#|_bucket' >&2 || true
+  echo "FAILED: $*" >&2
+  exit 1
+}
+# logged MESSAGE: how often it is in the log.
+logged() { docker logs "$name" 2>&1 | grep -c "$1" || true; }
+# start ARGS...: with an empty volume, and waits until it is ready.
+start() {
+  remove_grotz
+  docker run --detach --name "$name" --privileged --env GROTZ_KEY --volume "$name:/data" \
+    --publish 127.0.0.1:8083:8080 --stop-timeout 120 "$@" "$image" > /dev/null
+  for _ in {1..240}; do
+    if [[ $(logged '^start: ready') -gt 0 ]]; then return; fi
+    sleep 0.5
+  done
+  fail "not ready"
+}
+with_bucket=(--network "$bucket" --env R2_ENDPOINT --env R2_BUCKET --env R2_ACCESS_KEY_ID --env R2_SECRET_ACCESS_KEY)
+remote() {
+  bazel --bazelrc="$tmp/rc" "$1" --config="$arch" --remote_executor=grpc://localhost:8083 "${@:2}" > "$log" 2>&1
+}
+metrics() { curl -fsS --max-time 10 -H "x-grotz-key: $GROTZ_KEY" http://localhost:8083/metrics/store; }
+# metric NAME: its value, a name with its labels.
+metric() { metrics | awk -v name="$1" '$1 == name { print $2 }'; }
+# copied: everything is in the bucket.
+copied() {
+  for _ in {1..240}; do
+    if [[ $(metric grotz_store_upload_queue) == 0 && $(metric grotz_store_breaker_open) == 0 ]]; then return; fi
+    sleep 0.5
+  done
+  fail "$1: the files were not copied"
+}
+# in_bucket COMMAND: sh, where the bucket's directory is /bucket.
+in_bucket() { docker run --rm --volume "$bucket:/bucket" --entrypoint sh "$image" -c "$1"; }
+# files N...: a package of new files, and for each an action that reads it, and takes 2 s.
+files() {
+  rm -rf r2
+  mkdir r2
+  local n
+  for n in "$@"; do
+    head -c $((n * 1000000)) /dev/urandom > "r2/in$n"
+    echo "genrule(name = \"use$n\", srcs = [\"in$n\"], outs = [\"out$n\"], cmd = \"sleep 2 && cat \$< \$< > \$@\", tags = [\"manual\"])"
+  done > r2/BUILD.bazel
+}
+# rate N: what comes from the bucket takes its time, N bytes a second for each connection; 0: all at once.
+rate() { docker exec "$wire" sh -c "echo $1 > /tmp/new && mv /tmp/new /tmp/rate"; }
+# sent: how many bytes came from the bucket.
+sent() { docker exec "$wire" cat /tmp/sent; }
+# only_in_bucket FILE...: puts new files there, as if an earlier build had.
+only_in_bucket() {
+  local sum file
+  rm -rf "$tmp/cas"
+  mkdir "$tmp/cas"
+  while read -r sum file; do
+    cp "${file#\*}" "$tmp/cas/$sum-$(($(wc -c < "${file#\*}")))"
+  done < <(openssl dgst -sha256 -r "$@")
+  tar -C "$tmp/cas" -cf - . | docker run --rm --interactive --volume "$bucket:/bucket" --entrypoint sh "$image" \
+    -c 'tar -C /bucket/blobs/cas --no-same-owner -xf - 2> /dev/null'
+}
+# many N: a package with one action that reads N files of 41 kB, which are only in the bucket.
+many() {
+  rm -rf r2
+  mkdir -p r2/many
+  head -c $(($1 * 41000)) /dev/urandom | split -b 41000 -a 4 - r2/many/
+  only_in_bucket r2/many/*
+  echo 'genrule(name = "many", srcs = glob(["many/*"]), outs = ["sum"], cmd = "cat r2/many/* | cksum > $@", tags = ["manual"])' \
+    > r2/BUILD.bazel
+}
+sha() { openssl dgst -sha256 -r "$1" | cut -c1-64; }
+
+start --env R2_BUCKET # one setting isn't all
+if docker exec "$name" pgrep -f 'proxy (store|delegate)' > /dev/null; then fail "without the settings: a process more"; fi
+if docker exec "$name" test -e /run/buildfarm.yml; then fail "without the settings: other settings for Buildfarm"; fi
+echo "ok: nothing of it without the settings"
+
+docker network create "$bucket" > /dev/null
+in_bucket 'mkdir -p /bucket/blobs'
+# Its root user's key; it reads ROOT_ACCESS_KEY and ROOT_SECRET_KEY.
+ROOT_ACCESS_KEY=$R2_ACCESS_KEY_ID ROOT_SECRET_KEY=$R2_SECRET_ACCESS_KEY docker run --detach --name "$bucket" \
+  --network "$bucket" --volume "$bucket:/bucket" --env ROOT_ACCESS_KEY --env ROOT_SECRET_KEY \
+  "$gateway" --region auto --quiet --keep-alive posix /bucket > /dev/null
+
+docker run --detach --name "$wire" --network "$bucket" --env TO="$bucket" --entrypoint python3 "$image" -c '
+import os, socket, threading, time
+lock, sent = threading.Lock(), 0
+def write(name, n):
+    with open(name + ".new", "w") as f: f.write(str(n))
+    os.rename(name + ".new", name)
+def pump(a, b, down):
+    global sent
+    try:
+        while True:
+            rate = int(open("/tmp/rate").read()) if down else 0
+            data = a.recv(min(65536, rate // 10) if rate else 65536)
+            if not data: break
+            if rate: time.sleep(len(data) / rate)
+            b.sendall(data)
+            if down:
+                with lock:
+                    sent += len(data)
+                    write("/tmp/sent", sent)
+    except OSError: pass
+    for s in a, b:
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def serve(a):
+    try: b = socket.create_connection((os.environ["TO"], 7070))
+    except OSError: return a.close()
+    threading.Thread(target=pump, args=(a, b, False), daemon=True).start()
+    pump(b, a, True)
+write("/tmp/rate", 0); write("/tmp/sent", 0)
+listener = socket.create_server(("", 7070), backlog=1024)
+while True: threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+' > /dev/null
+
+start "${with_bucket[@]}"
+# Only `proxy store` has the key, and only the delegate gets to its socket. `env -i`, because what docker
+# exec starts has the container's environment.
+# shellcheck disable=SC2016 # expanded in the container
+holders=$(docker exec "$name" env -i sh -c 'for p in /proc/[0-9]*; do
+  if tr "\0" "\n" < $p/environ 2> /dev/null | grep -q "^R2_"; then stat -c %U $p; fi; done' | sort -u)
+[[ $holders == store ]] || fail "the bucket's settings are in the environment of: $holders"
+socket() { docker exec "$name" setpriv --reuid "$1" --regid "$1" --clear-groups curl -fsS --max-time 5 --unix-socket /run/grotz-store/socket http://store/metrics > /dev/null 2>&1; }
+socket delegate || fail "the delegate can't reach the store"
+for user in buildfarm action keycheck redis history; do
+  if socket "$user"; then fail "$user can reach the store"; fi
+done
+echo "ok: the key and the socket are kept apart"
+
+files 1 2 9
+remote clean
+remote test //... || fail "the first build"
+remote build //r2:use1 //r2:use2 //r2:use9 || fail "the first build of files"
+copied "the first build"
+[[ $(metric 'grotz_store_uploads_total{result="ok"}') -gt 20 ]] || fail "hardly anything was copied"
+[[ $(metric 'grotz_store_uploads_total{result="corrupt"}') == 0 ]] || fail "files that change while they are copied"
+for n in 1 2 9; do
+  in_bucket "test -s /bucket/blobs/cas/$(sha "r2/in$n")-$((n * 1000000))" || fail "in$n isn't in the bucket"
+done
+echo "ok: a build fills the bucket"
+
+docker kill "$name" > /dev/null
+# Before the next build asks, one blob is lost, and one has changed.
+in_bucket "rm /bucket/blobs/cas/$(sha r2/in1)-1000000 &&
+  printf x | dd of=/bucket/blobs/cas/$(sha r2/in2)-2000000 bs=1 seek=1999999 conv=notrunc 2> /dev/null"
+start "${with_bucket[@]}"
+remote clean
+remote test //... || fail "a build after the loss of the volume"
+remote build //r2:use1 //r2:use2 //r2:use9 || fail "a build of files after the loss of the volume"
+[[ $(metric 'grotz_store_reads_total{result="hit"}') -gt 10 ]] || fail "hardly anything came from the bucket"
+[[ $(metric 'grotz_store_reads_total{result="corrupt"}') -ge 1 ]] || fail "the changed blob wasn't noticed"
+copied "after the loss of the volume"
+for n in 1 2; do
+  [[ $(in_bucket "sha256sum < /bucket/blobs/cas/$(sha "r2/in$n")-$((n * 1000000)) | cut -c1-64") == $(sha "r2/in$n") ]] ||
+    fail "in$n wasn't copied again"
+done
+echo "ok: the next build reads from it, and a lost and a changed blob are uploaded again"
+
+reads() { metric "grotz_store_reads_total{result=\"$1\"}"; }
+# during WHAT FUNCTION: a build of new files, one of them, of 80 MB, only in the bucket, and FUNCTION while
+# the store reads that one at up to 20 MB a second.
+during() {
+  files 1 2 3 4 5 6 7 8 80
+  local start building status=0 before read='' sum
+  sum=$(sha r2/in80)
+  only_in_bucket r2/in80
+  rate 20000000
+  start=$SECONDS
+  before=$(sent)
+  remote build --jobs=4 //r2:use{80,1,2,3,4,5,6,7,8} &
+  building=$!
+  for _ in {1..100}; do
+    if [[ $(($(sent) - before)) -gt 4000000 ]]; then
+      read=yes
+      break
+    fi
+    sleep 0.1
+  done
+  [[ -n $read ]] || fail "$1: nothing was read from the bucket"
+  [[ -z $(docker exec "$name" find /data/worker/cache -name "$sum" -size 80000000c) ]] ||
+    fail "$1: the file had arrived before"
+  "$2"
+  wait $building || status=$?
+  [[ $status == 0 ]] || fail "$1: the build failed"
+  [[ $((SECONDS - start)) -lt 60 ]] || fail "$1: the build took $((SECONDS - start)) s"
+  [[ $(logged 'Removed worker') == 0 ]] || fail "$1: the server dropped the worker"
+  echo "ok: $1, $((SECONDS - start)) s"
+}
+hits=$(reads hit) errors=$(reads error)
+during "the bucket is as fast as it should be" true
+[[ $(reads hit) -gt $hits && $(reads error) == "$errors" ]] || fail "a good read didn't come to its end"
+
+# Each of these reads takes 7 s, in which no byte is late. All of them would take minutes.
+many 3000
+rate 6000
+began=$SECONDS
+remote build //r2:many || fail "many small inputs trickle: the build failed"
+took=$((SECONDS - began))
+[[ $took -lt 45 ]] || fail "many small inputs trickle: the build took $took s"
+[[ $(metric grotz_store_breaker_opens_total) == 1 ]] || fail "many small inputs trickle: the bucket was still asked"
+echo "ok: many small inputs trickle, $took s"
+rate 0
+copied "after many small inputs trickled"
+
+pause() { docker pause "$bucket" > /dev/null; }
+during "the bucket hangs" pause
+for _ in {1..120}; do # the copies of what was built hang too, 16 s each time
+  if [[ $(metric grotz_store_breaker_opens_total) -gt 0 ]]; then break; fi
+  sleep 0.5
+done
+[[ $(metric grotz_store_breaker_opens_total) -gt 0 ]] || fail "the breaker never opened"
+[[ $(reads error) -gt $errors ]] || fail "the read that hung wasn't counted"
+docker unpause "$bucket" > /dev/null
+rate 0
+copied "after the bucket hung"
+
+errors=$(reads error)
+trickle() { rate 1200000; } # 80 MB in the worker's minute for all inputs: not possible
+during "the bucket is too slow for a large file" trickle
+[[ $(reads error) -gt $errors ]] || fail "the slow read wasn't counted"
+rate 0
+copied "after the bucket was slow"
+
+kill_delegate() {
+  for _ in {1..10}; do
+    docker exec "$name" pkill -KILL -U delegate || true
+    sleep 0.4
+  done
+}
+during "the delegate dies again and again" kill_delegate
+kill_store() { docker exec "$name" pkill -KILL -U store; }
+during "the store dies" kill_store
+[[ $(metric grotz_store_up) == 0 ]] || fail "the store is still there"
+rate 0
+
+docker restart -t 120 "$name" > /dev/null
+for _ in {1..240}; do
+  if [[ $(logged '^start: ready') == 2 ]]; then break; fi
+  sleep 0.5
+done
+for _ in {1..120}; do # the scan, 30 s after the start
+  if [[ $(metric grotz_store_scans_total) -gt 0 ]]; then break; fi
+  sleep 0.5
+done
+copied "after a restart"
+for n in {1..8}; do
+  in_bucket "test -s /bucket/blobs/cas/$(sha "r2/in$n")-$((n * 1000000))" || fail "in$n was dropped and not found again"
+done
+echo "ok: the next start copies what the last one didn't"
+
+# The bucket loses a blob after the build was told that it is there, and before the worker reads it. As in
+# evicted.sh: one core, and gate actions that keep the worker from taking the action that needs the blob.
+start "${with_bucket[@]}" --cpuset-cpus=0
+gates=16
+for ((i = 0; i < gates; i++)); do
+  echo "genrule(name = \"gate$i\", outs = [\"gate$i.txt\"], cmd = \"until [ -e /opt/r2-gate ]; do sleep 0.2; done; echo $i $RANDOM > \$@\", tags = [\"manual\"])"
+done >> r2/BUILD.bazel
+targets=()
+for ((i = 0; i < gates; i++)); do targets+=("//r2:gate$i"); done
+# queued TARGET: how many of its actions wait in Buildfarm's queue.
+queued() {
+  # shellcheck disable=SC2016 # expanded in the container
+  docker exec "$name" sh -c 'valkey-cli -h 127.0.0.1 lrange "{}cpu" 0 -1 |
+    while read -r entry; do echo "$entry" | base64 -d; echo; done' | grep -ac "$1" || true
+}
+waits() {
+  for _ in {1..240}; do
+    if [[ $(queued "$1") -gt 0 ]]; then return; fi
+    sleep 0.5
+  done
+  fail "$1 didn't wait in the queue"
+}
+bazel --output_base="$tmp/gates" --bazelrc="$tmp/rc" build --config="$arch" --remote_executor=grpc://localhost:8083 \
+  --jobs="$gates" "${targets[@]}" > "$tmp/gates.log" 2>&1 &
+gating=$!
+waits //r2:gate
+remote clean
+remote build //r2:use3 &
+building=$!
+waits //r2:use3
+in3=$(sha r2/in3)
+if [[ -n $(docker exec "$name" find /data/worker/cache -name "$in3*") ]]; then
+  fail "the blob was uploaded, so the bucket promised nothing"
+fi
+in_bucket "rm /bucket/blobs/cas/$in3-3000000"
+docker exec "$name" touch /opt/r2-gate
+status=0
+wait $building || status=$?
+wait $gating || true
+[[ $(logged "error downloading $in3") -gt 0 ]] || fail "the worker never missed the blob"
+[[ $status == 0 ]] || fail "the action that lost a promised blob failed"
+echo "ok: a promised blob is lost before its action reads it"
+copied "after that"
+docker stop -t 120 "$name" > /dev/null
+[[ $(docker inspect --format '{{.State.ExitCode}}' "$name") == 0 ]] || fail "it didn't stop in time"
+[[ $(logged 'store: stopped') -gt 0 ]] || fail "the store didn't end in order"
+echo "PASSED"

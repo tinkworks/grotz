@@ -18,15 +18,12 @@ BlueGreen.tla	BlueGreen.crash.cfg	invariant EveryFileFollows	known limit: files 
 TenantKeys.tla	TenantKeys.cfg	pass	the tool, one command at a time on two machines
 TenantKeys.tla	TenantKeys.overlap.cfg	pass	the tool, two commands at a time: somebody is told
 TenantKeys.tla	TenantKeys.one.cfg	pass	one machine is never told that another changed tenants
-TenantKeys.tla	TenantKeys.removed-fixed.cfg	pass	with the proposed rule "setagain"
-TenantKeys.tla	TenantKeys.removed.cfg	invariant RemovedStaysRemoved	known flaw: "is revoked already", and an earlier `add` is finished later
-TenantKeys.tla	TenantKeys.overlap-lag.cfg	invariant SomebodyKnows	known limit: `add` trusts an old list, with the proposed rules too
-TenantKeys.tla	TenantKeys.lag-fixed.cfg	pass	Fly's list is behind, with the two proposed rules
-TenantKeys.tla	TenantKeys.lag-fixed-one.cfg	pass	the same on one machine
-TenantKeys.tla	TenantKeys.lag-marker.cfg	invariant OwnMarkers	known flaw: a marker is dropped while Fly's list is behind (#108, 1)
-TenantKeys.tla	TenantKeys.lag-revoked.cfg	invariant DeadStaysDead	known flaw: "is revoked already", while Fly's list is behind
+TenantKeys.tla	TenantKeys.lag-unsaid.cfg	invariant SomebodyKnows	known limit: `add` trusts an old list, and nobody is told
+TenantKeys.tla	TenantKeys.lag.cfg	pass	what holds though Fly's list is behind
+TenantKeys.tla	TenantKeys.lag-one.cfg	pass	the same on one machine
+TenantKeys.tla	TenantKeys.lag-gone.cfg	invariant NotBlamed	known flaw: another machine is blamed for a marker that is gone (#108, 10)
 TenantKeys.tla	TenantKeys.lag-key.cfg	invariant KeyKept	known limit: `add` reports a key while Fly's list is behind
-TenantKeys.tla	TenantKeys.halfway.cfg	invariant EveryKeyKept	known limit: a change that stopped on one machine is finished later
+TenantKeys.tla	TenantKeys.merged-halfway.cfg	invariant EveryKeyKept	known limit: a stopped change in a merged file is finished unnamed
 TenantKeys.tla	TenantKeys.undone.cfg	invariant DeadStaysDead	known limit: two commands at a time
 TenantKeys.tla	TenantKeys.undone-key.cfg	invariant KeyKept	known limit: two commands at a time
 TenantKeys.tla	TenantKeys.no-needfile.cfg	invariant DeadStaysDead	a lost list is begun anew
@@ -39,7 +36,10 @@ TenantKeys.tla	TenantKeys.no-nextfirst.cfg	invariant OwnMarkers	the file learns 
 TenantKeys.tla	TenantKeys.no-after.cfg	invariant SomebodyKnows	no look at the app after the change
 TenantKeys.tla	TenantKeys.no-revokedwins.cfg	invariant DeadStaysDead	a merge keeps who is live in either file
 TenantKeys.tla	TenantKeys.no-highergen.cfg	invariant DeadStaysDead	a merge keeps the lower generation
-TenantKeys.tla	TenantKeys.no-mergednext.cfg	invariant DeadStaysDead	a merged file counts as finished
+TenantKeys.tla	TenantKeys.no-mergednext.cfg	invariant KeyKept	a merged file counts as finished
+TenantKeys.tla	TenantKeys.no-keepnext.cfg	invariant OwnMarkers	a marker is dropped while Fly's list is behind
+TenantKeys.tla	TenantKeys.no-setagain.cfg	invariant RemovedStaysRemoved	"is revoked already", and an earlier `add` is finished later
+TenantKeys.tla	TenantKeys.no-named.cfg	invariant KeyKept	a command ends another tenant's key and doesn't say so
 TenantKeys.tla	TenantKeys.unmanaged.cfg	invariant DeadStaysDead	a machine that the secret's change passes over
 R2Tier.tla	R2Tier.cfg	pass	every rule holds
 R2Tier.tla	R2Tier.liveness.cfg	pass	a build ends, whatever the bucket does
@@ -53,6 +53,8 @@ R2Tier.tla	R2Tier.forgets.cfg	property Finishes	a blob that can't be read is ask
 R2Tier.tla	R2Tier.breaker.cfg	property Finishes	a read that the open breaker ended is not remembered
 FairSlots.tla	FairSlots.cfg	pass	every rule holds
 FairSlots.tla	FairSlots.liveness.cfg	pass	one slot for each machine
+FairSlots.tla	FairSlots.stuck.cfg	pass	slots that never come free don't keep a tenant from its share
+FairSlots.tla	FairSlots.noshare.cfg	property ShareServed	without the even share above the cap
 FairSlots.tla	FairSlots.arrival.cfg	property TakeTurns	the rule before: a tie goes to the call that came first
 FairSlots.tla	FairSlots.fifo.cfg	property FewestFirst	first in, first out
 FairSlots.tla	FairSlots.tie.cfg	property EveryCallServed	a tie always goes to the same tenant
@@ -62,4 +64,4 @@ FairSlots.tla	FairSlots.nowake.cfg	property HeldWakes	the scaler doesn't count h
 FairSlots.tla	FairSlots.overcap.cfg	property CapKept	one slot too many with two machines
 FairSlots.tla	FairSlots.resume.cfg	property CapAlways	known limit: WaitExecution goes above the cap
 FairSlots.tla	FairSlots.twice.cfg	invariant OneSlotPerAction	known limit: one action takes two slots
-FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop
+FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop hold up their own tenant
