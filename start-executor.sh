@@ -122,6 +122,8 @@ stop() {
   trap '' TERM INT
   local signal=KILL limit=$((SECONDS + 100))
   if (: < /dev/tcp/127.0.0.1/9090) 2> /dev/null; then signal=TERM; fi
+  # After a TERM it still runs, and must not tell the main machine that this one stays.
+  kill -KILL "$awake" 2> /dev/null || true
   kill -"$signal" "$worker" 2> /dev/null || true
   while kill -0 "$worker" 2> /dev/null && ((SECONDS < limit)); do sleep 0.2; done
   if kill -0 "$worker" 2> /dev/null; then
