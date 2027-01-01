@@ -13,3 +13,10 @@ build:amd64 --extra_toolchains=@toolchains_buildbuddy//toolchains/cc:ubuntu_gcc_
 build:arm64 --platforms=@toolchains_buildbuddy//platforms:linux_arm64
 build:arm64 --extra_execution_platforms=@toolchains_buildbuddy//platforms:linux_arm64
 build:arm64 --extra_toolchains=@toolchains_buildbuddy//toolchains/cc:ubuntu_gcc_arm64
+
+# For tenants.sh, which adds --config=tenant-one-amd64, for example, to --config=amd64: the platform of a tenant. The
+# last of each flag counts.
+build:tenant-one-amd64 --platforms=//:one_linux_x86_64 --extra_execution_platforms=//:one_linux_x86_64
+build:tenant-two-amd64 --platforms=//:two_linux_x86_64 --extra_execution_platforms=//:two_linux_x86_64
+build:tenant-one-arm64 --platforms=//:one_linux_arm64 --extra_execution_platforms=//:one_linux_arm64
+build:tenant-two-arm64 --platforms=//:two_linux_arm64 --extra_execution_platforms=//:two_linux_arm64
