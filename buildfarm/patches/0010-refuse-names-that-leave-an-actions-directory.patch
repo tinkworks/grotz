@@ -1,0 +1,1733 @@
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index 020f3a0dbfb1b11a7b3440ffe89c87d6c72784cd..175b1757326d3c50a593c6941910ea5bc9bfe0ae 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -59,6 +59,7 @@ import build.buildfarm.common.DigestUtil.HashFunction;
+ import build.buildfarm.common.EmptyInputStreamFactory;
+ import build.buildfarm.common.EntryLimitException;
+ import build.buildfarm.common.FailoverInputStreamFactory;
++import build.buildfarm.common.InputNames;
+ import build.buildfarm.common.InputStreamFactory;
+ import build.buildfarm.common.Time;
+ import build.buildfarm.common.Write;
+@@ -91,6 +92,7 @@ import com.google.common.util.concurrent.SettableFuture;
+ import com.google.common.util.concurrent.UncheckedExecutionException;
+ import com.google.gson.Gson;
+ import com.google.protobuf.ByteString;
++import com.google.rpc.PreconditionFailure;
+ import io.grpc.Context;
+ import io.grpc.Deadline;
+ import io.grpc.StatusException;
+@@ -180,7 +182,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   private final ExecutorService expireService;
+   private LRUDB db;
+   private FileStoreMover fileStoreMover;
+-  private volatile Deadline saveLRUAfter = Deadline.after(10, MINUTES);
+   private final Path lru;
+   // How long a write waits for an entry to be released when the cache is full and every entry is
+   // referenced. Negative waits without a limit.
+@@ -454,6 +455,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return false;
+   }
+ 
++  /**
++   * Only when the cache stops: a list from before that could name files that were deleted since,
++   * and the next start believes it. If this fails there is none, because the start deleted the last
++   * one.
++   */
+   private void saveLRU() {
+     List<SizeEntry> list = lruSizeEntryList();
+     try {
+@@ -465,30 +471,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     }
+   }
+ 
+-  /** Not reentrant, not thread safe */
+-  private void maybeSaveLRU() {
+-    if (saveLRUAfter == null || !saveLRUAfter.isExpired()) {
+-      return;
+-    }
+-    saveLRUAfter = null;
+-    expireService.execute(
+-        () -> {
+-          try {
+-            saveLRU();
+-          } finally {
+-            saveLRUAfter = Deadline.after(10, MINUTES);
+-          }
+-        });
+-  }
+-
+   private void accessed(Iterable<String> keys) {
+     /* could also bucket these */
+     try {
+-      accessRecorder.execute(
+-          () -> {
+-            recordAccess(keys);
+-            maybeSaveLRU();
+-          });
++      accessRecorder.execute(() -> recordAccess(keys));
+     } catch (RejectedExecutionException e) {
+       log.log(Level.SEVERE, format("could not record access for %d keys", Iterables.size(keys)), e);
+     }
+@@ -1360,6 +1346,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     for (Entry current = header.after; current != header; current = checkNotNull(current.after)) {
+       list.add(new SizeEntry(current.key, current.size));
+     }
++    // What is in use is not in that order, and is part of the cache as much: a start verifies what
++    // this doesn't list.
++    for (Entry entry : storage.values()) {
++      if (entry.referenceCount > 0) {
++        list.add(new SizeEntry(entry.key, entry.size));
++      }
++    }
+     return list;
+   }
+ 
+@@ -1397,7 +1390,6 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+             () -> {
+               startRoutine(onStartPut, removeDirectoryService, skipLoad);
+               synchronized (this) {
+-                saveLRUAfter = Deadline.after(10, MINUTES);
+                 checkState(state.setReadOnly(!writable));
+               }
+               return null;
+@@ -1476,7 +1468,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     log.log(Level.INFO, progress.message());
+     for (Path path : files) {
+       try {
+-        if (Files.isDirectory(path)) {
++        if (stat(path, false, fileStore).isDirectory()) {
+           Directories.remove(path, fileStore, removeDirectoryService);
+         } else {
+           Files.delete(path);
+@@ -1530,7 +1522,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+       for (Path file : listDir(branchDir)) {
+         // allow migration for digest-y names
+         String name = file.getFileName().toString();
+-        if (shouldDeleteBranchFile(branchDir, name)) {
++        if (!file.equals(lru) && shouldDeleteBranchFile(branchDir, name)) {
+           deleteFilesBuilder.add(file);
+         }
+       }
+@@ -1551,31 +1543,35 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           progress.complete();
+         }
+       }
+-      // prevent the lru db from being processed -> removed in the purge below
+-      files.remove(lru);
+     } catch (NoSuchFileException e) {
+       // ignore - LRU file doesn't exist, will scan all files
+     } catch (Exception e) {
+       // Handle corrupted LRU file - delete it and fall back to full scan
+       log.log(
+           Level.WARNING,
+-          "LRU file is corrupted and cannot be parsed. Deleting corrupted LRU file and falling back"
+-              + " to full cache scan.",
++          "LRU file is corrupted and cannot be parsed. Falling back to full cache scan.",
+           e);
+-      try {
+-        Files.deleteIfExists(lru);
+-        log.log(Level.INFO, "Deleted corrupted LRU file: " + lru);
+-      } catch (IOException deleteEx) {
+-        log.log(Level.SEVERE, "Failed to delete corrupted LRU file: " + lru, deleteEx);
+-      }
+       // Continue with full scan - all files will be processed in the loop below
+     }
++    // It was true when the cache stopped, and is no longer once this changes the cache. Only the
++    // next stop writes a new one.
++    files.remove(lru);
++    Files.deleteIfExists(lru);
++    // The list names all that this cache stored before an orderly stop. Anything else has to prove
++    // that it is what its name says. These are few, unless the list is missing.
+     for (Path file : files) {
+       String basename = file.getFileName().toString();
+       pool.execute(
+           () -> {
+             try {
+               FileStatus stat = stat(file, false, fileStore);
++              if (!verifyUnlisted(file, basename, stat)) {
++                log.log(Level.WARNING, "deleting an unlisted file that isn't valid: " + file);
++                synchronized (deleteFilesBuilder) {
++                  deleteFilesBuilder.add(file);
++                }
++                return;
++              }
+               processRootFile(
+                   onStartPut,
+                   file,
+@@ -1596,6 +1592,37 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     return new CacheScanResults(computeDirsBuilder.build(), deleteFilesBuilder.build(), null);
+   }
+ 
++  /** Whether a directory that isn't in the list is verified by computeDirectories. */
++  protected boolean verifiesDirectories() {
++    return false;
++  }
++
++  private boolean verifyUnlisted(Path file, String basename, FileStatus stat) {
++    if (basename.endsWith("_dir")) {
++      return verifiesDirectories();
++    }
++    if (!stat.isFile() || stat.isSpecialFile()) {
++      return false;
++    }
++    FileEntryKey fileEntryKey = parseFileEntryKey(basename, stat.getSize());
++    if (fileEntryKey == null) {
++      return false;
++    }
++    Digest digest = fileEntryKey.digest();
++    try {
++      if (!new DigestUtil(HashFunction.get(digest.getDigestFunction()))
++          .compute(file)
++          .equals(digest)) {
++        return false;
++      }
++      setReadOnlyPerms(file, fileEntryKey.isExecutable(), fileStore);
++      return true;
++    } catch (IOException e) {
++      log.log(Level.WARNING, "can't verify " + file, e);
++      return false;
++    }
++  }
++
+   @SuppressWarnings("SynchronizationOnLocalVariableOrMethodParameter")
+   private void processRootFile(
+       Consumer<Digest> onStartPut,
+@@ -2250,7 +2277,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     }
+   }
+ 
+-  private Directory getDirectoryFromDigest(
++  /**
++   * The directory of a digest, which every later action with the same digest shares. So it must be
++   * what the digest says, and its names must stay in it.
++   */
++  protected static Directory getDirectoryFromDigest(
+       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+       Path path,
+       Digest digest)
+@@ -2265,6 +2296,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+       throw new IOException(
+           format("directory not found for %s(%s)", path, DigestUtil.toString(digest)));
+     }
++    DigestUtil digestUtil = new DigestUtil(HashFunction.get(digest.getDigestFunction()));
++    PreconditionFailure.Builder failure = PreconditionFailure.newBuilder();
++    InputNames.checkDirectory("", directory, digest.getDigestFunction(), failure);
++    InputNames.checkUnique("", directory, failure);
++    if (failure.getViolationsCount() != 0 || !digestUtil.compute(directory).equals(digest)) {
++      throw new IOException(format("invalid directory %s", DigestUtil.toString(digest)));
++    }
+     return directory;
+   }
+ 
+diff --git a/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java b/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java
+index 36d1723509b20cb2d5c116bf437410c6171f6242..ed091201b6bca0f64e57bdf9d2f500c37b63673e 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java
++++ b/src/main/java/build/buildfarm/cas/cfc/LegacyDirectoryCFC.java
+@@ -232,6 +232,11 @@ public class LegacyDirectoryCFC extends CASFileCache {
+         && super.shouldDeleteBranchFile(branchDir, name);
+   }
+ 
++  @Override
++  protected boolean verifiesDirectories() {
++    return true;
++  }
++
+   @SuppressWarnings("ConstantConditions")
+   @Override
+   protected List<Path> computeDirectories(CacheScanResults cacheScanResults)
+@@ -472,6 +477,13 @@ public class LegacyDirectoryCFC extends CASFileCache {
+       Digest digest,
+       Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
+       ExecutorService service) {
++    // The path goes by hash alone, so a wrong digest must not get as far as replacing what is
++    // there.
++    try {
++      getDirectoryFromDigest(directoriesIndex, getDirectoryPath(digest), digest);
++    } catch (IOException e) {
++      return immediateFailedFuture(e);
++    }
+     // Claim lock.
+     // Claim the directory path so no other threads try to create/delete it.
+     Path path = getDirectoryPath(digest);
+diff --git a/src/main/java/build/buildfarm/common/InputNames.java b/src/main/java/build/buildfarm/common/InputNames.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dc12db23c24af49f8086adb33873bb2b2177809
+--- /dev/null
++++ b/src/main/java/build/buildfarm/common/InputNames.java
+@@ -0,0 +1,194 @@
++// Copyright 2026 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.common;
++
++import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
++
++import build.bazel.remote.execution.v2.Command;
++import build.bazel.remote.execution.v2.Command.EnvironmentVariable;
++import build.bazel.remote.execution.v2.Digest;
++import build.bazel.remote.execution.v2.DigestFunction;
++import build.bazel.remote.execution.v2.Directory;
++import build.bazel.remote.execution.v2.DirectoryNode;
++import build.bazel.remote.execution.v2.FileNode;
++import build.bazel.remote.execution.v2.SymlinkNode;
++import com.google.common.base.CharMatcher;
++import com.google.rpc.PreconditionFailure;
++import java.util.HashSet;
++import java.util.Set;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * What the names, paths and digests of an action must look like: as the Remote Execution API has
++ * them, where a name is one segment of a path, and a path is relative and normalized. The server
++ * checks them to answer early and the worker to be sure.
++ */
++public final class InputNames {
++  private static final CharMatcher HEX =
++      CharMatcher.inRange('0', '9').or(CharMatcher.inRange('a', 'f'));
++
++  private InputNames() {}
++
++  /** Why this can't be the name of a file in a directory, or null. */
++  public static @Nullable String nameProblem(String name) {
++    if (name.isEmpty()) {
++      return "a name is empty";
++    }
++    if (name.equals(".") || name.equals("..")) {
++      return "a name is `.` or `..`";
++    }
++    if (name.indexOf('/') != -1) {
++      return "a name contains a `/`";
++    }
++    if (name.indexOf('\0') != -1) {
++      return "a name contains a NUL";
++    }
++    return null;
++  }
++
++  /** Why this is not a relative and normalized path, or null. */
++  public static @Nullable String pathProblem(String path) {
++    if (path.startsWith("/")) {
++      return "a path is absolute";
++    }
++    for (String name : path.split("/", -1)) {
++      String problem = nameProblem(name);
++      if (problem != null) {
++        return "a path is not normalized: " + problem;
++      }
++    }
++    return null;
++  }
++
++  /**
++   * Why this can't be the digest of a file or directory, or null. Hashes name files in the cache.
++   * Only the empty blob has no bytes: another hash with that size would name contents it doesn't
++   * have.
++   */
++  public static @Nullable String digestProblem(Digest digest, DigestFunction.Value digestFunction) {
++    String hash = digest.getHash();
++    build.buildfarm.v1test.Digest empty =
++        DigestUtil.empty.get(DigestUtil.inferDigestFunction(digestFunction, hash));
++    if (empty == null || hash.length() != empty.getHash().length() || !HEX.matchesAllOf(hash)) {
++      return "a digest has an invalid hash";
++    }
++    long size = digest.getSizeBytes();
++    if (size < 0 || (size == 0) != hash.equals(empty.getHash())) {
++      return "a digest has a size that its hash can't have";
++    }
++    return null;
++  }
++
++  private static void report(
++      @Nullable String problem, String subject, PreconditionFailure.Builder preconditionFailure) {
++    if (problem != null) {
++      preconditionFailure
++          .addViolationsBuilder()
++          .setType(VIOLATION_TYPE_INVALID)
++          .setSubject(subject)
++          .setDescription(problem);
++    }
++  }
++
++  /** Reports the entries of an input directory that no worker may create. */
++  public static void checkDirectory(
++      String path,
++      Directory directory,
++      DigestFunction.Value digestFunction,
++      PreconditionFailure.Builder preconditionFailure) {
++    String prefix = "/" + path + ": ";
++    for (FileNode file : directory.getFilesList()) {
++      String subject = prefix + file.getName();
++      report(nameProblem(file.getName()), subject, preconditionFailure);
++      report(digestProblem(file.getDigest(), digestFunction), subject, preconditionFailure);
++    }
++    for (SymlinkNode symlink : directory.getSymlinksList()) {
++      String subject = prefix + symlink.getName();
++      report(nameProblem(symlink.getName()), subject, preconditionFailure);
++      String target = symlink.getTarget();
++      if (target.isEmpty() || target.indexOf('\0') != -1) {
++        report("a symlink target is empty or contains a NUL", subject, preconditionFailure);
++      }
++    }
++    for (DirectoryNode child : directory.getDirectoriesList()) {
++      String subject = prefix + child.getName();
++      report(nameProblem(child.getName()), subject, preconditionFailure);
++      report(digestProblem(child.getDigest(), digestFunction), subject, preconditionFailure);
++    }
++  }
++
++  /** Reports names that an input directory has more than once, of whatever kind. */
++  public static void checkUnique(
++      String path, Directory directory, PreconditionFailure.Builder preconditionFailure) {
++    Set<String> names = new HashSet<>();
++    directory
++        .getFilesList()
++        .forEach(node -> unique(names, path, node.getName(), preconditionFailure));
++    directory
++        .getSymlinksList()
++        .forEach(node -> unique(names, path, node.getName(), preconditionFailure));
++    directory
++        .getDirectoriesList()
++        .forEach(node -> unique(names, path, node.getName(), preconditionFailure));
++  }
++
++  private static void unique(
++      Set<String> names,
++      String path,
++      String name,
++      PreconditionFailure.Builder preconditionFailure) {
++    if (!names.add(name)) {
++      report("a name is there twice", "/" + path + ": " + name, preconditionFailure);
++    }
++  }
++
++  /**
++   * Reports the paths of a command that could leave the action's directory, and the environment
++   * variables that no process can have.
++   */
++  public static void checkCommand(
++      Command command, PreconditionFailure.Builder preconditionFailure) {
++    String workingDirectory = command.getWorkingDirectory();
++    if (!workingDirectory.isEmpty()) {
++      report(
++          pathProblem(workingDirectory),
++          "working directory: " + workingDirectory,
++          preconditionFailure);
++    }
++    for (String path : command.getOutputPathsList()) {
++      report(pathProblem(path), "output path: " + path, preconditionFailure);
++    }
++    for (String path : command.getOutputFilesList()) {
++      report(pathProblem(path), "output file: " + path, preconditionFailure);
++    }
++    for (String path : command.getOutputDirectoriesList()) {
++      // the empty path is the whole working directory
++      if (!path.isEmpty()) {
++        report(pathProblem(path), "output directory: " + path, preconditionFailure);
++      }
++    }
++    for (EnvironmentVariable variable : command.getEnvironmentVariablesList()) {
++      String name = variable.getName();
++      String subject = "environment variable: " + name;
++      if (name.indexOf('=') != -1 || name.indexOf('\0') != -1) {
++        report(
++            "an environment variable's name contains a `=` or a NUL", subject, preconditionFailure);
++      }
++      if (variable.getValue().indexOf('\0') != -1) {
++        report("an environment variable's value contains a NUL", subject, preconditionFailure);
++      }
++    }
++  }
++}
+diff --git a/src/main/java/build/buildfarm/instance/server/NodeInstance.java b/src/main/java/build/buildfarm/instance/server/NodeInstance.java
+index cb1493a688fde3ed2bb6e7c32bab4493077b65f7..861ff8781fbdebb619ba2fccdb76ded69858e048 100644
+--- a/src/main/java/build/buildfarm/instance/server/NodeInstance.java
++++ b/src/main/java/build/buildfarm/instance/server/NodeInstance.java
+@@ -73,6 +73,7 @@ import build.buildfarm.common.CasIndexResults;
+ import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.common.DigestUtil.ActionKey;
+ import build.buildfarm.common.DigestUtil.HashFunction;
++import build.buildfarm.common.InputNames;
+ import build.buildfarm.common.EntryLimitException;
+ import build.buildfarm.common.ProxyDirectoriesIndex;
+ import build.buildfarm.common.Size;
+@@ -97,7 +98,6 @@ import build.buildfarm.v1test.QueuedOperationMetadata;
+ import build.buildfarm.v1test.Tree;
+ import build.buildfarm.v1test.WorkerProfileMessage;
+ import com.google.common.annotations.VisibleForTesting;
+-import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Iterables;
+@@ -219,11 +219,6 @@ public abstract class NodeInstance extends InstanceBase {
+ 
+   public static final String INVALID_PLATFORM = "The `Platform` of the `Command` was invalid.";
+ 
+-  private static final String INVALID_FILE_NAME =
+-      "One of the input `PathNode`s has an invalid name, such as a name containing a `/` character"
+-          + " or another character which cannot be used in a file's name on the filesystem of the"
+-          + " worker.";
+-
+   private static final String OUTPUT_FILE_DIRECTORY_COLLISION =
+       "An output file has the same path as an output directory";
+ 
+@@ -984,12 +979,6 @@ public abstract class NodeInstance extends InstanceBase {
+     }
+   }
+ 
+-  @SuppressWarnings("SameReturnValue")
+-  private static boolean isValidFilename() {
+-    // for now, assume all filenames are valid
+-    return true;
+-  }
+-
+   @VisibleForTesting
+   public static void validateActionInputDirectory(
+       DigestFunction.Value digestFunction,
+@@ -1003,6 +992,7 @@ public abstract class NodeInstance extends InstanceBase {
+       Consumer<String> onInputDirectory,
+       Consumer<build.bazel.remote.execution.v2.Digest> onInputDigest,
+       PreconditionFailure.Builder preconditionFailure) {
++    InputNames.checkDirectory(directoryPath, directory, digestFunction, preconditionFailure);
+     Set<String> entryNames = new HashSet<>();
+ 
+     String lastFileName = "";
+@@ -1021,9 +1011,6 @@ public abstract class NodeInstance extends InstanceBase {
+             .setSubject("/" + directoryPath + ": " + lastFileName + " > " + fileName)
+             .setDescription(DIRECTORY_NOT_SORTED);
+       }
+-      // FIXME serverside validity check? regex?
+-      Preconditions.checkState(isValidFilename(), INVALID_FILE_NAME);
+-
+       lastFileName = fileName;
+       entryNames.add(fileName);
+ 
+@@ -1048,22 +1035,13 @@ public abstract class NodeInstance extends InstanceBase {
+             .setDescription(DIRECTORY_NOT_SORTED);
+       }
+       String symlinkTarget = symlinkNode.getTarget();
+-      if (!allowSymlinkTargetAbsolute && symlinkTarget.charAt(0) == '/') {
++      if (!allowSymlinkTargetAbsolute && symlinkTarget.startsWith("/")) {
+         preconditionFailure
+             .addViolationsBuilder()
+             .setType(VIOLATION_TYPE_INVALID)
+             .setSubject("/" + directoryPath + ": " + symlinkName + " -> " + symlinkTarget)
+             .setDescription(SYMLINK_TARGET_ABSOLUTE);
+       }
+-      /* FIXME serverside validity check? regex?
+-      Preconditions.checkState(
+-          isValidFilename(symlinkName),
+-          INVALID_FILE_NAME);
+-      Preconditions.checkState(
+-          isValidFilename(symlinkNode.getTarget()),
+-          INVALID_FILE_NAME);
+-      // FIXME verify that any relative pathing for the target is within the input root
+-      */
+       lastSymlinkName = symlinkName;
+       entryNames.add(symlinkName);
+     }
+@@ -1084,11 +1062,6 @@ public abstract class NodeInstance extends InstanceBase {
+             .setSubject("/" + directoryPath + ": " + lastDirectoryName + " > " + directoryName)
+             .setDescription(DIRECTORY_NOT_SORTED);
+       }
+-      /* FIXME serverside validity check? regex?
+-      Preconditions.checkState(
+-          isValidFilename(directoryName),
+-          INVALID_FILE_NAME);
+-      */
+       lastDirectoryName = directoryName;
+       entryNames.add(directoryName);
+ 
+@@ -1389,6 +1362,7 @@ public abstract class NodeInstance extends InstanceBase {
+       PreconditionFailure.Builder preconditionFailure) {
+     // FIXME should input/output collisions (through directories) be another
+     // invalid action?
++    InputNames.checkCommand(command, preconditionFailure);
+     filesUniqueAndSortedPrecondition(command.getOutputFilesList(), preconditionFailure);
+     filesUniqueAndSortedPrecondition(command.getOutputDirectoriesList(), preconditionFailure);
+ 
+@@ -1410,37 +1384,30 @@ public abstract class NodeInstance extends InstanceBase {
+     }
+ 
+     String workingDirectory = command.getWorkingDirectory();
+-    if (!workingDirectory.isEmpty()) {
+-      if (workingDirectory.startsWith("/")) {
+-        preconditionFailure
+-            .addViolationsBuilder()
+-            .setType(VIOLATION_TYPE_INVALID)
+-            .setSubject(INVALID_COMMAND)
+-            .setDescription("working directory is absolute");
+-      } else {
+-        Directory directory = directoriesIndex.get(inputRootDigest);
+-        for (String segment : workingDirectory.split("/")) {
+-          if (segment.equals(".")) {
+-            continue;
+-          }
+-          Directory nextDirectory = directory;
+-          // linear for now
+-          for (DirectoryNode dirNode : directory.getDirectoriesList()) {
+-            if (dirNode.getName().equals(segment)) {
+-              nextDirectory = directoriesIndex.get(dirNode.getDigest());
+-              break;
+-            }
+-          }
+-          if (nextDirectory == directory) {
+-            preconditionFailure
+-                .addViolationsBuilder()
+-                .setType(VIOLATION_TYPE_INVALID)
+-                .setSubject(INVALID_COMMAND)
+-                .setDescription("working directory is not an input directory");
++    // what is wrong with the path itself is reported already
++    if (!workingDirectory.isEmpty() && InputNames.pathProblem(workingDirectory) == null) {
++      Directory directory = directoriesIndex.get(inputRootDigest);
++      for (String segment : workingDirectory.split("/")) {
++        if (segment.equals(".")) {
++          continue;
++        }
++        Directory nextDirectory = directory;
++        // linear for now
++        for (DirectoryNode dirNode : directory.getDirectoriesList()) {
++          if (dirNode.getName().equals(segment)) {
++            nextDirectory = directoriesIndex.get(dirNode.getDigest());
+             break;
+           }
+-          directory = nextDirectory;
+         }
++        if (nextDirectory == directory) {
++          preconditionFailure
++              .addViolationsBuilder()
++              .setType(VIOLATION_TYPE_INVALID)
++              .setSubject(INVALID_COMMAND)
++              .setDescription("working directory is not an input directory");
++          break;
++        }
++        directory = nextDirectory;
+       }
+     }
+   }
+diff --git a/src/main/java/build/buildfarm/worker/CFCExecFileSystem.java b/src/main/java/build/buildfarm/worker/CFCExecFileSystem.java
+index 2688c3c1c88eb7d702d7eb1e2740c2117b931b1f..60ed9bdc3f1907f8a67d849ac6a2d268ff353f8f 100644
+--- a/src/main/java/build/buildfarm/worker/CFCExecFileSystem.java
++++ b/src/main/java/build/buildfarm/worker/CFCExecFileSystem.java
+@@ -250,7 +250,7 @@ public class CFCExecFileSystem implements ExecFileSystem {
+   }
+ 
+   @VisibleForTesting
+-  static OutputDirectory createOutputDirectory(Command command) {
++  static OutputDirectory createOutputDirectory(Command command) throws InvalidActionException {
+     Iterable<String> files;
+     Iterable<String> dirs;
+     if (command.getOutputPathsCount() != 0) {
+diff --git a/src/main/java/build/buildfarm/worker/CFCLinkExecFileSystem.java b/src/main/java/build/buildfarm/worker/CFCLinkExecFileSystem.java
+index e6a8bc11639ac032092b75f6d21dbc9a1f8c153c..a13a25521782ed388588249fb52859e669f313db 100644
+--- a/src/main/java/build/buildfarm/worker/CFCLinkExecFileSystem.java
++++ b/src/main/java/build/buildfarm/worker/CFCLinkExecFileSystem.java
+@@ -266,7 +266,7 @@ public class CFCLinkExecFileSystem extends CFCExecFileSystem {
+   }
+ 
+   @VisibleForTesting
+-  static OutputDirectory createOutputDirectory(Command command) {
++  static OutputDirectory createOutputDirectory(Command command) throws InvalidActionException {
+     Iterable<String> files;
+     Iterable<String> dirs;
+     if (command.getOutputPathsCount() != 0) {
+diff --git a/src/main/java/build/buildfarm/worker/Executor.java b/src/main/java/build/buildfarm/worker/Executor.java
+index 52798fc6dbedea0b2f0fa6648b03206b4eb05cab..4e76764fdfb944726525b1cff679e4f3fd2f8f70 100644
+--- a/src/main/java/build/buildfarm/worker/Executor.java
++++ b/src/main/java/build/buildfarm/worker/Executor.java
+@@ -564,10 +564,17 @@ public class Executor {
+ 
+     Map<String, String> environment = processBuilder.environment();
+     environment.clear();
+-    for (EnvironmentVariable environmentVariable : environmentVariables) {
+-      environment.put(environmentVariable.getName(), environmentVariable.getValue());
++    try {
++      for (EnvironmentVariable environmentVariable : environmentVariables) {
++        environment.put(environmentVariable.getName(), environmentVariable.getValue());
++      }
++      // These come from the action's properties, and are not checked before.
++      environment.putAll(limits.extraEnvironmentVariables);
++    } catch (IllegalArgumentException e) {
++      resultBuilder.setExitCode(INCOMPLETE_EXIT_CODE);
++      resultBuilder.setStderrRaw(ByteString.copyFromUtf8(e.getMessage()));
++      return Code.INVALID_ARGUMENT;
+     }
+-    environment.putAll(limits.extraEnvironmentVariables);
+ 
+     return executeProcess(
+         executionName, execDir, processBuilder, limits, resource, timeout, resultBuilder);
+diff --git a/src/main/java/build/buildfarm/worker/InputFetcher.java b/src/main/java/build/buildfarm/worker/InputFetcher.java
+index 83a04a085060a26235ee4354a5447894539a210a..6c5ed0ba8fcce2f8cf51ef82c0c56808418039ea 100644
+--- a/src/main/java/build/buildfarm/worker/InputFetcher.java
++++ b/src/main/java/build/buildfarm/worker/InputFetcher.java
+@@ -250,6 +250,13 @@ public class InputFetcher implements Runnable {
+       build.buildfarm.v1test.Digest inputRootDigest =
+           DigestUtil.fromDigest(queuedOperation.getAction().getInputRootDigest(), digestFunction);
+ 
++      // Nothing is written before this. Every kind of exec file system comes after it.
++      InputTree.check(
++          queuedOperation.getAction().getInputRootDigest(),
++          queuedOperation.getCommand(),
++          directoriesIndex,
++          digestFunction);
++
+       UserPrincipal owner = null;
+       if (executionContext.claim.get(UserPrincipalLease.RESOURCE_NAME)
+           instanceof UserPrincipalLease ownerLease) {
+@@ -270,6 +277,9 @@ public class InputFetcher implements Runnable {
+         execDirEx.toStatus(status);
+         // The client is only told what is missing, and not where or why.
+         log.log(Level.WARNING, format("error creating exec dir for %s", executionName), e);
++      } else if (e instanceof InvalidActionException invalidActionEx) {
++        invalidActionEx.toStatus(status);
++        log.log(Level.WARNING, format("refused %s: %s", executionName, e.getMessage()));
+       } else {
+         status.setCode(Code.INTERNAL.getNumber());
+         log.log(Level.SEVERE, format("error creating exec dir for %s", executionName), e);
+diff --git a/src/main/java/build/buildfarm/worker/InputTree.java b/src/main/java/build/buildfarm/worker/InputTree.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec4c0c3a5c91b49a697f2fcbba7918e360b256e0
+--- /dev/null
++++ b/src/main/java/build/buildfarm/worker/InputTree.java
+@@ -0,0 +1,83 @@
++// Copyright 2026 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.worker;
++
++import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
++
++import build.bazel.remote.execution.v2.Command;
++import build.bazel.remote.execution.v2.Digest;
++import build.bazel.remote.execution.v2.DigestFunction;
++import build.bazel.remote.execution.v2.Directory;
++import build.bazel.remote.execution.v2.DirectoryNode;
++import build.buildfarm.common.InputNames;
++import com.google.rpc.PreconditionFailure;
++import java.util.ArrayDeque;
++import java.util.Deque;
++import java.util.HashSet;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * Checks all that an action names before the worker makes any of it. The server has done the same,
++ * but what protects a worker's files must not depend on another process.
++ */
++final class InputTree {
++  private record Entry(String path, Digest digest) {}
++
++  private InputTree() {}
++
++  static void check(
++      Digest inputRoot,
++      Command command,
++      Map<Digest, Directory> directoriesIndex,
++      DigestFunction.Value digestFunction)
++      throws InvalidActionException {
++    PreconditionFailure.Builder failure = PreconditionFailure.newBuilder();
++    InputNames.checkCommand(command, failure);
++    // Each directory once, however many paths lead to it.
++    Set<Digest> seen = new HashSet<>();
++    Deque<Entry> remaining = new ArrayDeque<>();
++    remaining.push(new Entry("", inputRoot));
++    while (!remaining.isEmpty() && failure.getViolationsCount() == 0) {
++      Entry entry = remaining.pop();
++      Digest digest = entry.digest();
++      if (digest.getSizeBytes() == 0 || !seen.add(digest)) {
++        continue;
++      }
++      Directory directory = directoriesIndex.get(digest);
++      if (directory == null) {
++        continue; // missing, which is reported when it is needed
++      }
++      // The index goes by hash alone.
++      if (directory.getSerializedSize() != digest.getSizeBytes()) {
++        failure
++            .addViolationsBuilder()
++            .setType(VIOLATION_TYPE_INVALID)
++            .setSubject("/" + entry.path())
++            .setDescription("a digest has a size that its directory doesn't have");
++      }
++      InputNames.checkDirectory(entry.path(), directory, digestFunction, failure);
++      InputNames.checkUnique(entry.path(), directory, failure);
++      for (DirectoryNode child : directory.getDirectoriesList()) {
++        String path =
++            entry.path().isEmpty() ? child.getName() : entry.path() + "/" + child.getName();
++        remaining.push(new Entry(path, child.getDigest()));
++      }
++    }
++    if (failure.getViolationsCount() != 0) {
++      throw new InvalidActionException(failure.build());
++    }
++  }
++}
+diff --git a/src/main/java/build/buildfarm/worker/InvalidActionException.java b/src/main/java/build/buildfarm/worker/InvalidActionException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5138f2d12fb8ce240a583e4a0d352ac45bfe0988
+--- /dev/null
++++ b/src/main/java/build/buildfarm/worker/InvalidActionException.java
+@@ -0,0 +1,51 @@
++// Copyright 2026 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.worker;
++
++import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
++
++import com.google.protobuf.Any;
++import com.google.rpc.Code;
++import com.google.rpc.PreconditionFailure;
++import com.google.rpc.Status;
++import java.io.IOException;
++
++/** An action that no worker may prepare. Trying it again can't help. */
++class InvalidActionException extends IOException {
++  private final PreconditionFailure preconditionFailure;
++
++  InvalidActionException(PreconditionFailure preconditionFailure) {
++    super(preconditionFailure.getViolations(0).getDescription());
++    this.preconditionFailure = preconditionFailure;
++  }
++
++  InvalidActionException(String subject, String description) {
++    this(
++        PreconditionFailure.newBuilder()
++            .addViolations(
++                PreconditionFailure.Violation.newBuilder()
++                    .setType(VIOLATION_TYPE_INVALID)
++                    .setSubject(subject)
++                    .setDescription(description))
++            .build());
++  }
++
++  Status.Builder toStatus(Status.Builder status) {
++    return status
++        .setCode(Code.FAILED_PRECONDITION.getNumber())
++        .setMessage("The action is invalid: " + getMessage())
++        .addDetails(Any.pack(preconditionFailure));
++  }
++}
+diff --git a/src/main/java/build/buildfarm/worker/OutputDirectory.java b/src/main/java/build/buildfarm/worker/OutputDirectory.java
+index 499f642ff93acf0fffaf0bacc6dd085c1b745a20..fcd557018085cbbd35b8f143b58ff6420eedd1a0 100644
+--- a/src/main/java/build/buildfarm/worker/OutputDirectory.java
++++ b/src/main/java/build/buildfarm/worker/OutputDirectory.java
+@@ -14,6 +14,8 @@
+ 
+ package build.buildfarm.worker;
+ 
++import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
++
+ import build.bazel.remote.execution.v2.Command.EnvironmentVariable;
+ import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableList;
+@@ -87,19 +89,23 @@ public class OutputDirectory {
+     }
+   }
+ 
++  // Bazel sends normalized relative paths, and for --test_tmpdir an absolute TEST_TMPDIR. What is
++  // absolute or empty names nothing in the action's directory, so there is nothing to create.
+   private static Iterable<OutputDirectoryEntry> envVarOutputDirectoryEntries(
+       Iterable<EnvironmentVariable> envVars) {
+     ImmutableList.Builder<OutputDirectoryEntry> entries = ImmutableList.builder();
+     for (EnvironmentVariable envVar : envVars) {
+       if (OUTPUT_DIRECTORY_ENV_VARS.contains(envVar.getName())) {
+         String value = envVar.getValue();
+-        if (!value.startsWith("/")) {
++        if (!value.isEmpty() && !value.startsWith("/")) {
+           entries.add(new OutputDirectoryEntry("/" + value + "/", false));
+         }
+       } else if (OUTPUT_FILE_ENV_VARS.contains(envVar.getName())) {
+         String file = envVar.getValue();
+-        entries.add(
+-            new OutputDirectoryEntry("/" + file.substring(0, file.lastIndexOf('/') + 1), false));
++        if (!file.startsWith("/")) {
++          entries.add(
++              new OutputDirectoryEntry("/" + file.substring(0, file.lastIndexOf('/') + 1), false));
++        }
+       }
+     }
+     return entries.build();
+@@ -108,7 +114,8 @@ public class OutputDirectory {
+   public static OutputDirectory parse(
+       Iterable<String> outputFiles,
+       Iterable<String> outputDirs,
+-      Iterable<EnvironmentVariable> envVars) {
++      Iterable<EnvironmentVariable> envVars)
++      throws InvalidActionException {
+     return parseDirectories(
+         Iterables.concat(
+             StreamSupport.stream(outputFiles.spliterator(), false)
+@@ -156,7 +163,8 @@ public class OutputDirectory {
+     }
+   }
+ 
+-  private static OutputDirectory parseDirectories(Iterable<OutputDirectoryEntry> outputDirs) {
++  private static OutputDirectory parseDirectories(Iterable<OutputDirectoryEntry> outputDirs)
++      throws InvalidActionException {
+     Builder builder = new Builder();
+     Stack<Builder> stack = new Stack<>();
+ 
+@@ -186,7 +194,11 @@ public class OutputDirectory {
+       while (prefixedFile.length() > 0) {
+         int separatorIndex = prefixedFile.indexOf('/');
+         if (separatorIndex == 0) {
+-          throw new IllegalArgumentException("double separator in output directory");
++          throw new InvalidActionException(outputDir, "double separator in output directory");
++        }
++        if (currentBuilder.isRecursive) {
++          throw new InvalidActionException(
++              outputDir, "an output directory is inside another output directory");
+         }
+ 
+         String directoryName = prefixedFile.substring(0, separatorIndex);
+@@ -202,15 +214,38 @@ public class OutputDirectory {
+   }
+ 
+   public void stamp(Path root) throws IOException {
++    Files.createDirectories(root);
++    stamp(root.toRealPath(), root);
++  }
++
++  private void stamp(Path realRoot, Path path) throws IOException {
+     if (children == null || children.isEmpty()) {
+-      Files.createDirectories(root);
++      createInside(realRoot, path);
+     } else {
+       for (Map.Entry<String, OutputDirectory> entry : children.entrySet()) {
+-        entry.getValue().stamp(root.resolve(entry.getKey()));
++        // Some of these come from environment variables, which nothing else checks.
++        if (entry.getKey().equals("..") || entry.getKey().indexOf('\0') != -1) {
++          throw new InvalidActionException(
++              entry.getKey(), "an output directory has an invalid name");
++        }
++        entry.getValue().stamp(realRoot, path.resolve(entry.getKey()));
+       }
+     }
+   }
+ 
++  /** The inputs are there already, and a symlink among them must not lead this out of the root. */
++  private static void createInside(Path realRoot, Path path) throws IOException {
++    Path existing = path;
++    while (!Files.exists(existing, NOFOLLOW_LINKS)) {
++      existing = existing.getParent();
++    }
++    if (!Files.exists(existing) || !existing.toRealPath().startsWith(realRoot)) {
++      throw new InvalidActionException(
++          path.getFileName().toString(), "an output directory is below a symlink that leads away");
++    }
++    Files.createDirectories(path);
++  }
++
+   public OutputDirectory getChild(String directoryName) {
+     return children.get(directoryName);
+   }
+diff --git a/src/main/java/build/buildfarm/worker/shard/Worker.java b/src/main/java/build/buildfarm/worker/shard/Worker.java
+index a8bce33c8920ce520ab1ba6e52d75462399d271c..bfedaf209a42cb538b61957d37918ee00db90a84 100644
+--- a/src/main/java/build/buildfarm/worker/shard/Worker.java
++++ b/src/main/java/build/buildfarm/worker/shard/Worker.java
+@@ -229,6 +229,9 @@ public final class Worker extends LoggingMain {
+       log.info(
+           "Graceful Shutdown is not enabled. Worker is shutting down without finishing executions"
+               + " in progress.");
++    } else if (pipeline == null) {
++      // An interrupt ended it before this. What follows must still happen: the cache writes its list.
++      log.info("Graceful Shutdown - the pipeline has ended already.");
+     } else {
+       log.info(
+           "Graceful Shutdown - The current worker will not be registered again and should be"
+diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+index 40df7716edd5b72e726be098ba50d252a5e9b2ee..a82992190237daa08e451ef205099298636dc6b3 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+@@ -85,6 +85,7 @@ import java.nio.charset.StandardCharsets;
+ import java.nio.file.DirectoryStream;
+ import java.nio.file.FileStore;
+ import java.nio.file.Files;
++import java.nio.file.LinkOption;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
+ import java.time.Duration;
+@@ -228,6 +229,64 @@ class CASFileCacheTest {
+     Directories.remove(root, fileStore);
+   }
+ 
++  private Path writeEntry(Digest digest, String content) throws IOException {
++    Path path = fileCache.getPath(digest, CASFileCache.getKey(digest, false));
++    Files.write(path, content.getBytes(StandardCharsets.UTF_8));
++    return path;
++  }
++
++  @Test
++  public void startVerifiesWhatTheListDoesNotName() throws Exception {
++    Digest good = DIGEST_UTIL.compute(ByteString.copyFromUtf8("good"));
++    Digest other = DIGEST_UTIL.compute(ByteString.copyFromUtf8("other"));
++    Digest link = DIGEST_UTIL.compute(ByteString.copyFromUtf8("link"));
++    Path goodPath = writeEntry(good, "good");
++    Path otherPath = writeEntry(other, "wrong");
++    Path directory = Files.createDirectory(fileCache.getDirectoryPath(other));
++    Path linkPath = fileCache.getPath(link, CASFileCache.getKey(link, false));
++    Files.createSymbolicLink(linkPath, goodPath);
++
++    fileCache.start(false).get();
++
++    assertThat(storage.keySet()).containsExactly(CASFileCache.getKey(good, false));
++    assertThat(Files.exists(goodPath)).isTrue();
++    assertThat(Files.exists(otherPath)).isFalse();
++    assertThat(Files.exists(directory)).isFalse();
++    assertThat(Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)).isFalse();
++  }
++
++  @Test
++  public void startUsesAListOnce() throws Exception {
++    Digest digest = DIGEST_UTIL.compute(ByteString.copyFromUtf8("other"));
++    String key = CASFileCache.getKey(digest, false);
++    writeEntry(digest, "wrong");
++    Path list = root.resolve("lru.txt");
++    Files.writeString(list, key + ",5\n");
++
++    fileCache.start(false).get();
++    assertThat(storage.keySet()).containsExactly(key);
++    // A stop that can't write a new one leaves none that is out of date.
++    assertThat(Files.exists(list)).isFalse();
++  }
++
++  @Test
++  public void stopListsWhatIsInUse() throws Exception {
++    fileCache.start(false).get();
++    ByteString idle = ByteString.copyFromUtf8("idle");
++    ByteString used = ByteString.copyFromUtf8("used");
++    fileCache.put(new Blob(idle, DIGEST_UTIL));
++    Digest usedDigest = DIGEST_UTIL.compute(used);
++    blobs.put(usedDigest, used);
++    fileCache.put(usedDigest, /* isExecutable= */ false);
++
++    fileCache.stop();
++
++    assertThat(Files.readAllLines(root.resolve("lru.txt")))
++        .containsExactly(
++            CASFileCache.getKey(DIGEST_UTIL.compute(idle), false) + ",4",
++            CASFileCache.getKey(usedDigest, false) + ",4");
++  }
++
+   @Test
+   public void putCreatesFile() throws IOException, InterruptedException {
+     ByteString blob = ByteString.copyFromUtf8("Hello, World");
+diff --git a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+index 49b1109c55a7425b5520a3e52e2f1dbe112332af..be9b87b0decc46559f855e0e9489985e686acbff 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+@@ -159,6 +159,83 @@ class DirectoryEntryCFCTest {
+     Directories.remove(root, fileStore);
+   }
+ 
++  @Test
++  public void directoryMustBeWhatItsDigestSays() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("content");
++    Digest fileDigest = DIGEST_UTIL.compute(content);
++    blobs.put(fileDigest, content);
++    Directory directory =
++        Directory.newBuilder()
++            .addFiles(
++                FileNode.newBuilder().setName("file").setDigest(DigestUtil.toDigest(fileDigest)))
++            .build();
++    Digest digest = DIGEST_UTIL.compute(directory);
++    ExecutorService synchronous = newDirectExecutorService();
++    try {
++      // The cache knows a directory by its hash, so these would all stand for the right one.
++      for (Digest wrong :
++          ImmutableList.of(
++              digest.toBuilder().setSize(0).build(),
++              digest.toBuilder().setSize(digest.getSize() + 1).build())) {
++        assertThrows(
++            IOException.class,
++            () ->
++                getInterruptiblyOrIOException(
++                    fileCache.putDirectory(
++                        wrong,
++                        ImmutableMap.of(DigestUtil.toDigest(wrong), directory),
++                        synchronous)));
++      }
++      assertThrows(
++          IOException.class,
++          () ->
++              getInterruptiblyOrIOException(
++                  fileCache.putDirectory(
++                      digest,
++                      ImmutableMap.of(DigestUtil.toDigest(digest), Directory.getDefaultInstance()),
++                      synchronous)));
++      assertThat(storage).doesNotContainKey(fileCache.getDirectoryKey(digest));
++
++      Path path =
++          getInterruptiblyOrIOException(
++                  fileCache.putDirectory(
++                      digest, ImmutableMap.of(DigestUtil.toDigest(digest), directory), synchronous))
++              .path();
++      assertThat(Files.readAllBytes(path.resolve("file"))).isEqualTo(content.toByteArray());
++    } finally {
++      synchronous.shutdown();
++    }
++  }
++
++  @Test
++  public void directoryNamesStayInTheDirectory() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("content");
++    Digest fileDigest = DIGEST_UTIL.compute(content);
++    blobs.put(fileDigest, content);
++    ExecutorService synchronous = newDirectExecutorService();
++    try {
++      for (String name : ImmutableList.of("../outside", root.resolve("outside").toString(), "..")) {
++        Directory directory =
++            Directory.newBuilder()
++                .addFiles(
++                    FileNode.newBuilder().setName(name).setDigest(DigestUtil.toDigest(fileDigest)))
++                .build();
++        Digest digest = DIGEST_UTIL.compute(directory);
++        assertThrows(
++            IOException.class,
++            () ->
++                getInterruptiblyOrIOException(
++                    fileCache.putDirectory(
++                        digest,
++                        ImmutableMap.of(DigestUtil.toDigest(digest), directory),
++                        synchronous)));
++      }
++    } finally {
++      synchronous.shutdown();
++    }
++    assertThat(Files.exists(root.resolve("outside"))).isFalse();
++  }
++
+   @Test
+   public void directoryFetchIntoFullCacheIsDischargedAndCanBeRetried() throws Exception {
+     fileCache.setSpaceWaitDeadline(Duration.ZERO);
+@@ -714,6 +791,8 @@ class DirectoryEntryCFCTest {
+       Path dirEntry = fileCache.getPath(dirDigest, dirKey);
+       Files.createDirectories(dirEntry.resolve("subdir"));
+       Files.write(dirEntry.resolve("file.txt"), content);
++      // only a directory that the cache listed when it stopped is believed
++      Files.writeString(fileCache.getRoot().resolve("lru.txt"), dirKey + ",1\n");
+ 
+       getInterruptiblyOrIOException(fileCache.start(/* skipLoad= */ false));
+ 
+diff --git a/src/test/java/build/buildfarm/common/InputNamesTest.java b/src/test/java/build/buildfarm/common/InputNamesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5f7ddebd11393267befd3c6c45fcd24ee3d62c8
+--- /dev/null
++++ b/src/test/java/build/buildfarm/common/InputNamesTest.java
+@@ -0,0 +1,178 @@
++// Copyright 2026 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.common;
++
++import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.common.truth.Truth.assertWithMessage;
++
++import build.bazel.remote.execution.v2.Command;
++import build.bazel.remote.execution.v2.Command.EnvironmentVariable;
++import build.bazel.remote.execution.v2.DigestFunction;
++import build.bazel.remote.execution.v2.Directory;
++import build.bazel.remote.execution.v2.DirectoryNode;
++import build.bazel.remote.execution.v2.FileNode;
++import build.bazel.remote.execution.v2.SymlinkNode;
++import build.buildfarm.common.DigestUtil.HashFunction;
++import build.buildfarm.v1test.Digest;
++import com.google.common.collect.ImmutableList;
++import com.google.protobuf.ByteString;
++import com.google.rpc.PreconditionFailure;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++@RunWith(JUnit4.class)
++public class InputNamesTest {
++  private static final DigestUtil DIGEST_UTIL = new DigestUtil(HashFunction.SHA256);
++  private static final DigestFunction.Value SHA256 = DigestFunction.Value.SHA256;
++  private static final Digest BLOB = DIGEST_UTIL.compute(ByteString.copyFromUtf8("blob"));
++
++  private static final ImmutableList<String> BAD_NAMES =
++      ImmutableList.of("", ".", "..", "/", "/a", "a/", "a/b", "../a", "a\0", "\0");
++  private static final ImmutableList<String> GOOD_NAMES =
++      ImmutableList.of(
++          "a", "a b", " ", ".a", "..a", "a..", "...", "a.", "ü", "日本語", "😀", "a\\b", "a\nb", "-",
++          "~", "@repo+1", "x".repeat(255));
++
++  private static build.bazel.remote.execution.v2.Digest digest(String hash, long size) {
++    return build.bazel.remote.execution.v2.Digest.newBuilder()
++        .setHash(hash)
++        .setSizeBytes(size)
++        .build();
++  }
++
++  @Test
++  public void namesStayInTheirDirectory() {
++    for (String name : BAD_NAMES) {
++      assertWithMessage("[%s]", name).that(InputNames.nameProblem(name)).isNotNull();
++    }
++    for (String name : GOOD_NAMES) {
++      assertWithMessage("[%s]", name).that(InputNames.nameProblem(name)).isNull();
++    }
++  }
++
++  @Test
++  public void pathsAreRelativeAndNormalized() {
++    for (String path :
++        ImmutableList.of(
++            "", "/", "/a", "a/", "a//b", "./a", "a/./b", "..", "../a", "a/..", "a\0b")) {
++      assertWithMessage("[%s]", path).that(InputNames.pathProblem(path)).isNotNull();
++    }
++    for (String path : ImmutableList.of("a", "a/b c/ü", "..a/b..", "bazel-out/k8/bin/x.runfiles")) {
++      assertWithMessage("[%s]", path).that(InputNames.pathProblem(path)).isNull();
++    }
++  }
++
++  @Test
++  public void digestsAreWellFormed() {
++    String empty = DIGEST_UTIL.empty().getHash();
++    String hash = BLOB.getHash();
++    assertThat(InputNames.digestProblem(digest(hash, 4), SHA256)).isNull();
++    assertThat(InputNames.digestProblem(digest(hash, 4), DigestFunction.Value.UNKNOWN)).isNull();
++    assertThat(InputNames.digestProblem(digest(empty, 0), SHA256)).isNull();
++
++    assertThat(InputNames.digestProblem(digest(hash, 0), SHA256)).isNotNull();
++    assertThat(InputNames.digestProblem(digest(hash, -1), SHA256)).isNotNull();
++    assertThat(InputNames.digestProblem(digest(empty, 1), SHA256)).isNotNull();
++    assertThat(InputNames.digestProblem(digest("", 0), SHA256)).isNotNull();
++    assertThat(InputNames.digestProblem(digest(hash.toUpperCase(), 4), SHA256)).isNotNull();
++    assertThat(InputNames.digestProblem(digest("/".repeat(64), 4), SHA256)).isNotNull();
++    assertThat(InputNames.digestProblem(digest(hash, 4), DigestFunction.Value.SHA512)).isNotNull();
++  }
++
++  @Test
++  public void everyKindOfEntryIsChecked() {
++    for (String name : BAD_NAMES) {
++      for (Directory directory :
++          ImmutableList.of(
++              Directory.newBuilder()
++                  .addFiles(
++                      FileNode.newBuilder().setName(name).setDigest(DigestUtil.toDigest(BLOB)))
++                  .build(),
++              Directory.newBuilder()
++                  .addSymlinks(SymlinkNode.newBuilder().setName(name).setTarget("a"))
++                  .build(),
++              Directory.newBuilder()
++                  .addDirectories(
++                      DirectoryNode.newBuilder().setName(name).setDigest(DigestUtil.toDigest(BLOB)))
++                  .build())) {
++        PreconditionFailure.Builder failure = PreconditionFailure.newBuilder();
++        InputNames.checkDirectory("", directory, SHA256, failure);
++        assertThat(failure.getViolationsCount()).isEqualTo(1);
++        assertThat(failure.getViolations(0).getType()).isEqualTo(VIOLATION_TYPE_INVALID);
++      }
++    }
++  }
++
++  @Test
++  public void namesAreUniqueAcrossKinds() {
++    PreconditionFailure.Builder failure = PreconditionFailure.newBuilder();
++    Directory.Builder directory =
++        Directory.newBuilder()
++            .addSymlinks(SymlinkNode.newBuilder().setName("a").setTarget("b"))
++            .addDirectories(DirectoryNode.newBuilder().setName("b"));
++    InputNames.checkUnique("", directory.build(), failure);
++    assertThat(failure.getViolationsCount()).isEqualTo(0);
++    InputNames.checkUnique(
++        "", directory.addDirectories(DirectoryNode.newBuilder().setName("a")).build(), failure);
++    assertThat(failure.getViolationsCount()).isEqualTo(1);
++  }
++
++  private static int variableProblems(String name, String value) {
++    PreconditionFailure.Builder failure = PreconditionFailure.newBuilder();
++    InputNames.checkCommand(
++        Command.newBuilder()
++            .addEnvironmentVariables(
++                EnvironmentVariable.newBuilder().setName(name).setValue(value))
++            .build(),
++        failure);
++    return failure.getViolationsCount();
++  }
++
++  @Test
++  public void environmentVariablesCanBeSet() {
++    assertThat(variableProblems("A", "b=c d\n")).isEqualTo(0);
++    assertThat(variableProblems("a.b-c", "")).isEqualTo(0);
++    assertThat(variableProblems("A=", "b")).isEqualTo(1);
++    assertThat(variableProblems("A\0", "b")).isEqualTo(1);
++    assertThat(variableProblems("A", "b\0")).isEqualTo(1);
++  }
++
++  @Test
++  public void everyPathOfACommandIsChecked() {
++    Command good =
++        Command.newBuilder()
++            .setWorkingDirectory("a/b")
++            .addOutputPaths("out/x y")
++            .addOutputFiles("out/f")
++            .addOutputDirectories("")
++            .build();
++    PreconditionFailure.Builder failure = PreconditionFailure.newBuilder();
++    InputNames.checkCommand(good, failure);
++    assertThat(failure.getViolationsCount()).isEqualTo(0);
++
++    for (Command bad :
++        ImmutableList.of(
++            good.toBuilder().setWorkingDirectory("../a").build(),
++            good.toBuilder().addOutputPaths("a/../../b").build(),
++            good.toBuilder().addOutputFiles("/a").build(),
++            good.toBuilder().addOutputDirectories("a\0").build())) {
++      failure = PreconditionFailure.newBuilder();
++      InputNames.checkCommand(bad, failure);
++      assertThat(failure.getViolationsCount()).isEqualTo(1);
++    }
++  }
++}
+diff --git a/src/test/java/build/buildfarm/instance/server/NodeInstanceTest.java b/src/test/java/build/buildfarm/instance/server/NodeInstanceTest.java
+index 370c164f586d54467a4ba2fccb572de8638301f3..fff6222b76c0020adf7997d6e300fcd35bfe7343 100644
+--- a/src/test/java/build/buildfarm/instance/server/NodeInstanceTest.java
++++ b/src/test/java/build/buildfarm/instance/server/NodeInstanceTest.java
+@@ -306,6 +306,57 @@ public class NodeInstanceTest {
+    * return a truncated page that fits under the limit, with a continuation token, and
+    * lose no directories across the full walk.
+    */
++  private static FileNode emptyFile(String name) {
++    return FileNode.newBuilder()
++        .setName(name)
++        .setDigest(DigestUtil.toDigest(DIGEST_UTIL.empty()))
++        .build();
++  }
++
++  private static PreconditionFailure validate(
++      Directory directory, Map<build.bazel.remote.execution.v2.Digest, Directory> index) {
++    PreconditionFailure.Builder preconditionFailure = PreconditionFailure.newBuilder();
++    NodeInstance.validateActionInputDirectory(
++        DIGEST_UTIL.getDigestFunction(),
++        ACTION_INPUT_ROOT_DIRECTORY_PATH,
++        directory,
++        /* pathDigests= */ new Stack<>(),
++        /* visited= */ Sets.newHashSet(),
++        index,
++        /* allowSymlinkTargetAbsolute= */ true,
++        /* onInputFile= */ file -> {},
++        /* onInputDirectory= */ path -> {},
++        /* onInputDigest= */ digest -> {},
++        preconditionFailure);
++    return preconditionFailure.build();
++  }
++
++  @Test
++  public void inputNamesThatLeaveTheirDirectoryAreInvalid() {
++    Directory child = Directory.newBuilder().addFiles(emptyFile("../x")).build();
++    build.bazel.remote.execution.v2.Digest digest =
++        DigestUtil.toDigest(DIGEST_UTIL.compute(child));
++    Directory root =
++        Directory.newBuilder()
++            .addDirectories(DirectoryNode.newBuilder().setName("a").setDigest(digest))
++            .addDirectories(DirectoryNode.newBuilder().setName("b").setDigest(digest))
++            .build();
++    PreconditionFailure failure = validate(root, ImmutableMap.of(digest, child));
++    assertThat(failure.getViolationsCount()).isEqualTo(1); // the second time it is known already
++    assertThat(failure.getViolations(0).getType()).isEqualTo(VIOLATION_TYPE_INVALID);
++
++    assertThat(
++            validate(Directory.newBuilder().addFiles(emptyFile("/x")).build(), ImmutableMap.of())
++                .getViolationsCount())
++        .isEqualTo(1);
++    assertThat(
++            validate(
++                    Directory.newBuilder().addFiles(emptyFile(" ü ..x")).build(),
++                    ImmutableMap.of())
++                .getViolationsCount())
++        .isEqualTo(0);
++  }
++
+   @Test
+   public void getTreeTruncatesPageToMessageSizeLimit() {
+     Map<Digest, Directory> directoriesIndex = new HashMap<>();
+@@ -397,8 +448,8 @@ public class NodeInstanceTest {
+         Directory.newBuilder()
+             .addAllFiles(
+                 ImmutableList.of(
+-                    FileNode.newBuilder().setName("foo").build(),
+-                    FileNode.newBuilder().setName("foo").build()))
++                    emptyFile("foo"),
++                    emptyFile("foo")))
+             .build(),
+         /* pathDigests= */ new Stack<>(),
+         /* visited= */ Sets.newHashSet(),
+@@ -459,8 +510,8 @@ public class NodeInstanceTest {
+         Directory.newBuilder()
+             .addAllFiles(
+                 ImmutableList.of(
+-                    FileNode.newBuilder().setName("foo").build(),
+-                    FileNode.newBuilder().setName("bar").build()))
++                    emptyFile("foo"),
++                    emptyFile("bar")))
+             .build(),
+         /* pathDigests= */ new Stack<>(),
+         /* visited= */ Sets.newHashSet(),
+@@ -683,8 +734,8 @@ public class NodeInstanceTest {
+     assertThat(preconditionFailure.getViolationsCount()).isEqualTo(1);
+     Violation violation = preconditionFailure.getViolationsList().getFirst();
+     assertThat(violation.getType()).isEqualTo(VIOLATION_TYPE_INVALID);
+-    assertThat(violation.getSubject()).isEqualTo(INVALID_COMMAND);
+-    assertThat(violation.getDescription()).isEqualTo("working directory is absolute");
++    assertThat(violation.getSubject()).isEqualTo("working directory: /var/lib/db");
++    assertThat(violation.getDescription()).isEqualTo("a path is absolute");
+   }
+ 
+   @Test
+@@ -715,7 +766,7 @@ public class NodeInstanceTest {
+    */
+   @Test
+   public void multipleIdenticalDirectoryMissingAreAllPreconditionFailures() {
+-    Digest missingDirectoryDigest = Digest.newBuilder().setHash("missing").setSize(1).build();
++    Digest missingDirectoryDigest = DIGEST_UTIL.compute(ByteString.copyFromUtf8("missing"));
+     PreconditionFailure.Builder preconditionFailure = PreconditionFailure.newBuilder();
+     Directory root =
+         Directory.newBuilder()
+@@ -769,8 +820,8 @@ public class NodeInstanceTest {
+    */
+   @Test
+   public void validationRevisitReplicatesPreconditionFailures() {
+-    Digest missingEmptyDirectoryDigest = Digest.newBuilder().setHash("missing-empty").build();
+-    Digest missingDirectoryDigest = Digest.newBuilder().setHash("missing").setSize(1).build();
++    Digest missingEmptyDirectoryDigest = DIGEST_UTIL.empty();
++    Digest missingDirectoryDigest = DIGEST_UTIL.compute(ByteString.copyFromUtf8("missing"));
+     Directory foo =
+         Directory.newBuilder()
+             .addAllDirectories(
+diff --git a/src/test/java/build/buildfarm/worker/CFCExecFileSystemTest.java b/src/test/java/build/buildfarm/worker/CFCExecFileSystemTest.java
+index 56cf4cf7662c44f0a65ec93c2139fbeb71c409b6..4938eca3e8a78a3c14df1647af41b6df0a50625e 100644
+--- a/src/test/java/build/buildfarm/worker/CFCExecFileSystemTest.java
++++ b/src/test/java/build/buildfarm/worker/CFCExecFileSystemTest.java
+@@ -24,7 +24,7 @@ import org.junit.runners.JUnit4;
+ @RunWith(JUnit4.class)
+ public class CFCExecFileSystemTest {
+   @Test
+-  public void outputDirectoryWorkingDirectoryRelative() {
++  public void outputDirectoryWorkingDirectoryRelative() throws Exception {
+     Command command =
+         Command.newBuilder()
+             .setWorkingDirectory("foo/bar")
+diff --git a/src/test/java/build/buildfarm/worker/InputFetcherTest.java b/src/test/java/build/buildfarm/worker/InputFetcherTest.java
+index f42347c2e472fe35c5ae9835890d92863fcd564b..fbf3b156967728766a29afe9a530b656b9387acb 100644
+--- a/src/test/java/build/buildfarm/worker/InputFetcherTest.java
++++ b/src/test/java/build/buildfarm/worker/InputFetcherTest.java
+@@ -14,6 +14,7 @@
+ 
+ package build.buildfarm.worker;
+ 
++import static build.buildfarm.common.Errors.VIOLATION_TYPE_INVALID;
+ import static build.buildfarm.common.Errors.VIOLATION_TYPE_MISSING;
+ import static com.google.common.base.Preconditions.checkNotNull;
+ import static com.google.common.truth.Truth.assertThat;
+@@ -23,15 +24,21 @@ import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.verifyNoMoreInteractions;
+ 
++import build.bazel.remote.execution.v2.Action;
+ import build.bazel.remote.execution.v2.Command;
+ import build.bazel.remote.execution.v2.Directory;
++import build.bazel.remote.execution.v2.DirectoryNode;
+ import build.bazel.remote.execution.v2.ExecuteResponse;
++import build.bazel.remote.execution.v2.SymlinkNode;
+ import build.buildfarm.cas.cfc.PutDirectoryException;
+ import build.buildfarm.common.Claim;
++import build.buildfarm.common.DigestUtil.HashFunction;
++import build.buildfarm.common.DigestUtil;
+ import build.buildfarm.v1test.Digest;
+ import build.buildfarm.v1test.ExecuteEntry;
+ import build.buildfarm.v1test.QueueEntry;
+ import build.buildfarm.v1test.QueuedOperation;
++import build.buildfarm.v1test.Tree;
+ import build.buildfarm.v1test.WorkerExecutedMetadata;
+ import build.buildfarm.worker.ExecDirException.ViolationException;
+ import com.google.common.collect.ImmutableList;
+@@ -59,6 +66,86 @@ import org.junit.runners.JUnit4;
+ 
+ @RunWith(JUnit4.class)
+ public class InputFetcherTest {
++  @Test
++  public void invalidNameIsRefusedBeforeAnythingIsWritten() throws Exception {
++    Directory child =
++        Directory.newBuilder()
++            .addSymlinks(SymlinkNode.newBuilder().setName("../x").setTarget("y"))
++            .build();
++    DigestUtil digestUtil = new DigestUtil(HashFunction.SHA256);
++    Digest childDigest = digestUtil.compute(child);
++    Directory root =
++        Directory.newBuilder()
++            .addDirectories(
++                DirectoryNode.newBuilder()
++                    .setName("a")
++                    .setDigest(DigestUtil.toDigest(childDigest)))
++            .build();
++    Digest rootDigest = digestUtil.compute(root);
++    QueuedOperation queuedOperation =
++        QueuedOperation.newBuilder()
++            .setAction(Action.newBuilder().setInputRootDigest(DigestUtil.toDigest(rootDigest)))
++            .setCommand(Command.newBuilder().addArguments("/bin/false"))
++            .setTree(
++                Tree.newBuilder()
++                    .setRootDigest(rootDigest)
++                    .putDirectories(rootDigest.getHash(), root)
++                    .putDirectories(childDigest.getHash(), child))
++            .build();
++    Operation operation = Operation.newBuilder().setName("invalid-name").build();
++    ExecutionContext executionContext =
++        ExecutionContext.newBuilder()
++            .setQueueEntry(
++                QueueEntry.newBuilder()
++                    .setExecuteEntry(
++                        ExecuteEntry.newBuilder()
++                            .setOperationName(operation.getName())
++                            .setActionDigest(rootDigest))
++                    .build())
++            .setOperation(operation)
++            .setClaim(mock(Claim.class))
++            .build();
++    AtomicReference<Operation> failed = new AtomicReference<>();
++    WorkerContext workerContext =
++        new StubWorkerContext() {
++          @Override
++          public QueuedOperation getQueuedOperation(QueueEntry queueEntry) {
++            return queuedOperation;
++          }
++
++          @Override
++          public boolean putOperation(Operation operation) {
++            return !operation.getDone() || failed.compareAndSet(null, operation);
++          }
++
++          @Override
++          public int getInputFetchStageWidth() {
++            return 1;
++          }
++
++          @Override
++          public Path createExecDir(
++              String operationName,
++              Map<build.bazel.remote.execution.v2.Digest, Directory> directoriesIndex,
++              Digest inputRootDigest,
++              Command command,
++              UserPrincipal owner,
++              WorkerExecutedMetadata.Builder workerExecutedMetadata) {
++            throw new AssertionError("the action got a directory");
++          }
++        };
++    PipelineStage error = mock(PipelineStage.class);
++    InputFetchStage owner = new InputFetchStage(workerContext, /* output= */ null, error);
++
++    new InputFetcher(workerContext, executionContext, owner, mock(Executor.class))
++        .fetchPolled(/* stopwatch= */ null);
++
++    Status status = failed.get().getResponse().unpack(ExecuteResponse.class).getStatus();
++    assertThat(status.getCode()).isEqualTo(Code.FAILED_PRECONDITION.getNumber());
++    PreconditionFailure failure = status.getDetails(0).unpack(PreconditionFailure.class);
++    assertThat(failure.getViolations(0).getType()).isEqualTo(VIOLATION_TYPE_INVALID);
++  }
++
+   @Test
+   public void onlyMissingFilesIsViolationMissingFailedPrecondition() throws Exception {
+     PipelineStage error = mock(PipelineStage.class);
+diff --git a/src/test/java/build/buildfarm/worker/OutputDirectoryTest.java b/src/test/java/build/buildfarm/worker/OutputDirectoryTest.java
+index ea869e0bc40fdd913e644a70655789bd699deedb..3dcc9dbf903ab475cf29cab8384772ff15a9b61d 100644
+--- a/src/test/java/build/buildfarm/worker/OutputDirectoryTest.java
++++ b/src/test/java/build/buildfarm/worker/OutputDirectoryTest.java
+@@ -15,17 +15,86 @@
+ package build.buildfarm.worker;
+ 
+ import static com.google.common.truth.Truth.assertThat;
++import static org.junit.Assert.assertThrows;
+ 
+ import build.bazel.remote.execution.v2.Command.EnvironmentVariable;
+ import com.google.common.collect.ImmutableList;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.stream.Stream;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.junit.runners.JUnit4;
+ 
+ @RunWith(JUnit4.class)
+ public class OutputDirectoryTest {
++  private static OutputDirectory withVariable(String name, String value)
++      throws InvalidActionException {
++    return OutputDirectory.parse(
++        ImmutableList.of(),
++        ImmutableList.of(),
++        ImmutableList.of(EnvironmentVariable.newBuilder().setName(name).setValue(value).build()));
++  }
++
++  private static OutputDirectory testTmpdir(String value) throws InvalidActionException {
++    return withVariable("TEST_TMPDIR", value);
++  }
++
++  @Test
++  public void variablesThatNameNothingInTheRootAreIgnored() throws IOException {
++    for (String value : ImmutableList.of("", "/tmp/x", "/a//b")) {
++      assertThat(testTmpdir(value).isLeaf()).isTrue();
++      assertThat(withVariable("TEST_PREMATURE_EXIT_FILE", value).isLeaf()).isTrue();
++    }
++  }
++
++  @Test
++  public void malformedVariablesAreInvalid() {
++    for (String value : ImmutableList.of("a//b", "a//")) {
++      assertThrows(InvalidActionException.class, () -> testTmpdir(value));
++      assertThrows(
++          InvalidActionException.class, () -> withVariable("TEST_PREMATURE_EXIT_FILE", value));
++    }
++  }
++
++  @Test
++  public void outputInsideAnOutputDirectoryIsInvalid() {
++    assertThrows(
++        InvalidActionException.class,
++        () ->
++            OutputDirectory.parse(
++                ImmutableList.of("a/b/file"), ImmutableList.of("a"), ImmutableList.of()));
++  }
++
++  @Test
++  public void stampStaysInTheRoot() throws IOException {
++    Path parent = Files.createTempDirectory("stamp");
++    Path outside = Files.createDirectory(parent.resolve("outside"));
++    Path root = Files.createDirectory(parent.resolve("root"));
++    Files.createDirectory(root.resolve("real"));
++    Files.createSymbolicLink(root.resolve("in"), Path.of("real"));
++    Files.createSymbolicLink(root.resolve("out"), Path.of("../outside"));
++    Files.createSymbolicLink(root.resolve("nowhere"), Path.of("../none"));
++
++    for (String value :
++        ImmutableList.of("../outside/x", "a/../../outside/x", "out/x/y", "nowhere")) {
++      assertThrows(InvalidActionException.class, () -> testTmpdir(value).stamp(root));
++    }
++    OutputDirectory.parse(
++            ImmutableList.of("in/a/f", "b/c/f"), ImmutableList.of(), ImmutableList.of())
++        .stamp(root);
++
++    assertThat(Files.isDirectory(root.resolve("real/a"))).isTrue();
++    assertThat(Files.isDirectory(root.resolve("b/c"))).isTrue();
++    assertThat(Files.exists(parent.resolve("none"))).isFalse();
++    try (Stream<Path> entries = Files.list(outside)) {
++      assertThat(entries.count()).isEqualTo(0);
++    }
++  }
++
+   @Test
+-  public void outputDirectoryParsesOutputFiles() {
++  public void outputDirectoryParsesOutputFiles() throws IOException {
+     OutputDirectory outputDirectory =
+         OutputDirectory.parse(
+             ImmutableList.of("foo", "bar/baz"), ImmutableList.of(), ImmutableList.of());
+@@ -35,7 +104,7 @@ public class OutputDirectoryTest {
+   }
+ 
+   @Test
+-  public void outputDirectoryParsesOutputDirs() {
++  public void outputDirectoryParsesOutputDirs() throws IOException {
+     OutputDirectory outputDirectory =
+         OutputDirectory.parse(
+             ImmutableList.of(), ImmutableList.of("bar/baz", "foo"), ImmutableList.of());
+@@ -46,7 +115,7 @@ public class OutputDirectoryTest {
+   }
+ 
+   @Test
+-  public void pathologicalSortingWithSubdirs() {
++  public void pathologicalSortingWithSubdirs() throws IOException {
+     // induce a list that would be mismatched sorted if the directory base were compared
+     // against subdirectories
+     OutputDirectory outputDirectory =
+@@ -60,7 +129,7 @@ public class OutputDirectoryTest {
+   }
+ 
+   @Test
+-  public void peerOutputFilesReduceToOneOutputDir() {
++  public void peerOutputFilesReduceToOneOutputDir() throws IOException {
+     // create two references to output directory 'bar'
+     OutputDirectory outputDirectory =
+         OutputDirectory.parse(
+@@ -70,7 +139,7 @@ public class OutputDirectoryTest {
+   }
+ 
+   @Test
+-  public void recursiveOutputDirectoryIsRecursive() {
++  public void recursiveOutputDirectoryIsRecursive() throws IOException {
+     OutputDirectory outputDirectory =
+         OutputDirectory.parse(ImmutableList.of(), ImmutableList.of("foo"), ImmutableList.of());
+ 
+@@ -81,7 +150,7 @@ public class OutputDirectoryTest {
+   }
+ 
+   @Test
+-  public void emptyDirectoryIsRecursive() {
++  public void emptyDirectoryIsRecursive() throws IOException {
+     OutputDirectory outputDirectory =
+         OutputDirectory.parse(ImmutableList.of(), ImmutableList.of(""), ImmutableList.of());
+ 
+@@ -89,13 +158,13 @@ public class OutputDirectoryTest {
+     assertThat(outputDirectory.getChild("foo").isLeaf()).isFalse();
+   }
+ 
+-  @Test(expected = IllegalArgumentException.class)
+-  public void duplicateDirectorySeparatorIsInvalid() {
++  @Test(expected = InvalidActionException.class)
++  public void duplicateDirectorySeparatorIsInvalid() throws IOException {
+     OutputDirectory.parse(ImmutableList.of(), ImmutableList.of("a//b"), ImmutableList.of());
+   }
+ 
+   @Test
+-  public void envVarDirsAreCreated() {
++  public void envVarDirsAreCreated() throws IOException {
+     OutputDirectory outputDirectory =
+         OutputDirectory.parse(
+             ImmutableList.of(),

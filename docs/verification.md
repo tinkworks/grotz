@@ -1,0 +1,205 @@
+# Verification
+
+Some of grotz is a procedure of several parts, each of which can stop at any point: a deploy, a change of
+keys. Tests try a few orders of events. These specifications are checked in every order, with
+[tlala](https://github.com/tinkworks/tlala), which reads TLA+.
+
+```bash
+scripts/verify.sh                                  # what CI runs, some seconds
+scripts/verify.sh all                              # the slow configs too, minutes
+bin=$(scripts/verify.sh tlala)                     # the pinned tlala, for anything else
+"$bin" check docs/verification/BlueGreen.tla --config docs/verification/BlueGreen.no-lease.cfg
+```
+
+The last one prints a counterexample, state by state. CI runs `scripts/verify.sh` in the job `lint`. It
+downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.sha256`).
+
+| Spec | What it is of | What it claims | State of the code |
+| --- | --- | --- | --- |
+| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | not written yet ([#95](https://github.com/tinkworks/grotz/issues/95)) |
+| [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers` | as the code is, with two known flaws: `.removed`, and `.lag-marker` while Fly's list of secrets is behind ([#108](https://github.com/tinkworks/grotz/issues/108)) |
+| [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
+| [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `CapKept`, `FewestFirst`, `TakeTurns`, `EveryCallServed`, `HeldWakes` | in review ([#91](https://github.com/tinkworks/grotz/issues/91)) |
+
+## How it is laid out
+
+`<Spec>.tla` has `<Spec>.cfg`, where all rules hold, and a `<Spec>.<name>.cfg` for each variant.
+`models.tsv` lists the configs with the result each must have, and `models-slow.tsv` those too slow for CI. Most must fail: each leaves out one rule,
+which shows that the rule is needed and that the spec would notice. A config that is in neither list is an
+error. A list has the form of `tlala check-all`, which 0.1.7 doesn't have yet.
+
+A new or changed spec: keep it to seconds, leave out each important rule once, and say here what it
+doesn't cover. Change the spec first when the procedure changes.
+
+## BlueGreen
+
+Every machine has one image for its whole life. A command has a goal, the machine that is to serve alone,
+and decides each step from what Fly shows at that moment. So a deploy, its rerun, a rollback and the
+daily clean-up are one procedure, and a kill between two steps loses nothing.
+
+- `OnlyTestedServe`: no machine that failed its self-test, or never took it, is open or has a connection.
+- `SomebodyServes`: one machine always takes new calls. One that sleeps counts, as a call wakes it. After a
+  crash it still has to start.
+- `FilesFollow`: when a build's next call goes to another machine, the files of all results it was given are
+  in R2, but for those a crash took first. `LostAlone`: a crash takes such files only while its machine is the only
+  open one.
+- `OneImage`: an executor only runs actions of the machine whose image it has.
+- `RemovedSafely`: only a closed machine without calls is removed, and never the last proven one. Proven
+  means that it served alone for a day.
+- `Ends`: if somebody runs a killed command again, all ends with one tested machine serving, all executors
+  on it, and nothing else left but stopped, proven machines.
+
+The rules, and what happens without each (`BlueGreen.no-<rule>.cfg`):
+
+| Rule | Without it |
+| --- | --- |
+| `closed`: green is created closed, in one call (`skip_service_registration`) | It gets calls before its test |
+| `test`: it passes its self-test before it opens | A bad image serves |
+| `hold`: both machines give a result only once its files are in R2, from before green opens until blue is stopped | Blue gives a result while both are open; the build's next call goes to green, which can't find the files |
+| `flush`: green opens only once the files of blue's earlier results are in R2 | The same, with a result from before the deploy |
+| `durable`: a machine told to hold still does after a restart | Blue sleeps or crashes, wakes without the rule, and the same happens |
+| `overlap`: green opens before blue closes | For a moment nobody takes calls |
+| `reopen`: a machine told to drain is told to take calls again before it opens | A rollback during the drain opens a blue that refuses every call |
+| `limit`: a drain has a time limit | One call that never ends keeps the deploy from ending |
+| `lease`: one command at a time, wherever it runs | A deploy closes blue while a rollback closes green |
+| `byname`: an executor is given the machine's own private name | The app's name leads to both machines: a result of one compiler is stored as the other's |
+| `proven`: the last proven machine stays until another is proven | Blue goes at once, and a rollback has nothing to go back to |
+| `volumes`: a rerun also removes volumes without a machine | A command killed after it made the volume leaves one that is paid for, for ever |
+
+**The exception.** Before a deploy, blue gives a result at once and copies its files to R2 afterwards. If it crashes in
+between, they are gone, and no rule of a deploy brings them back (`BlueGreen.crash.cfg`). The same happens without a
+deploy, as a crash empties the disk. So the deploy goes on, and the build has to run those actions again. The code of #95
+must not take the empty queue of a restarted blue for "all is in R2": it notices that blue has started anew since the
+deploy began, says so in its log, tells it to hold again if it doesn't, and goes on. Its test kills blue during that wait,
+with a build running.
+
+Not in it: what a build does about files that a crash took; R2 being down or losing a file, and how long anything takes, the limit of the wait for uploads
+included; whether Fly does what it says, such as how soon an opened machine gets calls; a lease that runs
+out while its command still works; changes of secrets during a deploy; a self-test that passes a bad image; executors
+that stop or crash; a machine that is given another image in place (`fly deploy`), which a
+blue/green app must never get. An open call that the time limit cuts off counts as ended.
+
+## TenantKeys
+
+What `grotz tenant add`, `rotate-key` and `remove` do (`crates/grotz/src`), step by step. It follows one tenant. A
+command for any other tenant matters too, since it sets the whole of `GROTZ_REVOKED` again from its copy of the list.
+There are two machines, each with a list file, which can be copied, lost, or merged by hand as the tool's message says,
+while no command runs on either.
+A command can stop before any step, and a call to Fly can fail whether or not it did its work.
+
+- `DeadStaysDead`: once `remove` or `rotate-key` has reported success, a key that worked before never works
+  again, on any machine of the app.
+- `RemovedStaysRemoved`: once `remove` has reported success, no key of the tenant works until an `add` or `rotate-key`
+  that comes after it. This is more: an earlier `add` can have stopped with a key that never worked yet. The tool
+  doesn't keep it (`.removed`).
+- `KeyKept`: a key that `add` or `rotate-key` has reported works until a command for that tenant, or a merge, changes it.
+  Left out are keys that were reported while the other machine's file said otherwise of the tenant and would still be
+  accepted (`sure` in the spec): it has a change that stopped halfway, and any command there finishes it. Without that
+  exception the sentence is false, as `.halfway` shows.
+- `SomebodyKnows`: two commands at the same time can undo what one of them reported. Then the last word of at least one
+  machine isn't success. Only while Fly's list is up to date: see `.overlap-lag`.
+- `OwnMarkers`: with one machine, no command is refused for what "another machine" did.
+
+With one command at a time, and a list of secrets from Fly that is up to date, `TenantKeys.cfg` shows `DeadStaysDead`
+and `KeyKept`, and `.one` these and `OwnMarkers`. `.overlap` shows `SomebodyKnows`. The main config has two machines of the
+app; the others have one, as `fly secrets import` restarts all alike, but for `.unmanaged`. What the tool doesn't keep:
+
+| Config | What happens |
+| --- | --- |
+| `.lag-marker` | Known flaw ([#108](https://github.com/tinkworks/grotz/issues/108), 1). A change is set, but `fly` fails and its list doesn't show the marker yet. The rerun drops that marker from the file, and once Fly's list is up to date, `grotz` blames another machine |
+| `.removed` | Known flaw, whether or not Fly's list is behind. A tenant is removed, and the file copied to a second machine. On the first, `add` stops before it sets anything. On the second, `remove` says "is revoked already". The next command on the first, for any tenant, sets its whole file, and the tenant's new key works |
+| `.lag-revoked` | The same flaw while Fly's list is behind. On one machine `add` sets a new key, and Fly's list doesn't show it yet, so `add` says that it may not be live. On the other, whose file has the tenant as revoked, `remove` looks at the old list and says "is revoked already". The new key works |
+| `.lag-key` | The same for `add`: by an old list it reports a key that doesn't work |
+| `.overlap-lag` | `remove` sets the list and says that it may not be live, as Fly's list doesn't show it yet. An older file is copied over that machine's, and `add` there, by Fly's old list, reports that the key works. Nobody's last word tells of it, with the two rules below too |
+| `.halfway` | `remove` stops on one machine before it sets anything. `add` on the other reports that the key works. The next command on the first, for any tenant, sets its whole file, and the key is gone |
+| `.undone`, `.undone-key` | Two commands at the same time: a revoked key works again, or a tenant loses its key. Hence one machine at a time |
+| `.unmanaged` | `fly secrets import` passes over machines that lack Fly Launch's metadata. On such a one a revoked key goes on working |
+
+Two small rules would close `.lag-marker`, `.removed` and `.lag-revoked`: the file keeps the markers of earlier changes that weren't finished
+(`keepnext`), and `remove` sets the list even if the file has the tenant as revoked (`setagain`). The second is enough for `.removed`, merges included (`.removed-fixed`): the marker that `remove`
+sets is unknown to the file with the unfinished `add`, which is then refused. `.lag-fixed` and `.lag-fixed-one` show
+what then holds though Fly's list is behind. Once the tool has a rule, move it from `Proposals`
+to `Rules`.
+
+The tool's own rules, each left out once (`.no-<rule>`):
+
+| Rule | Without it |
+| --- | --- |
+| `needfile`: no file here, but the app has a list: refuse | A list begun anew forgets who was revoked |
+| `fits`: a marker that the file doesn't know: refuse | An older copy brings a revoked key back, or takes a tenant's new key (`.no-fits-key`) |
+| `unique`: a marker has a random part | Two files both make number 1, and one passes for the other |
+| `newgen`: a tenant that comes back gets the next generation | It gets its old key |
+| `setfirst`: the older markers are removed after the new one is set | A stop in between leaves an app without a marker, and an older copy passes |
+| `nextfirst`: the file knows a marker before the app has it | After a stop, the file doesn't know its own marker |
+| `after`: success only after a look at the app's markers | Two commands at once both report success |
+| `revokedwins`, `highergen`: how two files are merged | The merge brings a revoked key back |
+| `mergednext`: a merged file counts as not finished | `remove` says "is revoked already", and nothing was set |
+
+The look right before the list is set (`CheckBefore`) is in the model, but no claim needs it: it makes a clash rarer.
+
+Not in it: a copy or a merge while a command runs. A file copied in the middle of a change knows that change's marker, so
+a command with the copy doesn't look like a stranger's, and both can report success though one undid the other. Nor
+is an answer of Fly's that is older than one it gave before (the model's list is behind for everybody, and then
+up to date for everybody; otherwise an older copy could pass, and only the look afterwards would tell); a change that Fly
+makes only after it said that it failed; the first change on an app whose list `tenant.sh` set, which takes the file for the newest;
+what the messages say beyond success, clash and "may not be live"; `show` and `list`; `GROTZ_ROOT` and `init-root`; how the
+proxy reads the list (its Go tests); changes by hand, but for a merge. `tenant.sh` is no longer modeled: it knows
+no markers, so with an older copy it brings keys back, as in `.no-fits`.
+
+## R2Tier
+
+One client builds as Bazel does: it asks which inputs are there, uploads the missing ones, and has the
+action run, which reads them all. If one can't be read, it begins again. Meanwhile the disk loses files, the
+machine crashes, objects expire or go bad, and R2 is up, down, or answers a HEAD and nothing else.
+
+- `TruthfulWhenSaid`: a file that is said to be present is on the disk or in the bucket at that moment.
+- `StaysInR2`: if it was the bucket that had it, it is still there when the action reads it, neither expired nor
+  deleted. It can have gone bad. Nothing is promised of a file that was only on the disk.
+- `NothingCorrupt`: no action reads a corrupt input.
+- `Finishes`: the build ends, even if R2 or the uploader stands still for ever.
+
+| Config | The rule it leaves out |
+| --- | --- |
+| `.unasked` | "Present" only for what a HEAD or an upload has just found in the bucket |
+| `.nomargin` | An object that will expire soon is "missing" |
+| `.latedelete` | A reader never deletes an object. Before, it deleted a corrupt one, and a second reader's late deletion took the good copy that had replaced it |
+| `.nohash` | What comes from the bucket is hashed |
+| `.fullqueue` | A full upload queue drops a file, and doesn't make the upload wait |
+| `.nolimit` | A HEAD that takes too long means "missing" |
+| `.forgets` | A file that couldn't be read is "missing" for a while, whatever a HEAD says |
+| `.breaker` | So is one whose read the open breaker ended before R2 was asked |
+
+Not in it: time. That the day's margin outlasts a build, and that a client asks again within the minute
+in which a failed file is remembered, are assumed. Nor are there several clients at once, files of different sizes,
+parts of a file, when the breaker opens and closes, or the action cache. The disk loses files at most twice, as a build that
+loses them for ever can't end.
+
+## FairSlots
+
+The proxy forwards only as many Execute calls as the machines awake can work on, and holds the rest. A free slot
+goes to the tenant with the fewest, and between equals to the one that was served least recently. Calls for one
+action share a slot.
+
+- `NoIdleSlot`: no call is held while a slot is free, so a tenant alone gets every slot.
+- `OneSlotEach`: no slot is leaked, and forwarded calls for the same work have exactly one.
+- `CapKept`: no Execute call goes above the cap. WaitExecution may.
+- `FewestFirst`, `TakeTurns`: the two halves of the rule for a free slot.
+- `EveryCallServed`: every held call is forwarded in the end or its client leaves, if no action is asked for without a
+  break for ever.
+- `HeldWakes`: while calls are held, an executor wakes.
+
+| Config | What it shows |
+| --- | --- |
+| `.arrival` | The rule before: a tie went to the call that came first, so a tenant with many calls waiting got slot after slot |
+| `.fifo`, `.tie` | First in, first out isn't fair, and a tie that always goes the same way starves a tenant |
+| `.leak` | A call that leaves as it is let through must give its slot back |
+| `.nohandover` | A slot must go to another call for the same action when its owner ends |
+| `.nowake` | The scaler must count held calls, as Buildfarm's own queue stays empty |
+| `.overcap` | One slot too many with two machines is noticed |
+| `.resume` | Known limit: a WaitExecution after a broken connection goes above the cap |
+| `.twice` | Known limit: an action takes two slots when one of its two callers comes back with WaitExecution |
+| `.relay` | Known limit: calls for one action that never stop coming keep its slot for ever |
+
+Not in it: time, so neither how long a call waits nor how long an executor stays awake; the keepalives of held calls;
+a restart of the proxy or of Buildfarm; an executor that is asked to wake and never comes; how many slots a machine
+should have; more than two tenants. The quick configs have three or four calls, the slow ones five.

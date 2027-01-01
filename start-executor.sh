@@ -19,7 +19,7 @@ fi
 key=${GROTZ_KEY:-}
 [[ ${#key} -ge 32 ]] || { echo "start-executor: GROTZ_KEY (the main machine's key) must be set" >&2; exit 1; }
 # A volume with Valkey's directory was a main machine's (start.sh). The only reason to run here on one is
-# that `pool.sh adopt-main` turned that machine into an executor; anything else is a mistake that would
+# that `grotz pool adopt-main` turned that machine into an executor; anything else is a mistake that would
 # delete a cache.
 if [[ -e /data/redis && ${DROP_MAIN_DATA:-} != yes ]]; then
   echo "start-executor: /data is a main machine's (it has Valkey's data); refusing to run without DROP_MAIN_DATA=yes, which deletes it" >&2
@@ -122,6 +122,9 @@ stop() {
   if kill -0 "$worker" 2> /dev/null; then
     kill -KILL "$worker" 2> /dev/null || true
     echo "start-executor: the worker did not stop in 100 s, so the next start is empty"
+  elif [[ $signal == TERM && ! -f /data/worker/cache/lru.txt ]]; then
+    # It writes the list of its files last. Without it, the next start would have to read them all.
+    echo "start-executor: stopped, but the cache could not be saved, so the next start is empty"
   elif [[ $signal == TERM ]]; then
     sync -f /data && echo "$image" > /data/clean && sync -f /data
     echo "start-executor: stopped, cache kept"
