@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,16 +34,30 @@ type bucketServer struct {
 func newBucketServer(t *testing.T) (*bucketServer, *s3Bucket) {
 	t.Helper()
 	b := &bucketServer{objects: map[string][]byte{}, calls: map[string]int{}}
-	b.Server = httptest.NewServer(b)
-	t.Cleanup(func() {
-		b.CloseClientConnections()
-		b.Close()
-	})
-	bucket := &s3Bucket{Endpoint: b.URL, Bucket: "blobs", KeyID: "id", SecretKey: "secret", Region: "auto"}
+	b.Server = httptest.NewTestServer(t, b)
+	bucket := &s3Bucket{Endpoint: "http://bucket", Bucket: "blobs", KeyID: "id", SecretKey: "secret", Region: "auto"}
 	if err := bucket.open(); err != nil {
 		t.Fatal(err)
 	}
+	dialTest(t, b.Server, bucket.client.Transport.(*http.Transport))
 	return b, bucket
+}
+
+// dialTest connects a transport to a test server, in memory: a test in a synctest bubble then has a clock of
+// its own, which only moves when everything waits. So what such a test measures doesn't depend on the machine.
+func dialTest(t *testing.T, server *httptest.Server, transport *http.Transport) {
+	dial := server.Client().Transport.(*http.Transport).DialContext
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(ctx, network, address)
+		if err == nil { // otherwise it takes all that is sent, whether the other end reads it or not
+			conn.(interface{ SetReadBufferSize(int) }).SetReadBufferSize(64 << 10)
+		}
+		return conn, err
+	}
+	t.Cleanup(func() {
+		server.CloseClientConnections()
+		transport.CloseIdleConnections()
+	})
 }
 
 func (b *bucketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
