@@ -1,0 +1,583 @@
+A cached file that can't be opened (#126).
+
+- A read whose open fails for another reason than a missing file (no descriptor left, for one) deletes
+  nothing and fails with that error, which reaches the client as UNKNOWN; Bazel tries again. Before, the
+  file and its entry were removed, also under the actions that used them.
+- A missing file of an entry that nothing uses: as before, the entry goes and the index is told, once.
+- A missing file of an entry in use: the read is "not found" and the index is told, once. The entry stays,
+  marked as lost, until the actions that hold it have released it. Before, it was removed, unlinking it met
+  a null pointer, and the release at an action's end stopped at it. It stays rather than going into a
+  second table because all that counts references finds it by its key, and a write already gave a listed
+  entry without a file its file back. A lost entry isn't served or found, a write or fetch of its key
+  stores the file again and tells the index, and its size stays counted: the actions' links keep the
+  bytes. All of it changes under the cache's monitor, and files move into place only there.
+- A release goes on past an input whose entry is gone, and then throws.
+- A put that finds the file of a stored entry missing tells the index, after it has left the monitor, and
+  not if the key was stored again in the meantime.
+
+newInputRemovesNonExistentEntry used an entry with a reference; it now has none, which is what it tests.
+
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index 172634b..ef685d2 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -439,7 +439,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+         return false;
+       }
+     }
+-    if (entry != null && (digest.getSize() < 0 || digest.getSize() == entry.size)) {
++    if (entry != null
++        && !entry.lost
++        && (digest.getSize() < 0 || digest.getSize() == entry.size)) {
+       if (result != null) {
+         result.mergeFrom(DigestUtil.toDigest(digest)).setSizeBytes(entry.size);
+       }
+@@ -499,6 +501,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   }
+ 
+   private boolean entryExists(Entry e) {
++    if (e.lost) {
++      return false;
++    }
+     if (!e.existsDeadline.isExpired()) {
+       return true;
+     }
+@@ -589,8 +594,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     Entry e = getEntry(key);
+     if (e != null) {
+       InputStream input = null;
++      Path path = getPath(digest, key);
+       try {
+-        input = compressorInputStream(compressor, Files.newInputStream(getPath(digest, key)));
++        input = compressorInputStream(compressor, Files.newInputStream(path));
+         input.skip(offset);
+       } catch (IOException ioEx) {
+         if (!(ioEx instanceof NoSuchFileException)) {
+@@ -599,21 +605,25 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+               Level.WARNING,
+               format("error opening %s at %d", DigestUtil.toString(digest), offset),
+               ioEx);
++          // This says nothing of the file (there can be no descriptor left, for one): it stays, and
++          // the caller can try again.
++          if (input != null) {
++            input.close();
++          }
++          throw ioEx;
+         }
+ 
+         if (e.referenceCount >= 0) {
+-          boolean removed = false;
++          boolean lost = false;
+           synchronized (this) {
+-            invalidateWrite(digest);
+-            // The entry can have expired since it was found, and its key can be stored again. The
+-            // removal would then delete the new entry's file.
+-            if (storage.get(key) == e) { // Intentional reference comparison
+-              safeStorageRemoval(digest, key);
+-              unlinkEntry(e);
+-              removed = true;
++            // The entry can have expired since it was found, and its key can be stored again, or a
++            // write can have given it its file back. Files move there only under this monitor.
++            if (storage.get(key) == e // Intentional reference comparison
++                && Files.notExists(path)) {
++              lost = loseEntry(e);
+             }
+           }
+-          if (removed && !storage.containsKey(key)) {
++          if (lost && !isStored(key)) {
+             onExpire.accept(ImmutableList.of(digest));
+           }
+           e = null;
+@@ -1678,19 +1688,36 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+   @SuppressWarnings("NonAtomicOperationOnVolatileField")
+   protected int decrementInputReferences(Iterable<String> inputFiles) {
+     int entriesDereferenced = 0;
++    RuntimeException fault = null;
+     for (String input : inputFiles) {
+-      checkNotNull(input);
+-      Entry e = storage.get(input);
+-      if (e == null) {
+-        throw new IllegalStateException(input + " has been removed with references");
+-      }
+-      if (!e.key.equals(input)) {
+-        throw new RuntimeException("ERROR: entry retrieved: " + e.key + " != " + input);
++      try {
++        checkNotNull(input);
++        Entry e = storage.get(input);
++        if (e == null) {
++          throw new IllegalStateException(input + " has been removed with references");
++        }
++        if (!e.key.equals(input)) {
++          throw new RuntimeException("ERROR: entry retrieved: " + e.key + " != " + input);
++        }
++        if (e.decrementReference(header)) {
++          entriesDereferenced++;
++          unreferencedEntryCount++;
++        }
++      } catch (RuntimeException e) {
++        // the other inputs would stay referenced until a restart
++        if (fault == null) {
++          fault = e;
++        } else {
++          fault.addSuppressed(e);
++        }
+       }
+-      if (e.decrementReference(header)) {
+-        entriesDereferenced++;
+-        unreferencedEntryCount++;
++    }
++    if (fault != null) {
++      // callers notify only after a return
++      if (entriesDereferenced > 0) {
++        notify();
+       }
++      throw fault;
+     }
+     return entriesDereferenced;
+   }
+@@ -1747,6 +1774,41 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     // but we're only called in contexts where it doesn't exist...
+   }
+ 
++  /**
++   * For an entry whose file is gone. Unreferenced, it is dropped. Referenced, it stays, marked as
++   * lost: the actions that hold it have their own links to the file and must find the entry to
++   * release it. A lost entry isn't served or reported as present, and a write of its key gives it a
++   * file again. Only the first loss forgets the completed write: a later one would cancel the write
++   * that brings the file back.
++   *
++   * @return whether the entry was not known to be lost, and its expiration is still to be reported
++   */
++  @GuardedBy("this")
++  private boolean loseEntry(Entry e) throws IOException {
++    boolean first = !e.lost;
++    e.lost = true;
++    if (first && !e.key.endsWith("_dir")) {
++      invalidateWrite(entryDigest(e.key, e.size));
++    }
++    if (e.referenceCount == 0) {
++      storage.remove(e.key);
++      unlinkEntry(e);
++    }
++    return first;
++  }
++
++  /** References an entry that was there before its file was moved into place. */
++  @GuardedBy("this")
++  protected void referenceRestored(String key) throws IOException {
++    storage.get(key).lost = false;
++    checkState(referenceIfExists(key), "storage conflict with key %s", key);
++  }
++
++  private boolean isStored(String key) {
++    Entry e = storage.get(key);
++    return e != null && !e.lost;
++  }
++
+   protected String getDirectoryKey(Digest digest) {
+     return digestFilename(digest) + "_dir";
+   }
+@@ -2023,7 +2085,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           } catch (IOException ioEx) {
+             interrupted = causedByInterrupted(ioEx);
+           }
+-          invalidateWrite(fileEntryKey.digest());
++          if (!e.lost) { // or it was done then, and the file's next write can be open
++            invalidateWrite(fileEntryKey.digest());
++          }
+         }
+       }
+       // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
+@@ -2505,10 +2569,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     }
+ 
+     if (!entryExists(e)) {
+-      Entry removedEntry = storage.remove(key);
+-      if (removedEntry != null) {
+-        unlinkEntry(removedEntry);
+-      }
++      loseEntry(e);
+       return false;
+     }
+ 
+@@ -2572,7 +2633,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     boolean interrupted = false;
+     CacheFullException cacheFull = null;
+     Iterable<ListenableFuture<Digest>> expiredDigestsFutures;
++    boolean lost;
+     synchronized (this) {
++      lost = isStored(key); // if it can't be referenced, its file is gone
+       if (referenceIfExists(key)) {
+         return false;
+       }
+@@ -2603,7 +2666,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                       }
+                       FileEntryKey fileEntryKey = parseFileEntryKey(expiredKey, expiredEntry.size);
+                       if (fileEntryKey != null
+-                          && storage.containsKey(expiredKey)) { // stored again in the meantime
++                          // stored again in the meantime, or reported when its file was missed
++                          && (expiredEntry.lost || isStored(expiredKey))) {
+                         return immediateFuture(null);
+                       }
+                       expiredKeyCounter.inc();
+@@ -2633,6 +2697,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+         builder.add(digest);
+       }
+     }
++    if (lost && !key.endsWith("_dir") && !isStored(key)) {
++      builder.add(entryDigest(key, blobSizeInBytes));
++    }
+     Set<Digest> expiredDigests = builder.build();
+     if (!expiredDigests.isEmpty()) {
+       onExpire.accept(expiredDigests);
+@@ -2800,6 +2867,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+         // of the same key deletes it, and the entry then inserted for a file that isn't there, or
+         // the entry that was found could be gone before it is referenced.
+         boolean inserted = false;
++        boolean restored = false; // the index was told that the file is gone
+         try {
+           synchronized (CASFileCache.this) {
+             Path path = CASFileCache.this.getPath(actual, key);
+@@ -2809,7 +2877,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+               fileStoreMover.move(writePath, path);
+             }
+             if (listed) {
+-              checkState(referenceIfExists(key), "storage conflict with key %s", key);
++              restored = !isStored(key);
++              referenceRestored(key);
+             } else {
+               checkState(
+                   safeStorageInsertion(key, entry) == null, "storage conflict with key %s", key);
+@@ -2823,7 +2892,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           }
+         }
+ 
+-        if (!inserted) {
++        if (!inserted && !restored) {
+           log.log(Level.FINER, "lost the race to insert " + key);
+         } else if (writeWinner.get()) {
+           log.log(Level.FINER, "won the race to insert " + key);
+@@ -2847,6 +2916,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     final long size;
+     int referenceCount;
+     Deadline existsDeadline;
++    // its file is gone, and the index knows; written under the cache's monitor
++    volatile boolean lost = false;
+ 
+     private Entry() {
+       key = null;
+diff --git a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
+index 9f57d7c..8b905ee 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
++++ b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
+@@ -317,7 +317,13 @@ public class DirectoryEntryCFC extends CASFileCache {
+             }
+           }
+           Entry e = new Entry(key, blobSizeInBytes, Deadline.after(10, HOURS));
+-          safeStorageInsertion(key, e);
++          synchronized (this) {
++            if (safeStorageInsertion(key, e) != null) {
++              // the directory was gone while actions held its entry, which has it back now
++              referenceRestored(key);
++              dischargeAndNotify(key, blobSizeInBytes);
++            }
++          }
+           return immediateFuture(result);
+         },
+         service);
+diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+index b88c5aa..4541b49 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+@@ -1066,6 +1066,7 @@ class CASFileCacheTest {
+     Digest nonexistentDigest = DIGEST_UTIL.compute(ByteString.copyFromUtf8("file does not exist"));
+     String nonexistentKey = fileCache.getKey(nonexistentDigest, false);
+     Entry entry = new Entry(nonexistentKey, 1, Deadline.after(10, SECONDS));
++    entry.referenceCount = 0;
+     entry.before = entry;
+     entry.after = entry;
+     storage.put(nonexistentKey, entry);
+@@ -1722,6 +1723,283 @@ class CASFileCacheTest {
+     verify(onExpire, times(1)).accept(ImmutableList.of(blob.getDigest()));
+   }
+ 
++  // Puts what can't be opened in the file's place. It works for root and in Jimfs; modes don't.
++  private static void replaceWithALinkToItself(Path path) throws IOException {
++    Files.delete(path);
++    Files.createSymbolicLink(path, path);
++  }
++
++  private void assertNotFound(Digest digest) {
++    assertThrows(
++        NoSuchFileException.class,
++        () -> fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0));
++  }
++
++  private Path putReferenced(ByteString content) throws IOException, InterruptedException {
++    Digest digest = DIGEST_UTIL.compute(content);
++    blobs.put(digest, content);
++    return fileCache.put(digest, /* isExecutable= */ false).path();
++  }
++
++  private void upload(ByteString content) throws IOException {
++    try (OutputStream out =
++        getWrite(DIGEST_UTIL.compute(content)).getOutput(1, SECONDS, () -> {})) {
++      content.writeTo(out);
++    }
++  }
++
++  @Test
++  public void readThatCannotOpenAFileKeepsIt() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("can't be opened now");
++    Digest digest = DIGEST_UTIL.compute(content);
++    for (int references = 1; references >= 0; references--) {
++      Path path = putReferenced(content);
++      if (references == 0) {
++        decrementReference(path);
++        decrementReference(path);
++      }
++      Entry entry = storage.get(digest.getHash());
++      replaceWithALinkToItself(path);
++
++      IOException e =
++          assertThrows(
++              IOException.class,
++              () -> fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0));
++
++      assertThat(e).isNotInstanceOf(NoSuchFileException.class);
++      assertThat(Files.isSymbolicLink(path)).isTrue();
++      assertThat(storage.get(digest.getHash())).isSameInstanceAs(entry);
++      assertThat(entry.referenceCount).isEqualTo(references);
++      assertThat(entry.lost).isFalse();
++
++      // the next read finds it
++      Files.delete(path);
++      Files.write(path, content.toByteArray());
++      try (InputStream in =
++          fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0)) {
++        assertThat(ByteString.readFrom(in)).isEqualTo(content);
++      }
++    }
++    verifyNoInteractions(onExpire);
++  }
++
++  @Test
++  public void readOfALostFileInUseIsNotFoundAndKeepsTheReferences() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("lost in use");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Path path = putReferenced(content);
++    Path other = putReferenced(ByteString.copyFromUtf8("another input"));
++    long size = fileCache.size();
++    // what this remembers must not complete the next upload
++    assertThat(getWrite(digest).isComplete()).isTrue();
++    Files.delete(path);
++
++    assertNotFound(digest);
++    assertNotFound(digest);
++
++    verify(onExpire, times(1)).accept(ImmutableList.of(digest));
++    assertThat(fileCache.contains(digest, /* result= */ null)).isFalse();
++    assertThat(
++            fileCache.findMissingBlobs(
++                ImmutableList.of(DigestUtil.toDigest(digest)), digest.getDigestFunction()))
++        .containsExactly(DigestUtil.toDigest(digest));
++
++    // an upload stores it, and the index hears of it
++    upload(content);
++    assertThat(Files.exists(path)).isTrue();
++    assertThat(fileCache.contains(digest, /* result= */ null)).isTrue();
++    verify(onPut, times(2)).accept(digest);
++    assertThat(fileCache.size()).isEqualTo(size);
++
++    // so does a fetch
++    Files.delete(path);
++    assertNotFound(digest);
++    fileCache.put(digest, /* isExecutable= */ false);
++    assertThat(Files.exists(path)).isTrue();
++    verify(onPut, times(3)).accept(digest);
++    verify(onExpire, times(2)).accept(ImmutableList.of(digest));
++    assertThat(fileCache.size()).isEqualTo(size);
++    assertThat(storage.get(digest.getHash()).referenceCount).isEqualTo(2);
++
++    decrementReference(path);
++    fileCache.decrementReferences(
++        ImmutableList.of(path.getFileName().toString(), other.getFileName().toString()),
++        ImmutableList.of(),
++        DIGEST_UTIL.getDigestFunction());
++    assertThat(fileCache.unreferencedEntryCount()).isEqualTo(2);
++  }
++
++  @Test
++  public void readOfALostFileDoesNotCancelTheUploadThatBringsItBack() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("lost, and on its way");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Files.delete(putReferenced(content));
++    assertNotFound(digest);
++
++    Write write = getWrite(digest);
++    try (OutputStream out = write.getOutput(1, SECONDS, () -> {})) {
++      assertNotFound(digest);
++      content.writeTo(out);
++    }
++
++    assertThat(write.getFuture().get()).isEqualTo(digest.getSize());
++    assertThat(fileCache.contains(digest, /* result= */ null)).isTrue();
++  }
++
++  @Test
++  public void expirationOfALostEntryIsNotReportedAgain() throws Exception {
++    ByteString content = ByteString.copyFrom(new byte[10000]);
++    Digest digest = DIGEST_UTIL.compute(content);
++    Path path = putReferenced(content);
++    Files.delete(path);
++    assertNotFound(digest);
++    decrementReference(path);
++
++    // doesn't fit beside it
++    fileCache.put(new Blob(ByteString.copyFrom(new byte[16384]), DIGEST_UTIL));
++
++    assertThat(storage.containsKey(digest.getHash())).isFalse();
++    assertThat(fileCache.size()).isEqualTo(16384);
++    verify(onExpire, times(1)).accept(ImmutableList.of(digest));
++    verifyNoMoreInteractions(onExpire);
++  }
++
++  @Test
++  public void putThatMissesTheFileReportsItOutsideTheLock() throws Exception {
++    AtomicBoolean locked = new AtomicBoolean(false);
++    doAnswer(
++            invocation -> {
++              locked.set(Thread.holdsLock(fileCache));
++              return null;
++            })
++        .when(onExpire)
++        .accept(any());
++    ByteString content = ByteString.copyFromUtf8("gone for good");
++    Digest digest = DIGEST_UTIL.compute(content);
++    for (int references = 0; references <= 1; references++) {
++      Path path = putReferenced(content);
++      if (references == 0) {
++        decrementReference(path);
++      }
++      Files.delete(path);
++      storage.get(digest.getHash()).existsDeadline = Deadline.after(0, SECONDS);
++      blobs.remove(digest); // and it can't be fetched again
++
++      assertThrows(
++          IOException.class, () -> fileCache.put(digest, /* isExecutable= */ false));
++
++      verify(onExpire, times(references + 1)).accept(ImmutableSet.of(digest));
++      assertThat(locked.get()).isFalse();
++      assertThat(fileCache.contains(digest, /* result= */ null)).isFalse();
++      assertThat(storage.containsKey(digest.getHash())).isEqualTo(references == 1);
++      assertThat(fileCache.size()).isEqualTo(references * TEST_BLOCK_SIZE);
++    }
++  }
++
++  @Test
++  public void putThatMissesTheFileDoesNotReportAKeyStoredAgain() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("stored again meanwhile");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Path path = putReferenced(content);
++    Files.delete(path);
++    Entry entry = storage.get(digest.getHash());
++    entry.existsDeadline = Deadline.after(0, SECONDS);
++    Blob expiring = new Blob(ByteString.copyFrom(new byte[20000]), DIGEST_UTIL);
++    fileCache.put(expiring);
++
++    // the put expires the other blob, and waits here without the lock
++    CountDownLatch storedAgain = new CountDownLatch(1);
++    expireService.execute(() -> awaitUninterruptibly(storedAgain));
++    Future<?> put = putService.submit(() -> fileCache.put(digest, /* isExecutable= */ false));
++    try {
++      while (!put.isDone() && storage.containsKey(expiring.getDigest().getHash())) {
++        Thread.sleep(1);
++      }
++      synchronized (fileCache) {
++        assertThat(entry.lost).isTrue();
++        // as the commit of another write does
++        Files.write(path, content.toByteArray());
++        entry.lost = false;
++      }
++    } finally {
++      storedAgain.countDown();
++    }
++    put.get();
++
++    verify(onExpire, times(1)).accept(ImmutableSet.of(expiring.getDigest()));
++    verifyNoMoreInteractions(onExpire);
++  }
++
++  @Test
++  public void releaseGoesOnPastAnInputWithoutAnEntry() throws Exception {
++    String first = putReferenced(ByteString.copyFromUtf8("first")).getFileName().toString();
++    String gone = putReferenced(ByteString.copyFromUtf8("gone")).getFileName().toString();
++    String last = putReferenced(ByteString.copyFromUtf8("last")).getFileName().toString();
++    storage.remove(gone);
++    // as a write that waits for room
++    Thread waiter =
++        new Thread(
++            () -> {
++              synchronized (fileCache) {
++                try {
++                  fileCache.wait();
++                } catch (InterruptedException e) {
++                  // the end of a failed test
++                }
++              }
++            });
++    waiter.start();
++    while (waiter.getState() != WAITING) {
++      Thread.sleep(1);
++    }
++
++    IllegalStateException e =
++        assertThrows(
++            IllegalStateException.class,
++            () ->
++                fileCache.decrementReferences(
++                    ImmutableList.of(first, gone, last),
++                    ImmutableList.of(),
++                    DIGEST_UTIL.getDigestFunction()));
++
++    assertThat(e).hasMessageThat().contains(gone);
++    assertThat(storage.get(first).referenceCount).isEqualTo(0);
++    assertThat(storage.get(last).referenceCount).isEqualTo(0);
++    assertThat(fileCache.unreferencedEntryCount()).isEqualTo(2);
++    waiter.join(SECONDS.toMillis(5));
++    boolean notified = !waiter.isAlive();
++    waiter.interrupt();
++    assertThat(notified).isTrue();
++  }
++
++  @Test
++  public void putDirectoryGivesAReferencedEntryItsLostDirectoryBack() throws Exception {
++    ByteString file = ByteString.copyFromUtf8("in a directory");
++    Digest fileDigest = DIGEST_UTIL.compute(file);
++    blobs.put(fileDigest, file);
++    Directory directory =
++        Directory.newBuilder()
++            .addFiles(
++                FileNode.newBuilder().setName("file").setDigest(DigestUtil.toDigest(fileDigest)))
++            .build();
++    Digest digest = DIGEST_UTIL.compute(directory);
++    Map<build.bazel.remote.execution.v2.Digest, Directory> index =
++        ImmutableMap.of(DigestUtil.toDigest(digest), directory);
++    Path path =
++        getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, putService)).path();
++    long size = fileCache.size();
++    String key = path.getFileName().toString();
++    Directories.remove(path, Files.getFileStore(root));
++    storage.get(key).existsDeadline = Deadline.after(0, SECONDS);
++
++    getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, putService));
++
++    assertThat(Files.exists(path.resolve("file"))).isTrue();
++    assertThat(storage.get(key).referenceCount).isEqualTo(2);
++    assertThat(fileCache.size()).isEqualTo(size);
++    verifyNoInteractions(onExpire);
++  }
++
+   @Test
+   public void emptyWriteIsComplete() throws IOException {
+     Write write = getWrite(DIGEST_UTIL.compute(ByteString.EMPTY));
