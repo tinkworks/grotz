@@ -80,7 +80,9 @@ jars=(buildfarm-server_deploy.jar buildfarm-shard-worker_deploy.jar)
 if $test; then
   "${bazel[@]}" test "${flags[@]}" --test_output=errors \
     //src/test/java/build/buildfarm/cas:tests \
+    //src/test/java/build/buildfarm/common:tests \
     //src/test/java/build/buildfarm/common/services:tests \
+    //src/test/java/build/buildfarm/instance/server:tests \
     //src/test/java/build/buildfarm/worker:tests \
     //src/test/java/build/buildfarm/worker/shard:tests
 fi
