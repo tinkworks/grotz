@@ -129,17 +129,26 @@ root as the key over `grotz-key/v1/owner/repo` (generation 0) or `grotz-key/v1/o
 `owner/repo=N` means only generation `N` does. `GROTZ_KEY` stays as it was, for clients that send no
 tenant. What one tenant can see of another's is under "What is and isn't isolated".
 
-`tenant.sh` runs this for you (it needs `fly`, `openssl` and `jq`). It takes the app's name from
-`~/.config/grotz/app`.
+`grotz tenant` runs this for you. It needs `fly`, signed in, and takes the app's name from
+`~/.config/grotz/app`. There is no release of it yet: install it from a copy of this repository, with
+[Rust](https://rustup.rs) (the version in `rust-toolchain.toml` is fetched by itself):
 
 ```bash
-./tenant.sh init-root                    # once: makes the root and sets GROTZ_ROOT on the app
-./tenant.sh add owner/repo               # prints the key and the lines for user.bazelrc
-./tenant.sh show owner/repo              # prints them again
-./tenant.sh rotate-key owner/repo        # a new key; the old one stops working
-./tenant.sh remove owner/repo --yes      # revokes the key; `add` later gives a new one
-./tenant.sh list                         # names and states, no keys
+cargo install --locked --path crates/grotz     # again after an update of the copy
+
+grotz tenant init-root                    # once: makes the root and sets GROTZ_ROOT on the app
+grotz tenant add owner/repo               # prints the key and the lines for user.bazelrc
+grotz tenant show owner/repo              # prints them again
+grotz tenant rotate-key owner/repo        # a new key; the old one stops working
+grotz tenant remove owner/repo --yes      # revokes the key; `add` later gives a new one
+grotz tenant list                         # names and states, no keys
 ```
+
+`./tenant.sh` still has the same commands (it needs `openssl` and `jq` too), with the same files, until the
+tool has made its first change on the app. From then on the script changes nothing, on any machine: it can't
+tell an older copy of the list from the newest. So it asks the app before each change, and refuses too if the app
+can't be asked. It goes once the rest of it is in the tool
+([#97](https://github.com/tinkworks/grotz/issues/97)).
 
 The key of a tenant that is new works at once, because it needs nothing on the app. `init-root`,
 `rotate-key`, `remove` and `add` of a removed tenant set a secret, which restarts the machine, so they
@@ -151,22 +160,33 @@ Two files in `~/.config/grotz`, both mode 600, are all there is to keep, and bot
 - `root`: never printed, never overwritten. `init-root` won't make a new one for an app that already has
   `GROTZ_ROOT`; copy the old file instead.
 - `revoked`: every tenant, its generation and whether it is revoked. Fly can't give a secret back, so
-  `GROTZ_REVOKED` is made from this file and replaced whole each time. Change tenants from one machine:
-  with an older copy, the next change would let revoked keys work again. With none, it refuses.
+  `GROTZ_REVOKED` is made from this file and replaced whole each time.
 
-`--dry-run` before the subcommand prints the commands, with the secrets and the shared app's name blotted
-out, and changes nothing.
+With an older copy of `revoked`, a change would let revoked keys work again. So each change also sets a secret
+named `GROTZ_LIST_<number>_<random>`, and the file has that name in a `marker` line. Before a change, `grotz`
+lists the names of the app's secrets. If it finds a marker that the file doesn't know, another machine changed
+tenants, and it refuses. It then says how to make one file of the two that keeps every revocation of both, and how
+to set it. Don't copy one over the other: each may have a removal that the other lacks. It also refuses without the
+file, if the app has a list. The first change that the tool makes on an app without a marker takes the file for the
+newest, and says so.
+
+Change tenants from one machine at a time. Only commands on the same machine keep each other out: `fly` has no
+command that takes a lease. `grotz` looks at the markers right before and right after it sets the list, so of two
+machines that change tenants at the same moment, at least one says that they clashed, and how to put it right.
+
+`--dry-run` (for `tenant.sh`, before the subcommand) prints the commands, with the secrets and the shared
+app's name blotted out, and changes nothing.
 
 #### Moving a repository to its key
 
 One repository at a time, and after the app is deployed from a version that knows tenants:
 
-1. Once: `./tenant.sh init-root`. Jobs of [mek](https://github.com/tinkworks/mek) derive their own keys, so
+1. Once: `grotz tenant init-root`. Jobs of [mek](https://github.com/tinkworks/mek) derive their own keys, so
    they need the same root as `MEK_GROTZ_ROOT`, set from the file without printing it, once mek sends the
    tenant ([mek#544](https://github.com/tinkworks/mek/issues/544)).
 2. In the repository, a pull request gives its actions the platform property `grotz-tenant=owner/repo`
    (`BUILD` and `.bazelrc`).
-3. `./tenant.sh add owner/repo`. Set the repository's `GROTZ_KEY` secret to the key, point `GROTZ_APP` at
+3. `grotz tenant add owner/repo`. Set the repository's `GROTZ_KEY` secret to the key, point `GROTZ_APP` at
    the shared app, and have the workflow's `user.bazelrc` step add
    `--remote_header=x-grotz-tenant=owner/repo`. Do the same in the laptop's `user.bazelrc`.
 4. The first build has no action cache hits, because its actions are new to grotz. The files are still in

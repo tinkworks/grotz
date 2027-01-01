@@ -426,6 +426,8 @@ tenant_key() {
 # would let a revoked key work again.
 read_list() {
   [[ -e $list_file ]] || return 0
+  # Those lines tell an older copy of the list from the newest, and this doesn't know how to keep them.
+  ! grep -q '^marker ' "$list_file" || die "$list_file is kept by 'grotz tenant' now; use that (README)"
   LC_ALL=C awk '
     (NF != 3 && NF != 4) || $1 !~ /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/ || $2 !~ /^[0-9]+$/ \
       || ($3 != "live" && $3 != "revoked") || seen[$1]++ { exit 1 }
@@ -442,12 +444,22 @@ entry() {
   done <<< "$list"
 }
 
-# need_list: refuses to change anything when the list file is gone but the app has one. A list made anew
-# would leave out who was revoked, and their keys would work again.
+# no_marker NAMES: refuses if they have a marker of `grotz tenant`, which then keeps the list. The file here may be from
+# before that, and setting it would let keys work again that were revoked since.
+no_marker() {
+  ! grep -q GROTZ_LIST_ <<< "$1" \
+    || die "the app's list of revoked tenants is kept by 'grotz tenant' now, and $list_file may be older; use that (README)"
+}
+
+# need_list: refuses to change anything when the app has a list that this file isn't, or the list file is gone but the
+# app has one. A list made anew would leave out who was revoked, and their keys would work again.
 need_list() {
-  [[ -z $dry && ! -e $list_file ]] || return 0
+  [[ -z $dry ]] || return 0
+  read_list > /dev/null # a broken one needs no look at the app
   local names
-  names=$(fly_out secrets list --app "$app") || die "no $list_file, and the app's secrets could not be listed to see whether it should exist"
+  names=$(fly_out secrets list --app "$app") || die "the app's secrets could not be listed to see whether $list_file is the newest list"
+  no_marker "$names"
+  [[ ! -e $list_file ]] || return 0
   if grep -qw GROTZ_REVOKED <<< "$names"; then
     die "the app has a GROTZ_REVOKED but there is no $list_file; copy that file here first (without it, revoked keys would work again)"
   fi
@@ -495,6 +507,12 @@ apply_secret() {
   if [[ -n $dry ]]; then
     printf "printf '%s=%%s\\\\n' '<redacted>' | fly secrets import --app '<redacted>'\n" "$1"
     return 0
+  fi
+  if [[ $1 == GROTZ_REVOKED ]]; then
+    # Again, as the wait can be long.
+    local names
+    names=$(fly_out secrets list --app "$app") || return
+    (no_marker "$names") || return
   fi
   set_secret "$1" "$2" --app "$app"
 }
@@ -636,6 +654,9 @@ init_root() {
   [[ -n $dry ]] || echo "tenant.sh: GROTZ_ROOT is set from $root_file"
 }
 
+# The pool's commands are moving to a program (README, "One for each tenant"); this stays for the others.
+hint() { echo "tenant.sh: 'grotz tenant $1' does this too, and will replace it (README)" >&2; }
+
 # A test sources this for the functions alone.
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
@@ -645,10 +666,12 @@ tenant=${2:-}
 case $cmd in
   create) die "no app is made for a tenant any more: run '$0 add owner/repo'" ;;
   list)
+    hint list
     list_tenants
     exit
     ;;
   init-root)
+    hint init-root
     init_root
     exit
     ;;
@@ -656,6 +679,9 @@ esac
 [[ -n $cmd && -n $tenant ]] || usage
 if [[ $tenant == */* ]]; then
   valid_pool_tenant "$tenant" || die "a tenant is owner/repo, each of letters, digits, ., _ and - (at most 200)"
+  case $cmd in
+    add | rotate-key | remove | show) hint "$cmd" ;;
+  esac
   case $cmd in
     add) add "$tenant" ;;
     rotate-key) rotate_pool_key "$tenant" ;;

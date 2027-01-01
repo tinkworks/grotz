@@ -1,0 +1,18 @@
+[package]
+name = "grotz-keys"
+description = "The keys of grotz's tenants, and the list of those that no longer work."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ring.workspace = true
+
+[dev-dependencies]
+tear-pbt.workspace = true
+
+[lints]
+workspace = true

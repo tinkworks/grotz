@@ -1,13 +1,21 @@
 #!/bin/bash
 # tenant.sh, with a fake `fly`: nothing leaves this machine. Needs jq and openssl.
+#
+#   test/tenant.sh                          tenant.sh
+#   GROTZ=target/ci/grotz test/tenant.sh    `grotz tenant` instead, for the parts about tenants of the pool
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+tool=("$here/tenant.sh")
+if [[ -n ${GROTZ:-} ]]; then
+  [[ -x $GROTZ && ! -d $GROTZ ]] || { echo "test/tenant.sh: no program at $GROTZ" >&2; exit 1; }
+  tool=("$GROTZ" tenant)
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin" "$work/tenants"
 
-# Every call is logged. FAKE_FAIL names a subcommand that fails, such as "deploy --app grotz-main".
+# Every call is logged. It knows the names of the app's secrets, as Fly does. FAKE_FAIL names a subcommand that fails, such as "deploy --app grotz-main".
 cat > "$work/bin/fly" <<'FAKE'
 #!/bin/bash
 echo "$*" >> "$FAKE_LOG"
@@ -18,8 +26,20 @@ fi
 case $1 in
   secrets)
     case $2 in
-      import) cat >> "$FAKE_LOG.stdin" ;;
-      list) printf '%s\n' "${FAKE_SECRETS:-}" ;;
+      import)
+        lines=$(cat)
+        printf '%s\n' "$lines" >> "$FAKE_LOG.stdin"
+        printf '%s\n' "$lines" | sed 's/=.*//' >> "$FAKE_LOG.names" ;;
+      unset)
+        for name in "$@"; do
+          sed "/^$name\$/d" "$FAKE_LOG.names" > "$FAKE_LOG.kept"
+          mv "$FAKE_LOG.kept" "$FAKE_LOG.names"
+        done ;;
+      list)
+        names=$(sort -u "$FAKE_LOG.names" 2> /dev/null; printf '%s\n' "${FAKE_SECRETS:-}")
+        if [[ $* == *--json ]]; then
+          printf '%s\n' "$names" | jq -R 'split(" ")[0] // empty | {name: ., digest: "abc"}' | jq -s .
+        else printf '%s\n' "$names"; fi ;;
     esac ;;
   machine)
     case $2 in
@@ -37,7 +57,8 @@ printf '#!/bin/bash\n:\n' > "$work/bin/sleep"
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH" FAKE_LOG="$work/log" GROTZ_TENANT_DIR="$work/tenants"
 export GROTZ_APP_FILE="$work/config/app" GROTZ_ROOT_FILE="$work/config/root" GROTZ_REVOKED_FILE="$work/config/revoked"
-unset GROTZ_DEPLOY_NOW GROTZ_FLY_ORG GROTZ_MAX_EXECUTORS
+export GROTZ_LOOK_SECONDS=0 # the tool's own `sleep`
+unset GROTZ_DEPLOY_NOW GROTZ_FLY_ORG GROTZ_MAX_EXECUTORS FLY
 
 fail() {
   echo "test/tenant.sh: $*" >&2
@@ -46,8 +67,12 @@ fail() {
   exit 1
 }
 count() { grep -c -- "$1" "$work/log" || true; }
-tenant() { "$here/tenant.sh" "$@" 2> "$work/err"; }
+# openssl_hmac KEY MESSAGE
+openssl_hmac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$1" | sed 's/^.*= *//'; }
+tenant() { "${tool[@]}" "$@" 2> "$work/err"; }
 
+# Tenants with their own app, and the HMAC in bash: only tenant.sh has these.
+if [[ -z ${GROTZ:-} ]]; then
 printf 'app=grotz-main\nkey=SECRETKEY\nexecutors=grotz-exec-one,grotz-exec-two\n' > "$work/tenants/acme"
 printf 'app=grotz-solo\nkey=SECRETKEY\nexecutors=\n' > "$work/tenants/solo"
 
@@ -115,11 +140,10 @@ hmac() { (source "$here/tenant.sh" && hmac_sha256 "$1" "$2"); }
 [[ $(hmac Jefe 'what do ya want for nothing?') == 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843 ]] || fail "RFC 4231 case 2"
 [[ $(hmac "$(printf '\xaa%.0s' {1..131})" 'Test Using Larger Than Block-Size Key - Hash Key First') \
   == 60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54 ]] || fail "RFC 4231 case 6"
-# openssl_hmac KEY MESSAGE
-openssl_hmac() { printf '%s' "$2" | openssl dgst -sha256 -hmac "$1" | sed 's/^.*= *//'; }
 for key in throwaway-key-of-32-characters!! "$(printf 'k%.0s' {1..64})" "$(printf 'L~"%.0s' {1..40})"; do
   [[ $(hmac "$key" grotz-key/v1/a/b) == "$(openssl_hmac "$key" grotz-key/v1/a/b)" ]] || fail "not openssl's HMAC"
 done
+fi
 
 # 9. The pool. `create` makes nothing.
 : > "$work/log"
@@ -166,14 +190,25 @@ out=$(tenant add o/repo) || fail "add failed: $(cat "$work/err")"
 cp "$work/log.argv" "$work/argv.add"
 has "$out" "$(key_of o/repo)" o/repo || fail "add did not print generation 0: $out"
 # The first one only looks whether the app has a list that is missing here.
-[[ $(cat "$work/log") == "secrets list --app grotz-pool" ]] || fail "adding a new tenant touched the app"
+[[ $(cat "$work/log") == "secrets list --app grotz-pool${GROTZ:+ --json}" ]] || fail "adding a new tenant touched the app"
 [[ $(tenant show o/repo) == "$out" && $(tenant add o/repo) == "$out" ]] || fail "show and add again differ"
 [[ $(ls -l "$work/config/revoked") == -rw-------* ]] || fail "the list is not mode 600"
 tenant add Other/x.y_z > /dev/null || fail "add of a second tenant failed"
 
 # secret_is VALUE: GROTZ_REVOKED was set once, to VALUE.
-secret_is() { [[ $(cat "$work/log.stdin") == "GROTZ_REVOKED=$1" && $(count '^secrets import --app grotz-pool') == 1 ]]; }
+# `grotz` sets a marker in the same call, and then it is the only one on the app.
+secret_is() {
+  [[ $(head -1 "$work/log.stdin") == "GROTZ_REVOKED=$1" && $(count '^secrets import --app grotz-pool') == 1 ]] || return 1
+  if [[ -z ${GROTZ:-} ]]; then
+    [[ $(wc -l < "$work/log.stdin") -eq 1 ]]
+  else
+    [[ $(wc -l < "$work/log.stdin") -eq 2 && $(tail -1 "$work/log.stdin") =~ ^GROTZ_LIST_[0-9]+_[0-9a-f]+=1$ \
+      && $(grep '^GROTZ_LIST_' "$work/log.names") == "$(tail -1 "$work/log.stdin" | sed 's/=.*//')" ]]
+  fi
+}
 fresh() { : > "$work/log" && : > "$work/log.stdin"; }
+# untouched: nothing was changed on the app. It may have been asked at the names of its secrets.
+untouched() { [[ -z $(grep -v "^secrets list --app grotz-pool${GROTZ:+ --json}$" "$work/log" || true) ]]; }
 
 fresh
 out=$(tenant rotate-key o/repo) || fail "rotate-key failed: $(cat "$work/err")"
@@ -192,7 +227,7 @@ secret_is o/repo || fail "remove set $(cat "$work/log.stdin")"
 fresh
 tenant remove o/repo --yes > /dev/null || fail "remove again failed"
 if tenant rotate-key o/repo; then fail "a revoked tenant's key was rotated"; fi
-[[ ! -s $work/log ]] || fail "nothing changed, but the app was touched"
+untouched || fail "nothing changed, but the app was touched"
 [[ $(tenant list) == $'Other/x.y_z live\no/repo revoked' ]] || fail "list: $(tenant list)"
 
 # Added again, it gets the next generation, never the revoked key's. The secret holds the whole list.
@@ -243,6 +278,9 @@ for args in 'add new/two' 'rotate-key o/repo' 'remove o/repo --yes'; do
 done
 [[ ! -e $work/config/revoked && $(count '^secrets import') == 0 ]] || fail "a change without the list did something"
 mv "$work/revoked.good" "$work/config/revoked"
+# With the list too, nothing is changed when the app can't be asked whether it is the newest.
+if FAKE_FAIL='secrets list' tenant rotate-key o/repo; then fail "went ahead without knowing whether the list is the newest"; fi
+[[ $(count '^secrets import') == 0 && $(tenant list) != *'not live'* ]] || fail "a change that was refused did something"
 
 cp "$work/config/revoked" "$work/revoked.good"
 echo 'broken' >> "$work/config/revoked"
@@ -253,7 +291,7 @@ cp "$work/revoked.good" "$work/config/revoked"
 
 # 11. No key or root was an argument of openssl or fly. (The test's own -hmac calls come after argv.add.)
 ! grep -q -e "$secret" "$work/argv.add" || fail "the root was in openssl's arguments"
-[[ -s $work/argv.add ]] || fail "openssl's arguments were not recorded"
+[[ -n ${GROTZ:-} || -s $work/argv.add ]] || fail "openssl's arguments were not recorded"
 : > "$work/log.argv"
 tenant rotate-key o/repo > /dev/null
 ! grep -q -e "$secret" "$work/log.argv" "$work/log" || fail "the root was in an argument"
@@ -268,7 +306,11 @@ for args in init-root 'add o/repo' 'add new/one' 'rotate-key o/repo' 'remove o/r
   diff -q "$work/config/revoked" "$work/revoked.good" > /dev/null || fail "--dry-run $args changed the list"
   ! grep -q -E -e "$secret|grotz-pool|[0-9a-f]{64}" <<< "$out$(cat "$work/err")" || fail "--dry-run $args shows a secret: $out"
 done
-[[ $(tenant --dry-run rotate-key o/repo) == *"printf 'GROTZ_REVOKED=%s\n' '<redacted>' | fly secrets import"* ]] || fail "--dry-run shows no command"
+out=$(tenant --dry-run rotate-key o/repo)
+# `grotz` sets a marker too.
+# shellcheck disable=SC2001 # the number is a pattern
+[[ -z ${GROTZ:-} ]] || out=$(sed 's/GROTZ_LIST_[0-9]*_<random>=1\\n//' <<< "$out")
+[[ $out == *"printf 'GROTZ_REVOKED=%s\n' '<redacted>' | fly secrets import"* ]] || fail "--dry-run shows no command"
 out=$(GROTZ_ROOT_FILE="$work/none" tenant --dry-run init-root) || fail "--dry-run init-root without a root failed"
 [[ $out == *'openssl rand'* && ! -e $work/none ]] || fail "--dry-run init-root made a root"
 
@@ -281,6 +323,84 @@ done
 printf 'app=grotz-pool\nkey=SECRETKEY\nexecutors=\n' > "$work/tenants/main"
 if tenant destroy main --yes; then fail "the pool's app was destroyed"; fi
 [[ ! -s $work/log ]] || fail "a refused command called fly"
+# old_list_refused: tenant.sh changes nothing with a list from before `grotz tenant` changed the app.
+old_list_refused() {
+  printf 'a/b 0 live\nz/z 0 live\n' > "$work/config/revoked"
+  fresh
+  for args in 'add new/two' 'rotate-key z/z' 'remove z/z --yes'; do
+    # shellcheck disable=SC2086
+    if "$here/tenant.sh" $args > /dev/null 2> "$work/err"; then fail "tenant.sh $args set an older list"; fi
+    grep -q "kept by 'grotz tenant' now" "$work/err" || fail "tenant.sh did not point to grotz: $(cat "$work/err")"
+  done
+  [[ $(grep -cv '^secrets list ' "$work/log") == 0 && $(cat "$work/config/revoked") == $'a/b 0 live\nz/z 0 live' ]] \
+    || fail "tenant.sh changed something with an older list"
+}
+if [[ -n ${GROTZ:-} ]]; then
+  # 14. An older copy of the list is refused, whatever the change, and the newest isn't. tenant.sh refuses both.
+  tenant remove new/one --yes > /dev/null || fail "remove failed"
+  cp "$work/config/revoked" "$work/revoked.newest"
+  cp "$work/revoked.good" "$work/config/revoked"
+  fresh
+  for args in 'add new/one' 'add o/other' 'rotate-key o/repo' 'remove o/repo --yes'; do
+    # shellcheck disable=SC2086
+    if tenant $args > /dev/null; then fail "$args went ahead with an older copy"; fi
+    grep -q "older copy.*marker $(grep '^GROTZ_LIST_' "$work/log.names")" "$work/err" || fail "did not say which copy is newer: $(cat "$work/err")"
+  done
+  untouched || fail "an older copy reached the app"
+  diff -q "$work/config/revoked" "$work/revoked.good" > /dev/null || fail "an older copy was changed"
+  cp "$work/revoked.newest" "$work/config/revoked"
+  if "$here/tenant.sh" list 2> "$work/err"; then fail "tenant.sh took a list with markers"; fi
+  grep -q 'grotz tenant' "$work/err" || fail "tenant.sh did not point to grotz"
+  tenant rotate-key o/repo > /dev/null || fail "the newest copy was refused: $(cat "$work/err")"
+  # One laptop removes a tenant with grotz, and another has tenant.sh and a list from before.
+  tenant add a/b > /dev/null || fail "add failed: $(cat "$work/err")"
+  tenant remove a/b --yes > /dev/null || fail "remove failed: $(cat "$work/err")"
+  cp "$work/config/revoked" "$work/revoked.newest"
+  old_list_refused
+
+  # 15. Two machines changed tenants. The older file has a removal of its own that isn't on the app. What the message
+  # says keeps both removals.
+  sed 's/^a\/b .*/a\/b 0 live/; s/^marker .*/marker GROTZ_LIST_1_aa/' "$work/revoked.newest" > "$work/config/revoked"
+  echo 'c/d 0 revoked remove' >> "$work/config/revoked"
+  if tenant remove c/d --yes > /dev/null; then fail "one of two files was taken"; fi
+  grep -q 'Keep both' "$work/err" || fail "no way to merge: $(cat "$work/err")"
+  cat "$work/config/revoked" "$work/revoked.newest" | awk '
+    $1 == "marker" { if (!seen[$2]++) print "marker", $2, "next"; next }
+    { if ($2 > n[$1]) n[$1] = $2; n[$1] += 0; if ($3 == "revoked") r[$1] = 1 }
+    END { for (t in n) print t, n[t], (r[t] ? "revoked" : "live") }' > "$work/merged"
+  cp "$work/merged" "$work/config/revoked"
+  fresh
+  # Already so in the file, but not on the app: it must be set all the same.
+  tenant remove a/b --yes > /dev/null || fail "the merged file was refused: $(cat "$work/err")"
+  [[ ,$(head -1 "$work/log.stdin" | cut -d= -f2-), == *,a/b,c/d,* ]] || fail "merging lost a removal: $(cat "$work/log.stdin")"
+  [[ $(grep -c '^marker ' "$work/config/revoked") == 1 ]] || fail "the merged file kept its old markers"
+  # A list of tenant.sh's, on an app without a marker: taken, and said.
+  sed '/^marker /d' "$work/config/revoked" > "$work/revoked.old" && cp "$work/revoked.old" "$work/config/revoked"
+  echo GROTZ_REVOKED > "$work/log.names"
+  fresh
+  tenant rotate-key o/repo > /dev/null || fail "the first change with a marker failed: $(cat "$work/err")"
+  grep -q 'taken for the newest' "$work/err" || fail "did not say that it took the file for the newest"
+  [[ $(grep -c '^GROTZ_LIST_' "$work/log.names") == 1 && $(grep -c '^marker ' "$work/config/revoked") == 1 ]] || fail "no marker"
+
+  if tenant show solo; then fail "show of an old tenant exited 0"; fi
+  grep -q 'tenant.sh still' "$work/err" || fail "did not point to tenant.sh"
+  echo "test/tenant.sh: ok, with $GROTZ"
+  exit
+fi
+# 14. `grotz tenant` keeps the list as soon as its marker is on the app.
+cp "$work/config/revoked" "$work/revoked.good"
+echo GROTZ_LIST_1_ab >> "$work/log.names"
+old_list_refused
+# Also when that happens while this waits.
+sed -i.bak '/^GROTZ_LIST_/d' "$work/log.names"
+# shellcheck disable=SC2016
+sed -i.bak 's/^  machine)$/  machine) echo GROTZ_LIST_1_ab >> "$FAKE_LOG.names"/' "$work/bin/fly"
+fresh
+if tenant rotate-key z/z > /dev/null; then fail "set the list over one that grotz had set meanwhile"; fi
+[[ $(count '^machine list') == 1 && $(count '^secrets import') == 0 ]] || fail "did not look again before setting the list"
+mv "$work/bin/fly.bak" "$work/bin/fly"
+cp "$work/revoked.good" "$work/config/revoked"
+fresh
 [[ $(tenant show solo) == *'x-grotz-key=SECRETKEY'* ]] || fail "show of an old tenant"
 tenant rotate-key solo > /dev/null || fail "rotate-key of an old tenant failed"
 [[ $(cat "$work/log.stdin") == GROTZ_KEY=* ]] || fail "an old tenant's key was not set"
