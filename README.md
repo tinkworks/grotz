@@ -145,8 +145,9 @@ grotz tenant list                         # names and states, no keys
 ```
 
 `./tenant.sh` still has the same commands (it needs `openssl` and `jq` too), with the same files, until the
-tool has made its first change on the app: then the script refuses the list, because it can't tell an older copy
-from the newest. It goes once the rest of it is in the tool
+tool has made its first change on the app. From then on the script changes nothing, on any machine: it can't
+tell an older copy of the list from the newest. So it asks the app before each change, and refuses too if the app
+can't be asked. It goes once the rest of it is in the tool
 ([#97](https://github.com/tinkworks/grotz/issues/97)).
 
 The key of a tenant that is new works at once, because it needs nothing on the app. `init-root`,
@@ -163,9 +164,11 @@ Two files in `~/.config/grotz`, both mode 600, are all there is to keep, and bot
 
 With an older copy of `revoked`, a change would let revoked keys work again. So each change also sets a secret
 named `GROTZ_LIST_<number>_<random>`, and the file has that name in a `marker` line. Before a change, `grotz`
-lists the names of the app's secrets. If it finds a marker that the file doesn't know, another machine has a newer
-copy, and it refuses until you copy that one. It also refuses without the file, if the app has a list. The first
-change that the tool makes on an app without a marker takes the file for the newest, and says so.
+lists the names of the app's secrets. If it finds a marker that the file doesn't know, another machine changed
+tenants, and it refuses. It then says how to make one file of the two that keeps every revocation of both, and how
+to set it. Don't copy one over the other: each may have a removal that the other lacks. It also refuses without the
+file, if the app has a list. The first change that the tool makes on an app without a marker takes the file for the
+newest, and says so.
 
 Change tenants from one machine at a time. Only commands on the same machine keep each other out: `fly` has no
 command that takes a lease. `grotz` looks at the markers right before and right after it sets the list, so of two

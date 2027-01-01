@@ -122,7 +122,7 @@ fn what_fly_says_is_shown_without_the_secrets() {
     let output = home.command("init-root").env("GROTZ_DEPLOY_NOW", "1").output().unwrap();
     let err = err(&output);
     assert!(!output.status.success() && output.stdout.is_empty());
-    assert!(err.contains("app <redacted>\nGROTZ_ROOT=<redacted>\ngrotz: GROTZ_ROOT was not set"), "{err}");
+    assert!(err.contains("app <redacted>\nGROTZ_ROOT=<redacted>\ngrotz: fly failed, so GROTZ_ROOT may not be set"), "{err}");
     assert!(!err.contains(ROOT) && !err.contains(APP), "{err}");
 }
 
@@ -157,4 +157,41 @@ fn a_reader_that_is_gone_is_no_panic() {
     child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
     child.wait().unwrap();
     assert!(!err.contains("panicked"), "{err}");
+}
+
+/// As flyctl does when it has saved the secrets and can't restart the machine.
+#[test]
+fn a_secret_that_was_set_by_a_fly_that_failed_is_not_said_to_be_unset() {
+    let home = Home::new("half", ASLEEP, "sed 's/=.*//' >> names; echo 'secrets were updated, but deployment failed' >&2; exit 1");
+    fs::write(home.config("revoked"), "a/b 0 live\n").unwrap();
+    let output = home.run("remove a/b --yes");
+    let text = err(&output);
+    assert!(!output.status.success() && text.contains("GROTZ_REVOKED is set, but the change may NOT be live"), "{text}");
+    assert!(text.contains("the old key may still work") && !text.contains("not set"), "{text}");
+}
+
+/// The same, but another machine has set its list just before.
+#[test]
+fn a_clash_is_said_when_fly_failed_too() {
+    let home = Home::new("half-clash", ASLEEP, "sed 's/=.*//' >> names; echo GROTZ_LIST_1_aa >> names; exit 1");
+    fs::write(home.config("revoked"), "a/b 0 live\n").unwrap();
+    let text = err(&home.run("remove a/b --yes"));
+    assert!(text.contains("another machine changed tenants at the same time") && text.contains("Keep both machines' files"), "{text}");
+}
+
+#[test]
+fn a_change_whose_old_marker_stays_is_live_for_every_command() {
+    let home = Home::new("unset", ASLEEP, KEEP);
+    assert!(home.run("add a/b").status.success() && home.run("rotate-key a/b").status.success());
+    let good = fs::read_to_string(home.0.join("fly")).unwrap();
+    fs::write(home.0.join("fly"), good.replace("\"secrets unset\")", "\"secrets unset\") exit 1 ;;\n  never)")).unwrap();
+    let output = home.run("rotate-key a/b");
+    assert!(output.status.success() && err(&output).contains("the change is live"), "{}", err(&output));
+    let shown = home.run("show a/b");
+    assert_eq!((err(&shown), &shown.stdout), (String::new(), &output.stdout));
+    assert_eq!(home.run("list").stdout, b"a/b live\n");
+    // The next change removes both.
+    fs::write(home.0.join("fly"), good).unwrap();
+    assert!(home.run("rotate-key a/b").status.success());
+    assert_eq!(fs::read_to_string(home.0.join("names")).unwrap().matches("GROTZ_LIST_").count(), 1);
 }

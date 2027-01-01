@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use grotz_keys::Revoked;
 use tear_pbt::prelude::*;
 
 use super::*;
 use crate::error::{Error, Result};
-use crate::live::{World, take};
+use crate::live::{World, take, take_one};
 
 fn markers(names: &[&str]) -> Markers {
     names.iter().map(|name| name.parse().unwrap()).collect()
@@ -34,17 +34,18 @@ fn a_new_tenant_needs_nothing_on_the_app() {
 #[test]
 fn the_list_has_a_change_before_the_app_does_and_forgets_the_old_marker_last() {
     let plan = of("marker GROTZ_LIST_1_ab\na/b 1 live\nc/d 4 revoked\n", Change::RotateKey, "a/b").unwrap();
-    let (old, new) = (markers(&["GROTZ_LIST_1_ab"]), "GROTZ_LIST_2_cd".parse::<Marker>().unwrap());
-    let both = markers(&["GROTZ_LIST_1_ab", "GROTZ_LIST_2_cd"]);
+    let old = markers(&["GROTZ_LIST_1_ab"]);
+    let new = NewMarker { marker: "GROTZ_LIST_2_cd".parse().unwrap(), beside: old.clone() };
     let list = |text: &str| Step::WriteTenants(Tenants::parse(text).unwrap());
     assert_eq!(
         plan.steps,
         [
             list("marker GROTZ_LIST_1_ab\nmarker GROTZ_LIST_2_cd next\na/b 2 live rotate-key\nc/d 4 revoked\n"),
             Step::WaitUntilIdle,
-            Step::CheckMarkers { expected: old.clone(), when: When::Before },
-            Step::SetSecret { name: "GROTZ_REVOKED", value: Secret::new("a/b=2,c/d"), marker: Some(new) },
-            Step::CheckMarkers { expected: both, when: When::After },
+            Step::CheckBefore(old.clone()),
+            Step::SetSecret { name: "GROTZ_REVOKED", value: Secret::new("a/b=2,c/d"), marker: Some(new.clone()) },
+            Step::CheckAfter(new),
+            list("marker GROTZ_LIST_1_ab\nmarker GROTZ_LIST_2_cd\na/b 2 live\nc/d 4 revoked\n"),
             Step::RemoveMarkers(old),
             list("marker GROTZ_LIST_2_cd\na/b 2 live\nc/d 4 revoked\n"),
         ]
@@ -155,12 +156,11 @@ impl World for Model {
         }
         match step {
             Step::WriteTenants(list) => self.files[self.here] = Some(Tenants::parse(&list.to_string()).expect("it can be read back")),
-            Step::CheckMarkers { expected, .. } if *expected != self.markers => return Err(Error::new("another command")),
             Step::SetSecret { value, marker, .. } => {
                 let before = self.names.clone().map(|tenant| (self.works(&tenant), tenant));
                 // Malformed, it would keep the proxy from starting.
                 self.app = Some(value.expose().parse().expect("the proxy can read the list"));
-                self.markers.extend(marker.clone());
+                self.markers.extend(marker.iter().map(|new| new.marker.clone()));
                 for (worked, tenant) in before {
                     if let Some(worked) = worked
                         && self.works(&tenant) != Some(worked)
@@ -170,10 +170,39 @@ impl World for Model {
                 }
             }
             Step::RemoveMarkers(old) => self.markers.retain(|marker| !old.contains(marker)),
-            Step::WaitUntilIdle | Step::CheckMarkers { .. } | Step::KeepRoot { .. } => {}
+            Step::WaitUntilIdle | Step::CheckBefore(_) | Step::CheckAfter(_) | Step::KeepRoot { .. } => {}
         }
         if self.stop == Stop::After(now) { Err(Error::new("after")) } else { Ok(()) }
     }
+
+    fn markers(&mut self) -> Result<Markers> {
+        let now = self.taken;
+        self.taken += 1;
+        if matches!(self.stop, Stop::Before(at) | Stop::After(at) if at == now) {
+            Err(Error::new("check"))
+        } else {
+            Ok(self.markers.clone())
+        }
+    }
+}
+
+/// One file of two, made as `tenant::merge` tells a person to.
+fn merged(files: [&Tenants; 2]) -> Tenants {
+    let texts = files.map(Tenants::to_string);
+    let mut markers = BTreeSet::new();
+    let mut tenants: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
+    for line in texts.iter().flat_map(|text| text.lines()) {
+        let words: Vec<&str> = line.split(' ').collect();
+        if words[0] == "marker" {
+            markers.insert(format!("marker {} next\n", words[1]));
+        } else {
+            let tenant = tenants.entry(words[0]).or_default();
+            *tenant = (tenant.0.max(words[1].parse().unwrap()), tenant.1 || words[2] == "revoked");
+        }
+    }
+    let tenants =
+        tenants.iter().map(|(name, (number, revoked))| format!("{name} {number} {}\n", if *revoked { "revoked" } else { "live" }));
+    Tenants::parse(&markers.into_iter().chain(tenants).collect::<String>()).unwrap()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,14 +221,18 @@ enum Op {
     Lose {
         at: usize,
     },
+    /// One machine gets one file made of both.
+    Merge {
+        at: usize,
+    },
 }
 
 fn ops() -> Gen<Vec<Op>> {
     let side = || gens::constant_from(vec![0usize, 1]);
     let stop = gens::frequency([
         (3, gens::constant(Stop::Nowhere)),
-        (1, gens::constant_from((0..7).map(Stop::Before).collect::<Vec<_>>())),
-        (1, gens::constant_from((0..7).map(Stop::After).collect::<Vec<_>>())),
+        (1, gens::constant_from((0..9).map(Stop::Before).collect::<Vec<_>>())),
+        (1, gens::constant_from((0..9).map(Stop::After).collect::<Vec<_>>())),
     ]);
     let change = gens::constant_from(vec![Change::Add, Change::RotateKey, Change::Remove]);
     let change = gens::tuple((change, side(), side(), gens::bool(), stop)).map(|(change, tenant, here, now, stop)| Op::Change {
@@ -209,12 +242,17 @@ fn ops() -> Gen<Vec<Op>> {
         now,
         stop,
     });
-    let op = gens::frequency([(8, change), (2, side().map(|from| Op::Copy { from })), (1, side().map(|at| Op::Lose { at }))]);
+    let op = gens::frequency([
+        (8, change),
+        (2, side().map(|from| Op::Copy { from })),
+        (1, side().map(|at| Op::Lose { at })),
+        (1, side().map(|at| Op::Merge { at })),
+    ]);
     gens::vec(op, 0..=20)
 }
 
 /// No sequence of `add`, `rotate-key` and `remove` on two machines, each of which may stop at any step and be tried
-/// again or not, with the list file copied in any direction or lost at any time, makes a key work again that once
+/// again or not, with the list file copied in any direction, merged or lost at any time, makes a key work again that once
 /// stopped working. And whoever is told that a key works or is revoked is told the truth. One command runs at a time.
 #[test]
 fn a_revoked_key_never_works_again() {
@@ -233,6 +271,12 @@ fn a_revoked_key_never_works_again() {
                 }
                 Op::Lose { at } => {
                     model.files[at] = None;
+                    continue;
+                }
+                Op::Merge { at } => {
+                    if let [Some(one), Some(other)] = &model.files {
+                        model.files[at] = Some(merged([one, other]));
+                    }
                     continue;
                 }
             };
@@ -269,51 +313,104 @@ fn a_revoked_key_never_works_again() {
     .check();
 }
 
-/// Without a lock for all machines, two commands can overlap. In every order of their steps, at most one says that it
-/// succeeded; and if the other undid what it did, then that one says that they clashed.
+/// Without a lock for all machines, two commands can overlap. In every order of their steps, and whether or not either
+/// `fly` fails after it has set its list, at most one says that it succeeded; and if the other undid what it did, then
+/// that one says that they clashed. One file made of both, as the message tells, then has every revocation of both,
+/// and so has the app after the command that the message names.
 #[test]
-fn of_two_commands_that_overlap_one_says_so() {
-    const STEPS: u32 = 6;
+fn of_two_commands_that_overlap_one_says_so_and_merging_keeps_every_revocation() {
+    const STEPS: u32 = 7;
     let mut undone = 0;
-    // Bit by bit, which of the two takes the next step.
-    for order in (0u32..1 << (2 * STEPS)).filter(|order| order.count_ones() == STEPS) {
-        let mut model = Model::new();
-        let tenants = model.names.clone();
-        take(&of("", Change::Remove, "x/y").unwrap().steps, &mut model).unwrap();
-        model.files[1] = model.files[0].clone();
-        let mut left: [Option<Vec<Step>>; 2] = [None, None];
-        // What each command stopped at: itself before the first step, or a step.
-        let mut stopped: [Option<Option<Step>>; 2] = [None, None];
-        for turn in 0..2 * STEPS {
-            let who = usize::from(order >> turn & 1 == 1);
-            if stopped[who].is_some() {
-                continue;
-            }
-            model.here = who;
-            if left[who].is_none() {
-                // Looking at the app and writing the file are one turn here.
-                let Ok(plan) = model.plan(Change::Remove, &tenants[who], true) else {
-                    stopped[who] = Some(None);
-                    continue;
-                };
-                left[who] = Some(plan.steps);
-            }
-            let step = left[who].as_mut().unwrap().remove(0);
-            if model.step(&step).is_err() {
-                stopped[who] = Some(Some(step));
-            }
-        }
-        assert!(stopped.iter().any(Option::is_some), "{order:b}: both say that they succeeded");
-        for who in [0, 1] {
-            let done = stopped[who].is_none();
-            assert!(!done || left[who].as_ref().unwrap().is_empty(), "{order:b}: not all steps were taken");
-            if done && model.works(&tenants[who]).is_some() {
-                undone += 1;
-                let clash = matches!(&stopped[1 - who], Some(Some(Step::CheckMarkers { when: When::After, .. })));
-                assert!(clash, "{order:b}: {:?}", stopped[1 - who]);
+    let commands = [
+        [(Change::Remove, 0), (Change::Remove, 1)],
+        [(Change::Remove, 0), (Change::RotateKey, 0)],
+        [(Change::Remove, 0), (Change::RotateKey, 1)],
+    ];
+    for commands in commands {
+        for fails in [[false, false], [true, false], [false, true], [true, true]] {
+            // Bit by bit, which of the two takes the next step.
+            for order in (0u32..1 << (2 * STEPS)).filter(|order| order.count_ones() == STEPS) {
+                undone += overlap(commands, fails, order, STEPS);
             }
         }
     }
     // It does happen, which is why one command at a time is still the rule.
     assert!(undone > 0);
+}
+
+/// How many of the two commands said that they succeeded and were undone.
+fn overlap(commands: [(Change, usize); 2], fails: [bool; 2], order: u32, turns: u32) -> u32 {
+    let what = format!("{commands:?} {fails:?} {order:b}");
+    let mut model = Model::new();
+    let tenants = commands.map(|(_, tenant)| model.names[tenant].clone());
+    model.files[0] = Tenants::parse("a/b 0 live\na/b.c 0 live\n");
+    let start = model.plan(Change::Remove, &"x/y".parse().unwrap(), true).unwrap();
+    take(&start.steps, &mut model).unwrap();
+    model.files[1] = model.files[0].clone();
+
+    let mut plans: [Option<Plan>; 2] = [None, None];
+    let mut at = [0; 2];
+    // Whether each command stopped, and if so what the app showed.
+    let mut stopped: [Option<Option<Seen>>; 2] = [None, None];
+    for turn in 0..2 * turns {
+        let who = usize::from(order >> turn & 1 == 1);
+        if stopped[who].is_some() {
+            continue;
+        }
+        model.here = who;
+        if plans[who].is_none() {
+            // Looking at the app and writing the file are one turn here.
+            plans[who] = model.plan(commands[who].0, &tenants[who], true).ok();
+        }
+        let Some(plan) = &plans[who] else {
+            stopped[who] = Some(None);
+            continue;
+        };
+        let Some(step) = plan.steps.get(at[who]) else { continue };
+        at[who] += 1;
+        model.taken = 0;
+        model.stop = if fails[who] && matches!(step, Step::SetSecret { .. }) { Stop::After(0) } else { Stop::Nowhere };
+        stopped[who] = take_one(step, &mut model).err().map(|stopped| stopped.seen);
+    }
+    model.stop = Stop::Nowhere;
+
+    assert!(stopped.iter().any(Option::is_some), "{what}: both say that they succeeded");
+    let mut undone = 0;
+    for who in [0, 1] {
+        if stopped[who].is_some() {
+            continue;
+        }
+        let plan = plans[who].as_ref().unwrap();
+        assert_eq!(at[who], plan.steps.len(), "{what}: not all steps were taken");
+        if model.works(&tenants[who]) != plan.generation {
+            undone += 1;
+            assert_eq!(stopped[1 - who], Some(Some(Seen::Clash)), "{what}");
+        }
+    }
+
+    // What both files say is revoked, finished or not, and the generations they gave up.
+    let files = model.files.each_ref().map(|file| file.as_ref().unwrap());
+    let revoked: Vec<Tenant> = files.iter().flat_map(|f| f.iter().filter(|(_, e)| e.revoked).map(|(t, _)| t.clone())).collect();
+    let numbers: Vec<(Tenant, Generation)> = files.iter().flat_map(|f| f.iter().map(|(t, e)| (t.clone(), e.generation))).collect();
+    if plans[0].is_some() {
+        assert!(revoked.contains(&tenants[0]), "{what}: this machine's own remove");
+    }
+    for here in [0, 1] {
+        let mut model =
+            Model { files: [Some(merged(files)), None], markers: model.markers.clone(), app: model.app.clone(), ..Model::new() };
+        model.made = 10 + u32::try_from(here).unwrap();
+        // `x/y` is revoked in it, and `a/b.c` may be live: either command sets the list.
+        let (change, tenant) =
+            if here == 0 || revoked.contains(&model.names[1]) { (Change::Remove, "x/y") } else { (Change::Add, "a/b.c") };
+        let plan = model.plan(change, &tenant.parse().unwrap(), true).unwrap_or_else(|refusal| panic!("{what}: {refusal:?}"));
+        assert!(take(&plan.steps, &mut model).is_ok(), "{what}");
+        assert!(!model.files[0].as_ref().unwrap().is_unfinished() && model.markers.len() == 1, "{what}");
+        for tenant in &revoked {
+            assert_eq!(model.works(tenant), None, "{what}: {tenant}");
+        }
+        for (tenant, generation) in &numbers {
+            assert!(model.works(tenant).is_none_or(|works| works >= *generation), "{what}: {tenant}");
+        }
+    }
+    undone
 }

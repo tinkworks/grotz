@@ -207,8 +207,8 @@ secret_is() {
   fi
 }
 fresh() { : > "$work/log" && : > "$work/log.stdin"; }
-# untouched: nothing was changed on the app. `grotz` may have looked at the names of its secrets.
-untouched() { [[ -z $(grep -v "${GROTZ:+^secrets list --app grotz-pool --json$}" "$work/log" || true) ]] && [[ -n ${GROTZ:-} || ! -s $work/log ]]; }
+# untouched: nothing was changed on the app. It may have been asked at the names of its secrets.
+untouched() { [[ -z $(grep -v "^secrets list --app grotz-pool${GROTZ:+ --json}$" "$work/log" || true) ]]; }
 
 fresh
 out=$(tenant rotate-key o/repo) || fail "rotate-key failed: $(cat "$work/err")"
@@ -278,6 +278,9 @@ for args in 'add new/two' 'rotate-key o/repo' 'remove o/repo --yes'; do
 done
 [[ ! -e $work/config/revoked && $(count '^secrets import') == 0 ]] || fail "a change without the list did something"
 mv "$work/revoked.good" "$work/config/revoked"
+# With the list too, nothing is changed when the app can't be asked whether it is the newest.
+if FAKE_FAIL='secrets list' tenant rotate-key o/repo; then fail "went ahead without knowing whether the list is the newest"; fi
+[[ $(count '^secrets import') == 0 && $(tenant list) != *'not live'* ]] || fail "a change that was refused did something"
 
 cp "$work/config/revoked" "$work/revoked.good"
 echo 'broken' >> "$work/config/revoked"
@@ -320,6 +323,18 @@ done
 printf 'app=grotz-pool\nkey=SECRETKEY\nexecutors=\n' > "$work/tenants/main"
 if tenant destroy main --yes; then fail "the pool's app was destroyed"; fi
 [[ ! -s $work/log ]] || fail "a refused command called fly"
+# old_list_refused: tenant.sh changes nothing with a list from before `grotz tenant` changed the app.
+old_list_refused() {
+  printf 'a/b 0 live\nz/z 0 live\n' > "$work/config/revoked"
+  fresh
+  for args in 'add new/two' 'rotate-key z/z' 'remove z/z --yes'; do
+    # shellcheck disable=SC2086
+    if "$here/tenant.sh" $args > /dev/null 2> "$work/err"; then fail "tenant.sh $args set an older list"; fi
+    grep -q "kept by 'grotz tenant' now" "$work/err" || fail "tenant.sh did not point to grotz: $(cat "$work/err")"
+  done
+  [[ $(grep -cv '^secrets list ' "$work/log") == 0 && $(cat "$work/config/revoked") == $'a/b 0 live\nz/z 0 live' ]] \
+    || fail "tenant.sh changed something with an older list"
+}
 if [[ -n ${GROTZ:-} ]]; then
   # 14. An older copy of the list is refused, whatever the change, and the newest isn't. tenant.sh refuses both.
   tenant remove new/one --yes > /dev/null || fail "remove failed"
@@ -337,6 +352,28 @@ if [[ -n ${GROTZ:-} ]]; then
   if "$here/tenant.sh" list 2> "$work/err"; then fail "tenant.sh took a list with markers"; fi
   grep -q 'grotz tenant' "$work/err" || fail "tenant.sh did not point to grotz"
   tenant rotate-key o/repo > /dev/null || fail "the newest copy was refused: $(cat "$work/err")"
+  # One laptop removes a tenant with grotz, and another has tenant.sh and a list from before.
+  tenant add a/b > /dev/null || fail "add failed: $(cat "$work/err")"
+  tenant remove a/b --yes > /dev/null || fail "remove failed: $(cat "$work/err")"
+  cp "$work/config/revoked" "$work/revoked.newest"
+  old_list_refused
+
+  # 15. Two machines changed tenants. The older file has a removal of its own that isn't on the app. What the message
+  # says keeps both removals.
+  sed 's/^a\/b .*/a\/b 0 live/; s/^marker .*/marker GROTZ_LIST_1_aa/' "$work/revoked.newest" > "$work/config/revoked"
+  echo 'c/d 0 revoked remove' >> "$work/config/revoked"
+  if tenant remove c/d --yes > /dev/null; then fail "one of two files was taken"; fi
+  grep -q 'Keep both' "$work/err" || fail "no way to merge: $(cat "$work/err")"
+  cat "$work/config/revoked" "$work/revoked.newest" | awk '
+    $1 == "marker" { if (!seen[$2]++) print "marker", $2, "next"; next }
+    { if ($2 > n[$1]) n[$1] = $2; n[$1] += 0; if ($3 == "revoked") r[$1] = 1 }
+    END { for (t in n) print t, n[t], (r[t] ? "revoked" : "live") }' > "$work/merged"
+  cp "$work/merged" "$work/config/revoked"
+  fresh
+  # Already so in the file, but not on the app: it must be set all the same.
+  tenant remove a/b --yes > /dev/null || fail "the merged file was refused: $(cat "$work/err")"
+  [[ ,$(head -1 "$work/log.stdin" | cut -d= -f2-), == *,a/b,c/d,* ]] || fail "merging lost a removal: $(cat "$work/log.stdin")"
+  [[ $(grep -c '^marker ' "$work/config/revoked") == 1 ]] || fail "the merged file kept its old markers"
   # A list of tenant.sh's, on an app without a marker: taken, and said.
   sed '/^marker /d' "$work/config/revoked" > "$work/revoked.old" && cp "$work/revoked.old" "$work/config/revoked"
   echo GROTZ_REVOKED > "$work/log.names"
@@ -350,6 +387,20 @@ if [[ -n ${GROTZ:-} ]]; then
   echo "test/tenant.sh: ok, with $GROTZ"
   exit
 fi
+# 14. `grotz tenant` keeps the list as soon as its marker is on the app.
+cp "$work/config/revoked" "$work/revoked.good"
+echo GROTZ_LIST_1_ab >> "$work/log.names"
+old_list_refused
+# Also when that happens while this waits.
+sed -i.bak '/^GROTZ_LIST_/d' "$work/log.names"
+# shellcheck disable=SC2016
+sed -i.bak 's/^  machine)$/  machine) echo GROTZ_LIST_1_ab >> "$FAKE_LOG.names"/' "$work/bin/fly"
+fresh
+if tenant rotate-key z/z > /dev/null; then fail "set the list over one that grotz had set meanwhile"; fi
+[[ $(count '^machine list') == 1 && $(count '^secrets import') == 0 ]] || fail "did not look again before setting the list"
+mv "$work/bin/fly.bak" "$work/bin/fly"
+cp "$work/revoked.good" "$work/config/revoked"
+fresh
 [[ $(tenant show solo) == *'x-grotz-key=SECRETKEY'* ]] || fail "show of an old tenant"
 tenant rotate-key solo > /dev/null || fail "rotate-key of an old tenant failed"
 [[ $(cat "$work/log.stdin") == GROTZ_KEY=* ]] || fail "an old tenant's key was not set"

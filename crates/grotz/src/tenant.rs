@@ -10,8 +10,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::error::{Error, Result};
 use crate::files::{self, Lock};
 use crate::fly::Fly;
-use crate::live::{Live, look, take};
-use crate::plan::{self, Change, Given, Refusal, Step, When};
+use crate::live::{Live, Stopped, look, take};
+use crate::plan::{self, Change, Given, Refusal, Seen, Step};
 use crate::secret::Secret;
 use crate::settings::Settings;
 use crate::tenants::{Entry, Tenants};
@@ -140,10 +140,15 @@ pub(crate) fn change(settings: &Settings, dry: bool, change: Change, tenant: &Te
         show_steps(&plan.steps)?;
     } else {
         let mut live = Live { settings, fly, app: app.clone() };
-        take(&plan.steps, &mut live).map_err(|(step, error)| match stopped(settings, change, tenant, step) {
-            Some(why) => error.meaning(why),
-            None => error,
-        })?;
+        match take(&plan.steps, &mut live) {
+            Ok(()) => {}
+            // The change is live, and the file says so.
+            Err(Stopped { step: Step::RemoveMarkers(_), error, .. }) => {
+                let why = "the change is live. Only the marker of the list before it is still on the app; the next change removes it";
+                eprintln!("{}", error.meaning(why));
+            }
+            Err(at) => return Err(stopped(settings, change, tenant, at)),
+        }
     }
     match plan.generation {
         Some(generation) => report(dry, &app, root.as_ref(), tenant, generation),
@@ -163,8 +168,13 @@ fn refused(settings: &Settings, tenant: &Tenant, refusal: &Refusal) -> Error {
              tenants were last changed (without it, revoked keys would work again)"
         ),
         Refusal::OlderCopy(marker) => format!(
-            "{file} is an older copy: tenants were changed since, from another machine. Copy the file here from there, over this \
-             one; it is the one with the line 'marker {marker}' (with this one, revoked keys would work again). If that one is refused too, {}",
+            "{file} is an older copy, or one of two that were changed at the same time: the app has the list with the line \
+             'marker {marker}', which another machine set. Nothing was changed: with this file, revoked keys could work again. {}",
+            merge(settings)
+        ),
+        Refusal::Behind(marker) => format!(
+            "the app still shows {marker}, which is from before {file}. Fly's list of secrets can be a little behind: try again in \
+             a minute. If it stays so, another machine changed tenants at the same time. {}",
             merge(settings)
         ),
         Refusal::MarkerLost => format!(
@@ -174,38 +184,55 @@ fn refused(settings: &Settings, tenant: &Tenant, refusal: &Refusal) -> Error {
     })
 }
 
-/// What to do after two machines changed tenants at the same time: neither file knows the other's marker.
+/// What to do when this machine's file and another's each may have what the other lacks. A test does what it says
+/// (`plan/tests.rs`, `merged`; `test/tenant.sh`).
 fn merge(settings: &Settings) -> String {
     format!(
-        "make one file of the two machines' {}, with each 'marker' line of both once, and for each tenant the line with the higher \
-         number, or of two with the same number the revoked one. Put it on both machines, and run the command again",
+        "Keep both machines' files, and make one of them:\n\
+         - each 'marker' line that is in either, once, with the word next at its end\n\
+         - for each tenant that is in either, one line: its name, the higher of its two numbers, and the word revoked if it is \
+         revoked in either file, or else live\n\
+         Put it here as {}, and run 'grotz tenant remove OWNER/REPO --yes' for a tenant that is revoked in it, or 'grotz tenant \
+         add OWNER/REPO' for one that is live. Either sets the whole list. Then copy the file to the other machine, and make \
+         any change that is missing. A tenant that had a new key after its removal may be revoked again: 'add' gives it another",
         settings.tenants.display()
     )
 }
 
-/// What it means that a change stopped at this step, or `None` if the failure says it all.
-fn stopped(settings: &Settings, change: Change, tenant: &Tenant, step: &Step) -> Option<String> {
+/// What it means that a change stopped.
+fn stopped(settings: &Settings, change: Change, tenant: &Tenant, at: Stopped<'_>) -> Error {
     let (file, line) = (settings.tenants.display(), change.line(tenant));
-    match step {
-        Step::KeepRoot { .. } | Step::WriteTenants(_) => None,
-        Step::CheckMarkers { when: When::After, .. } => Some(format!(
-            "GROTZ_REVOKED was set, but it isn't sure that it is still this list. If fly only failed to answer, run '{line}' again. \
-             If another machine changed tenants at the same time, a key that was revoked may work: {}",
+    let old_key = |works: &str| match change {
+        Change::Add => format!("If its removal never went through, the old key {works}."),
+        Change::RotateKey | Change::Remove => format!("Until then the old key {works}."),
+    };
+    let finish = format!("It is kept in {file}; run '{line}' again to finish.");
+    let why = match (at.step, at.seen) {
+        (Step::SetSecret { .. } | Step::CheckAfter(_), Some(Seen::Clash)) => format!(
+            "another machine changed tenants at the same time, and the app has only one of the two lists, so a key that was \
+             revoked may work. {}",
             merge(settings)
-        )),
-        Step::RemoveMarkers(_) => {
-            Some(format!("the change is live, but the marker of the list before it is still on the app; run '{line}' again to finish"))
+        ),
+        (Step::SetSecret { .. }, Some(Seen::Set)) => format!(
+            "GROTZ_REVOKED is set, but the change may NOT be live: fly failed after that, so the machine may not have restarted \
+             with it. {} {finish}",
+            old_key("may still work")
+        ),
+        (Step::SetSecret { .. } | Step::CheckAfter(_), None) | (Step::CheckAfter(_), Some(_)) => format!(
+            "the change may NOT be live: GROTZ_REVOKED may be set or not, and the app's secrets don't show which. {} {finish}",
+            old_key("may still work")
+        ),
+        (Step::SetSecret { .. }, Some(Seen::NotSet)) => format!(
+            "the change is NOT live: fly failed, and the app doesn't show that GROTZ_REVOKED was set. {} {finish}",
+            old_key("still works")
+        ),
+        (Step::WaitUntilIdle | Step::CheckBefore(_), _) => {
+            format!("the change is NOT live: GROTZ_REVOKED was not set. {} {finish}", old_key("still works"))
         }
-        Step::WaitUntilIdle | Step::SetSecret { .. } | Step::CheckMarkers { when: When::Before, .. } => {
-            let meanwhile = match change {
-                Change::Add => "If its removal never went through, the old key still works.",
-                Change::RotateKey | Change::Remove => "Until then the old key still works.",
-            };
-            Some(format!(
-                "the change is NOT live: GROTZ_REVOKED was not set. {meanwhile} It is kept in {file}; run '{line}' again to finish."
-            ))
-        }
-    }
+        // These say it all.
+        (Step::KeepRoot { .. } | Step::WriteTenants(_) | Step::RemoveMarkers(_), _) => return at.error,
+    };
+    at.error.meaning(why)
 }
 
 pub(crate) fn show(settings: &Settings, dry: bool, tenant: &Tenant) -> Result<()> {
@@ -262,13 +289,13 @@ pub(crate) fn init_root(settings: &Settings, dry: bool) -> Result<()> {
         return show_steps(&steps);
     }
     let fly = Fly::new(settings.fly.clone(), vec![app.clone(), secret]);
-    take(&steps, &mut Live { settings, fly, app }).map_err(|(step, error)| {
-        if matches!(step, Step::KeepRoot { .. }) {
-            return error;
-        }
-        error.meaning(format!(
-            "GROTZ_ROOT was not set, so no tenant's key works yet. The root is kept in {root}; run 'grotz tenant init-root' again to finish."
-        ))
+    take(&steps, &mut Live { settings, fly, app }).map_err(|at| {
+        let what = match at.step {
+            Step::KeepRoot { .. } => return at.error,
+            Step::SetSecret { .. } => "fly failed, so GROTZ_ROOT may not be set, or not be live, and then no tenant's key works yet",
+            _ => "GROTZ_ROOT was not set, so no tenant's key works yet",
+        };
+        at.error.meaning(format!("{what}. The root is kept in {root}; run 'grotz tenant init-root' again to finish."))
     })?;
     say(&format!("grotz: GROTZ_ROOT is set from {root}\n"))
 }

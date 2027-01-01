@@ -444,12 +444,22 @@ entry() {
   done <<< "$list"
 }
 
-# need_list: refuses to change anything when the list file is gone but the app has one. A list made anew
-# would leave out who was revoked, and their keys would work again.
+# no_marker NAMES: refuses if they have a marker of `grotz tenant`, which then keeps the list. The file here may be from
+# before that, and setting it would let keys work again that were revoked since.
+no_marker() {
+  ! grep -q GROTZ_LIST_ <<< "$1" \
+    || die "the app's list of revoked tenants is kept by 'grotz tenant' now, and $list_file may be older; use that (README)"
+}
+
+# need_list: refuses to change anything when the app has a list that this file isn't, or the list file is gone but the
+# app has one. A list made anew would leave out who was revoked, and their keys would work again.
 need_list() {
-  [[ -z $dry && ! -e $list_file ]] || return 0
+  [[ -z $dry ]] || return 0
+  read_list > /dev/null # a broken one needs no look at the app
   local names
-  names=$(fly_out secrets list --app "$app") || die "no $list_file, and the app's secrets could not be listed to see whether it should exist"
+  names=$(fly_out secrets list --app "$app") || die "the app's secrets could not be listed to see whether $list_file is the newest list"
+  no_marker "$names"
+  [[ ! -e $list_file ]] || return 0
   if grep -qw GROTZ_REVOKED <<< "$names"; then
     die "the app has a GROTZ_REVOKED but there is no $list_file; copy that file here first (without it, revoked keys would work again)"
   fi
@@ -497,6 +507,12 @@ apply_secret() {
   if [[ -n $dry ]]; then
     printf "printf '%s=%%s\\\\n' '<redacted>' | fly secrets import --app '<redacted>'\n" "$1"
     return 0
+  fi
+  if [[ $1 == GROTZ_REVOKED ]]; then
+    # Again, as the wait can be long.
+    local names
+    names=$(fly_out secrets list --app "$app") || return
+    (no_marker "$names") || return
   fi
   set_secret "$1" "$2" --app "$app"
 }

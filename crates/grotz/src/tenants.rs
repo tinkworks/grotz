@@ -85,9 +85,11 @@ pub(crate) struct Tenants {
 pub(crate) enum Fit {
     /// Nothing else has changed the app since.
     Newest,
-    /// The app has this marker, which the list doesn't know: another copy of the list is newer.
+    /// The app has this marker, which the list doesn't know: tenants were changed with another copy of the list.
     Older(Marker),
-    /// The app lacks a marker that it had.
+    /// The list doesn't know this marker, but has been used with a later one: most likely Fly's answer is old.
+    Behind(Marker),
+    /// The app lacks every marker that it had.
     Lost,
 }
 
@@ -152,12 +154,17 @@ impl Tenants {
         Self { on_app: on_app.clone(), next: Markers::from([marker.clone()]), ..self }
     }
 
-    /// The list once it is on the app, with `marker` only. The app always gets the whole of it, so that finishes every
-    /// change.
+    /// The list once it is on the app, which has these markers. The app always gets the whole of it, so that finishes
+    /// every change.
     #[must_use]
-    pub(crate) fn finished(&self, marker: &Marker) -> Self {
+    pub(crate) fn finished(&self, on_app: Markers) -> Self {
         let entries = self.entries.iter().map(|(tenant, entry)| (tenant.clone(), Entry { unfinished: None, ..*entry })).collect();
-        Self { entries, on_app: Markers::from([marker.clone()]), next: Markers::new() }
+        Self { entries, on_app, next: Markers::new() }
+    }
+
+    /// Whether the app may have another list than this: a change isn't finished, or this was merged from two files.
+    pub(crate) fn is_unfinished(&self) -> bool {
+        !self.next.is_empty()
     }
 
     /// The markers that the app had when this was last used with it.
@@ -166,12 +173,17 @@ impl Tenants {
     }
 
     /// Whether this is the newest list there is, going by the markers on the app now.
+    ///
+    /// The marker of the newest list is on the app until a later one is, and a file that knows a marker has what the
+    /// list with it had. So knowing every one that is there is enough.
     pub(crate) fn fits(&self, now: &Markers) -> Fit {
-        if let Some(unknown) = now.iter().find(|marker| !self.on_app.contains(marker) && !self.next.contains(marker)) {
-            return Fit::Older(unknown.clone());
+        let unknown = now.iter().rev().find(|marker| !self.on_app.contains(marker) && !self.next.contains(marker));
+        match unknown {
+            Some(unknown) if self.on_app.last().is_some_and(|last| unknown.number < last.number) => Fit::Behind(unknown.clone()),
+            Some(unknown) => Fit::Older(unknown.clone()),
+            None if now.is_empty() && !self.on_app.is_empty() => Fit::Lost,
+            None => Fit::Newest,
         }
-        // Either the change under way never reached the app, or it did, with or without the old ones being gone.
-        if *now == self.on_app || !now.is_disjoint(&self.next) { Fit::Newest } else { Fit::Lost }
     }
 
     /// What the app must have.
@@ -228,7 +240,7 @@ mod tests {
         let setting = Tenants::parse("a/b 1 live add\n").unwrap().setting(&markers(&["GROTZ_LIST_7_ab"]), &marker);
         assert_eq!(setting.to_string(), "marker GROTZ_LIST_7_ab\nmarker GROTZ_LIST_8_0c next\na/b 1 live add\n");
         assert_eq!(Tenants::parse(&setting.to_string()), Some(setting.clone()));
-        assert_eq!(setting.finished(&marker).to_string(), "marker GROTZ_LIST_8_0c\na/b 1 live\n");
+        assert_eq!(setting.finished(Markers::from([marker])).to_string(), "marker GROTZ_LIST_8_0c\na/b 1 live\n");
     }
 
     #[test]
@@ -264,6 +276,11 @@ mod tests {
             assert_eq!(list.fits(&markers(older)), Fit::Older("GROTZ_LIST_2_c".parse().unwrap()), "{older:?}");
         }
         assert_eq!(list.fits(&Markers::new()), Fit::Lost);
+        // Fly's answer from before this list was set, or from before the older marker was removed.
+        let list = Tenants::parse("marker GROTZ_LIST_2_b\n").unwrap();
+        for behind in [&["GROTZ_LIST_1_a"][..], &["GROTZ_LIST_1_a", "GROTZ_LIST_2_b"]] {
+            assert_eq!(list.fits(&markers(behind)), Fit::Behind("GROTZ_LIST_1_a".parse().unwrap()), "{behind:?}");
+        }
         assert_eq!(Tenants::default().fits(&Markers::new()), Fit::Newest);
     }
 
