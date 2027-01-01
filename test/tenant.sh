@@ -165,7 +165,8 @@ has() {
 out=$(tenant add o/repo) || fail "add failed: $(cat "$work/err")"
 cp "$work/log.argv" "$work/argv.add"
 has "$out" "$(key_of o/repo)" o/repo || fail "add did not print generation 0: $out"
-[[ ! -s $work/log ]] || fail "adding a new tenant touched the app"
+# The first one only looks whether the app has a list that is missing here.
+[[ $(cat "$work/log") == "secrets list --app grotz-pool" ]] || fail "adding a new tenant touched the app"
 [[ $(tenant show o/repo) == "$out" && $(tenant add o/repo) == "$out" ]] || fail "show and add again differ"
 [[ $(ls -l "$work/config/revoked") == -rw-------* ]] || fail "the list is not mode 600"
 tenant add Other/x.y_z > /dev/null || fail "add of a second tenant failed"
@@ -231,6 +232,18 @@ out=$(tenant add o/repo) || fail "the second add failed"
 has "$out" "$(key_of 'o/repo#4')" o/repo || fail "finishing an add made another generation"
 
 # A list that can't be read whole sets nothing.
+# Without the list, but with GROTZ_REVOKED on the app, a change would forget who was revoked.
+mv "$work/config/revoked" "$work/revoked.good"
+: > "$work/log"
+for args in 'add new/two' 'rotate-key o/repo' 'remove o/repo --yes'; do
+  # shellcheck disable=SC2086 # the arguments
+  if FAKE_SECRETS='GROTZ_REVOKED  abc' tenant $args; then fail "$args went ahead without the list"; fi
+  # shellcheck disable=SC2086
+  if FAKE_FAIL='secrets list' tenant $args; then fail "$args went ahead without knowing of a list"; fi
+done
+[[ ! -e $work/config/revoked && $(count '^secrets import') == 0 ]] || fail "a change without the list did something"
+mv "$work/revoked.good" "$work/config/revoked"
+
 cp "$work/config/revoked" "$work/revoked.good"
 echo 'broken' >> "$work/config/revoked"
 fresh

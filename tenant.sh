@@ -54,6 +54,7 @@ list_file=${GROTZ_REVOKED_FILE:-$HOME/.config/grotz/revoked}
 dry=
 secret_words=()
 executors=()
+unset secret # exported by the caller, it would pass the root on to every child
 unfinished=
 
 die() {
@@ -367,7 +368,8 @@ load_root() {
   # Group and others must have no access.
   [[ $(ls -ldL "$root_file") == -r[w-]-------* ]] || die "$root_file is open to others; chmod 600 it"
   secret=$(cat "$root_file")
-  [[ $secret =~ ^[!-~]{32,}$ ]] || die "$root_file does not hold a root: at least 32 characters, no spaces"
+  # Not every character: `fly secrets import` drops quotes and what follows a #.
+  [[ $secret =~ ^[A-Za-z0-9+/=_.-]{32,}$ ]] || die "$root_file does not hold a root: at least 32 characters, only letters, digits and + / = _ . -"
   secret_words+=("$secret")
 }
 
@@ -440,6 +442,17 @@ entry() {
   done <<< "$list"
 }
 
+# need_list: refuses to change anything when the list file is gone but the app has one. A list made anew
+# would leave out who was revoked, and their keys would work again.
+need_list() {
+  [[ -z $dry && ! -e $list_file ]] || return 0
+  local names
+  names=$(fly_out secrets list --app "$app") || die "no $list_file, and the app's secrets could not be listed to see whether it should exist"
+  if grep -qw GROTZ_REVOKED <<< "$names"; then
+    die "the app has a GROTZ_REVOKED but there is no $list_file; copy that file here first (without it, revoked keys would work again)"
+  fi
+}
+
 # write_list: replaces the list file with stdin, whole or not at all.
 write_list() {
   local tmp
@@ -497,7 +510,8 @@ push_list() {
     END { print out }')
   if ! apply_secret GROTZ_REVOKED "$value"; then
     local meanwhile=
-    [[ $1 == add* ]] || meanwhile=" Until then the old key still works."
+    [[ $1 == add* ]] && meanwhile=" If its removal never went through, the old key still works." \
+      || meanwhile=" Until then the old key still works."
     echo "tenant.sh: the change is NOT live: GROTZ_REVOKED was not set.$meanwhile It is kept in $list_file; run '$0 $1' again to finish." >&2
     exit 1
   fi
@@ -522,6 +536,7 @@ add() {
   pool_app
   load_root
   lock
+  need_list
   entry "$1"
   if [[ -z $state ]]; then
     put "$1" 0 live # generation 0 needs nothing on the app
@@ -539,6 +554,7 @@ rotate_pool_key() {
   pool_app
   load_root
   lock
+  need_list
   entry "$1"
   if [[ -z $state ]]; then
     [[ -n $dry ]] || die "no tenant named $1; add it first"
@@ -558,6 +574,7 @@ remove() {
   [[ $2 == --yes ]] || die "remove revokes the key of $1; add --yes"
   pool_app
   lock
+  need_list
   entry "$1"
   if [[ $state == revoked && -z $change ]]; then
     echo "tenant.sh: $1 is revoked already"
@@ -602,7 +619,7 @@ init_root() {
       local names tmp
       names=$(fly_out secrets list --app "$app") || die "could not list the app's secrets"
       if grep -qw GROTZ_ROOT <<< "$names"; then
-        die "the app has a GROTZ_ROOT already; copy that root to $root_file (a new one would end every tenant's key)"
+        die "the app has a GROTZ_ROOT already; copy that root to $root_file, and the list of revoked tenants to $list_file (a new root would end every tenant's key)"
       fi
       (umask 077 && mkdir -p "$(dirname "$root_file")")
       tmp=$(umask 077 && mktemp "$root_file.XXXXXX")

@@ -152,10 +152,10 @@ Two files in `~/.config/grotz`, both mode 600, are all there is to keep, and bot
   `GROTZ_ROOT`; copy the old file instead.
 - `revoked`: every tenant, its generation and whether it is revoked. Fly can't give a secret back, so
   `GROTZ_REVOKED` is made from this file and replaced whole each time. Change tenants from one machine:
-  with a missing or older copy, the next change would let revoked keys work again.
+  with an older copy, the next change would let revoked keys work again. With none, it refuses.
 
-`--dry-run` before the subcommand prints the commands, with the secrets and the app's name blotted out,
-and changes nothing.
+`--dry-run` before the subcommand prints the commands, with the secrets and the shared app's name blotted
+out, and changes nothing.
 
 #### Moving a repository to its key
 
