@@ -741,6 +741,7 @@ Known limits:
 - When all connections break at once, Bazel asks for the actions that run already, and those calls are never
   held. Others may have got their slots, so for a while more than the limit is forwarded.
 - A call that breaks off while it is held goes to the back of its tenant's line.
+- A call whose client takes nothing of its answer for 30 seconds is ended, so that it gives its slot back.
 
 ## Against BuildBuddy
 

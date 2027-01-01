@@ -54,6 +54,8 @@ const (
 	waitPathSuffix = "Execution/WaitExecution"
 	// Requests of Execute and WaitExecution are a digest or a name. A larger one isn't looked into.
 	maxPeek = 4 << 10
+	// A client that takes none of its answer for this long loses the call, which would keep its slot.
+	answerPatience = 30 * time.Second
 )
 
 // ticket is an Execute or WaitExecution call, from its arrival to its end.
@@ -90,6 +92,8 @@ type admission struct {
 	closed  chan struct{}
 	closing sync.Once
 
+	patience time.Duration // answerPatience
+
 	now   func() time.Time                       // tests change these two
 	after func(d time.Duration) <-chan time.Time // the time between keepalives
 }
@@ -102,7 +106,7 @@ func newAdmission(fair, slots string, held *atomic.Int64) (*admission, error) {
 	a := &admission{
 		slots: slotsPerMachine, held: held, machines: 1,
 		shares: map[string]*share{}, lastTurn: map[string]uint64{}, working: map[string][]*ticket{},
-		closed: make(chan struct{}), now: time.Now, after: time.After,
+		closed: make(chan struct{}), patience: answerPatience, now: time.Now, after: time.After,
 	}
 	if slots != "" {
 		n, err := strconv.Atoi(slots)
@@ -331,7 +335,7 @@ func (a *admission) waitExecution(next http.Handler, w http.ResponseWriter, r *h
 		return
 	}
 	defer a.leave(a.resume(tenantOf(r.Context()), "operation "+name))
-	next.ServeHTTP(w, r)
+	next.ServeHTTP(&promptWriter{w, a.patience}, r)
 }
 
 func (a *admission) execute(next http.Handler, w http.ResponseWriter, r *http.Request) {
@@ -345,9 +349,11 @@ func (a *admission) execute(next http.Handler, w http.ResponseWriter, r *http.Re
 	t := a.arrive(tenantOf(r.Context()), work)
 	// Deferred: ReverseProxy ends a call that was cut off with a panic.
 	defer a.leave(t)
+	recorder, recorded := w.(interface{ setHeld(time.Duration) })
+	w = &promptWriter{w, a.patience} // also while it is held: its turn can come during a write
 	h, ok := a.hold(t, w, r)
-	if s, recorded := w.(interface{ setHeld(time.Duration) }); recorded {
-		s.setHeld(a.now().Sub(start))
+	if recorded {
+		recorder.setHeld(a.now().Sub(start))
 	}
 	if !ok {
 		return
@@ -470,6 +476,43 @@ func peekMessage(r *http.Request) []byte {
 		return nil
 	}
 	return append([]byte{}, frame[5:]...)
+}
+
+// promptWriter ends a call whose client takes nothing for a while. A slow one that takes some goes on.
+type promptWriter struct {
+	http.ResponseWriter
+	patience time.Duration
+}
+
+func (p *promptWriter) Unwrap() http.ResponseWriter { return p.ResponseWriter }
+
+func (p *promptWriter) Write(b []byte) (int, error) {
+	written := 0
+	for {
+		// Small pieces, so that the time is for each and not for a large answer.
+		piece := b[written:min(len(b), written+16<<10)]
+		n, err := 0, p.soon(func(to http.ResponseWriter) (err error) { _, err = to.Write(piece); return err })
+		if err == nil {
+			n = len(piece)
+		}
+		written += n
+		if err != nil || written == len(b) {
+			return written, err
+		}
+	}
+}
+
+// FlushError is what http.ResponseController calls.
+func (p *promptWriter) FlushError() error {
+	return p.soon(func(to http.ResponseWriter) error { return http.NewResponseController(to).Flush() })
+}
+
+func (p *promptWriter) soon(send func(http.ResponseWriter) error) error {
+	control := http.NewResponseController(p.ResponseWriter)
+	_ = control.SetWriteDeadline(time.Now().Add(p.patience))
+	err := send(p.ResponseWriter)
+	_ = control.SetWriteDeadline(time.Time{})
+	return err
 }
 
 // heldWriter takes Buildfarm's answer to a call that has got its headers, and a few Operations, already.

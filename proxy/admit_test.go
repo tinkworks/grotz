@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -468,6 +469,8 @@ func newFairRig(t *testing.T) *fairRig {
 		switch digest {
 		case "cut":
 			panic(http.ErrAbortHandler)
+		case "large":
+			_, _ = w.Write(grpcFrame(make([]byte, 16<<20))) // more than all the buffers on the way
 		case "slow":
 			select {
 			case <-rig.release:
@@ -815,6 +818,77 @@ func TestWaitExecutionWithoutAnEndTakesNoSlot(t *testing.T) {
 	long := within(t, "answer", rig.call(context.Background(), "WaitExecution", "b/b", grpcFrame(make([]byte, maxPeek))))
 	if long.status("Grpc-Status") != "8" {
 		t.Errorf("a long request: status %q", long.status("Grpc-Status"))
+	}
+}
+
+// A client that doesn't read its answer doesn't keep the slot.
+func TestAnAnswerThatNobodyTakesGivesItsSlotBack(t *testing.T) {
+	for _, method := range []string{"Execute", "WaitExecution"} {
+		rig := newFairRig(t)
+		rig.a.patience = 50 * time.Millisecond
+		message := appendField(nil, 6, []byte("large"))
+		if method == "WaitExecution" {
+			message = appendField(message, 1, []byte("shard/executions/1"))
+		}
+		request, _ := http.NewRequest(http.MethodPost, rig.url+"/build.bazel.remote.execution.v2.Execution/"+method,
+			bytes.NewReader(grpcFrame(message)))
+		request.Header.Set("Content-Type", "application/grpc")
+		request.Header.Set("tenant", "b/b")
+		response, err := rig.client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if digest := within(t, "call", rig.started); digest != "large" {
+			t.Fatalf("%q reached Buildfarm", digest)
+		}
+		got := within(t, "answer", rig.call(context.Background(), "Execute", "a/a", executeRequest("quick")))
+		if got.status("Grpc-Status") != "0" {
+			t.Errorf("%s: then another tenant got %q", method, got.status("Grpc-Status"))
+		}
+		if _, err := io.Copy(io.Discard, response.Body); err == nil {
+			t.Errorf("%s: the answer wasn't cut off", method)
+		}
+		response.Body.Close()
+	}
+}
+
+// deadlines notes what a promptWriter does, in order.
+type deadlines struct {
+	http.ResponseWriter
+	did  []string
+	fail error
+}
+
+func (d *deadlines) Write(b []byte) (int, error) {
+	d.did = append(d.did, fmt.Sprint(len(b)))
+	return len(b), d.fail
+}
+func (d *deadlines) FlushError() error { d.did = append(d.did, "flush"); return d.fail }
+func (d *deadlines) SetWriteDeadline(at time.Time) error {
+	if at.IsZero() {
+		d.did = append(d.did, "off")
+	} else {
+		d.did = append(d.did, "on")
+	}
+	return nil
+}
+
+// Each piece has the whole time, and none runs between two messages, however long an action takes.
+func TestPromptWriter(t *testing.T) {
+	d := &deadlines{}
+	p := &promptWriter{d, time.Minute}
+	if n, err := p.Write(make([]byte, 40<<10)); n != 40<<10 || err != nil {
+		t.Errorf("%d bytes, %v", n, err)
+	}
+	if err := http.NewResponseController(p).Flush(); err != nil {
+		t.Error(err)
+	}
+	if want := []string{"on", "16384", "off", "on", "16384", "off", "on", "8192", "off", "on", "flush", "off"}; !slices.Equal(d.did, want) {
+		t.Errorf("%v, want %v", d.did, want)
+	}
+	d.fail = io.ErrClosedPipe
+	if _, err := p.Write(make([]byte, 40<<10)); err != io.ErrClosedPipe {
+		t.Errorf("a failed write: %v", err)
 	}
 }
 
