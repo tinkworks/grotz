@@ -141,9 +141,28 @@ quiet
 pool count 2 || fail "count 2 again failed"
 ! grep -E '^(deploy|secrets import|apps create)' "$work/log" || fail "the second count changed something"
 
+# A new key goes to every executor, once.
+printf SECRETKEY2 > "$work/config/key"
+pool count 2 || fail "count 2 with a new key failed"
+[[ $(calls 'stdin: GROTZ_KEY=SECRETKEY2') == 2 && $(calls '^deploy --app grotz-exec') == 2 ]] || fail "a new key didn't reach both"
+pool count 2 || fail "count 2 after a new key failed"
+[[ $(calls '^deploy') == 0 ]] || fail "a key that had arrived was sent again"
+
 # 3. The cap, and removing only with --yes.
 if pool count 5; then fail "more than 4 executors"; fi
 if GROTZ_MAX_EXECUTORS=2 pool count 3; then fail "more than GROTZ_MAX_EXECUTORS"; fi
+if pool count 1; then fail "removed a volume without --yes"; fi
+# An executor at work is waited for: nothing is destroyed while the wait fails.
+if FAKE_FAIL='machine list --app grotz-exec-new2 --json' pool count 1 --yes; then fail "removed one without a look at it"; fi
+[[ $(calls '^apps destroy') == 0 ]] || fail "destroyed an executor that may be at work"
+# An app this fly can't see isn't gone.
+mv "$work/apps/grotz-exec-new2" "$work/hidden"
+if pool count 1; then fail "forgot an app it can't see"; fi
+mv "$work/hidden" "$work/apps/grotz-exec-new2"
+mv "$work/apps/grotz-main" "$work/hidden"
+if pool count 1 --yes; then fail "went ahead in another account"; fi
+mv "$work/hidden" "$work/apps/grotz-main"
+in_state executors=grotz-exec-new1,grotz-exec-new2
 if pool count 1; then fail "removed a volume without --yes"; fi
 ! changed || fail "count without --yes changed something"
 grep -q 'volume of 40 GB.*--yes' "$work/err" || fail "doesn't say what would go"
@@ -188,7 +207,11 @@ grep -qx "  CACHE_BYTES = \"$((81 * (1 << 30)))\"" "$work/apps/simee-exec/toml" 
 grep -qx '  DROP_MAIN_DATA = ""' "$work/apps/simee-exec/toml" || fail "an executor would delete a main machine's data"
 in_state executors=grotz-exec-new1,grotz-exec-new3,simee-exec
 
-# 7. adopt-main: only with --yes; resumed after a failure; sizes read from the volume.
+# 7. adopt-main: only with --yes; resumed after a failure; sizes read from the volume; only a grotz.
+if pool adopt-main simee --yes; then fail "adopted an app that isn't a grotz"; fi
+! changed || fail "changed an app that isn't a grotz"
+jq '.[0].config.env = {"IDLE_MINUTES":"10"}' "$work/apps/simee/machine" > "$work/new"
+mv "$work/new" "$work/apps/simee/machine"
 if pool adopt-main simee; then fail "adopt-main without --yes"; fi
 ! changed || fail "adopt-main without --yes changed something"
 grep -q '400 GB' "$work/err" || fail "doesn't name the volume's size"

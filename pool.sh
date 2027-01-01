@@ -13,7 +13,8 @@
 # Each executor is its own app, since Fly mounts a volume only in its app. The main app's name and key are
 # in $GROTZ_CONFIG_DIR (default ~/.config/grotz), in the files `app` and `key`. The pool is in the file
 # `pool` there, mode 600: executors=APP,APP in waking order, main_before=APP,APP (those that adopt-main
-# took), and link=, what was last set on the main app.
+# took), link=, what was last set on the main app, and keyed=ID:APP,APP, who has the main app's key as it is
+# now (ID is a hash of it).
 #
 # `count N` makes or removes executors until there are N, at most $GROTZ_MAX_EXECUTORS (4). The last ones
 # go first, with their volumes, which takes --yes. `deploy` deploys the main app from this copy, then every
@@ -45,7 +46,7 @@ exec_space=$((4 * gib))
 dry=
 ci=
 unfinished=
-main="" key="" link="" executors=() main_before=()
+main="" key="" link="" executors=() main_before=() keyed=() key_id=""
 
 work=$(mktemp -d)
 finish() {
@@ -130,6 +131,7 @@ load() {
   [[ -s $config/app && -s $config/key ]] || die "the main app's name and key must be in $config/app and $config/key"
   main=$(< "$config/app")
   key=$(< "$config/key")
+  key_id=$(printf %s "$key" | shasum -a 256 | cut -c1-16)
   [[ -f $state ]] || return 0
   local line
   while IFS= read -r line; do
@@ -137,13 +139,14 @@ load() {
       executors=*) IFS=, read -r -a executors <<< "${line#executors=}" ;;
       main_before=*) IFS=, read -r -a main_before <<< "${line#main_before=}" ;;
       link=*) link=${line#link=} ;;
+      "keyed=$key_id:"*) IFS=, read -r -a keyed <<< "${line#*:}" ;;
     esac
   done < "$state"
 }
 save() {
   [[ -z $dry ]] || return 0
-  (umask 077 && printf 'executors=%s\nmain_before=%s\nlink=%s\n' "$(join ${executors[@]+"${executors[@]}"})" \
-    "$(join ${main_before[@]+"${main_before[@]}"})" "$link" > "$state.tmp")
+  (umask 077 && printf 'executors=%s\nmain_before=%s\nlink=%s\nkeyed=%s\n' "$(join ${executors[@]+"${executors[@]}"})" \
+    "$(join ${main_before[@]+"${main_before[@]}"})" "$link" "$key_id:$(join ${keyed[@]+"${keyed[@]}"})" > "$state.tmp")
   mv "$state.tmp" "$state"
 }
 
@@ -282,7 +285,8 @@ deploy_executor() {
     && $(of_machine .config.env.MAIN_IMAGE_ID) == "$image_id" \
     && $(of_machine .config.env.CACHE_BYTES) == "$bytes" \
     && $(of_machine .config.env.DROP_MAIN_DATA) == "$drop" \
-    && $(machine_image) == "${image%@*}" ]]; then
+    && $(machine_image) == "${image%@*}" ]] \
+    && { [[ -n $ci ]] || has "$app" ${keyed[@]+"${keyed[@]}"}; }; then
     return 0
   fi
   sed -e "s|^app = .*|app = \"$app\"|" \
@@ -297,7 +301,7 @@ deploy_executor() {
   for line in "source = \"$volume\"" "CACHE_BYTES = \"$bytes\"" "DROP_MAIN_DATA = \"$drop\""; do
     grep -qxF "  $line" "$file" || die "fly-executor.toml.in lacks a field this fills"
   done
-  # The executor takes wake requests with the main machine's key only. Each time, so that a new key arrives.
+  # The executor takes wake requests with the main machine's key only.
   [[ -n $ci ]] || import "GROTZ_KEY=$key" --stage --app "$app"
   if [[ -n $dry ]]; then echo "# volume $volume, $volume_gb GB: a cache of $((bytes / gib)) GB${drop:+; its first start deletes what it kept as a main machine}"; fi
   fly_do deploy --app "$app" --config "$file" --image "$image" --ha=false --yes
@@ -322,6 +326,10 @@ apply() {
     for app in "${executors[@]}"; do
       prepare "$app"
       deploy_executor "$app"
+      if ! has "$app" ${keyed[@]+"${keyed[@]}"}; then
+        keyed+=("$app")
+        save
+      fi
       [[ -n $dry ]] || private_only "$app"
       names+=("$app.flycast")
       addresses+=("$address")
@@ -359,10 +367,16 @@ reminder() {
 count() {
   local want=$1 yes=${2:-} app i
   if [[ ! $want =~ ^[0-9]+$ ]] || ((want > max)); then die "N must be 0 to $max (GROTZ_MAX_EXECUTORS)"; fi
-  # Looked at before anything is removed.
+  # Looked at before anything is removed. An app that isn't listed may only be out of this account's sight.
+  if ((${#executors[@]} > want)); then
+    app_exists "$main" || die "the main app isn't among the apps this fly sees; sign in to its account"
+  fi
   for ((i = ${#executors[@]} - 1; i >= want; i--)); do
     app=${executors[i]}
-    app_exists "$app" || continue
+    if ! app_exists "$app"; then
+      [[ $yes == --yes ]] || die "$app isn't among the apps this fly sees, so it can't be removed; if it is really gone, add --yes to forget it"
+      continue
+    fi
     read_volume "$app"
     if [[ -n $volume && $yes != --yes ]]; then
       die "this would destroy $app with its volume of $volume_gb GB for good; add --yes"
@@ -372,7 +386,10 @@ count() {
   while ((${#executors[@]} > want)); do
     i=$((${#executors[@]} - 1))
     app=${executors[i]}
-    ! app_exists "$app" || fly_do apps destroy "$app" --yes
+    if app_exists "$app"; then
+      wait_idle "$app" # it may be running actions
+      fly_do apps destroy "$app" --yes
+    fi
     unset "executors[$i]"
     forget_main "$app"
     save
@@ -434,6 +451,8 @@ adopt_main() {
   if ! was_main "$1"; then
     [[ -n $(of_machine .id) ]] || die "that app has no machine, so what it was can't be told"
     [[ $(of_machine .config.env.ROLE) != executor ]] || die "that app is an executor already; use adopt-executor"
+    # fly.toml sets it on every grotz. Any other app would lose its addresses, its secrets and its data.
+    [[ -n $(of_machine .config.env.IDLE_MINUTES) ]] || die "that app isn't a grotz (it has no IDLE_MINUTES); it is left alone"
   fi
   [[ ${2:-} == --yes ]] || die "$1 would stop being a grotz of its own: its public addresses go, and the cache and results on its volume of $volume_gb GB are deleted (the volume stays); add --yes"
   unfinished="not finished; run the same command again"
