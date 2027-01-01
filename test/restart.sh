@@ -1,10 +1,12 @@
 #!/bin/bash
 # Does a build live through a restart of the machine while its steps run there? By hand, not in CI: it
 # takes some minutes. Needs Docker and bazelisk (as `bazel`). Starts IMAGE, builds 12 steps that sleep 15 to
-# 26 s, and 14 s into each build stops the machine, waits GAP seconds and starts it again. Prints a line for
-# each GAP, and ends with 1 if a build failed. BAZEL_FLAGS go to every build.
+# 26 s, each between two short ones, and 14 s into each build stops the machine, waits GAP seconds and starts it again.
+# Prints a line for each GAP, and ends with 1 if a build failed. BAZEL_FLAGS go to every build. With EMPTY=1 the machine
+# starts with an empty cache, as after the deploy of a new image: what the first steps made is gone, and the steps that
+# are made again need it.
 #
-#   BAZEL_FLAGS="--remote_retries=12" test/restart.sh IMAGE amd64|arm64 GAP...
+#   BAZEL_FLAGS="--remote_retries=12" EMPTY=1 test/restart.sh IMAGE amd64|arm64 GAP...
 set -euo pipefail
 
 if (($# < 3)); then
@@ -36,13 +38,27 @@ here=$(cd "$(dirname "$0")" && pwd)
 cat >> "$work/project/BUILD.bazel" <<'STEPS'
 
 [genrule(
+    name = "first%d" % i,
+    outs = ["first%d.out" % i],
+    cmd = "echo $$GROTZ_SALT > $@",
+) for i in range(12)]
+
+[genrule(
     name = "step%d" % i,
+    srcs = ["first%d.out" % i],
     outs = ["step%d.out" % i],
-    cmd = "sleep %d; echo $$GROTZ_SALT > $@" % (15 + i),
+    cmd = "sleep %d; cat $< > $@" % (15 + i),
+) for i in range(12)]
+
+[genrule(
+    name = "last%d" % i,
+    srcs = ["first%d.out" % i, "step%d.out" % i],
+    outs = ["last%d.out" % i],
+    cmd = "cat $(SRCS) > $@",
 ) for i in range(12)]
 STEPS
 steps=()
-for i in {0..11}; do steps+=("//:step$i"); done
+for i in {0..11}; do steps+=("//:last$i"); done
 # Takes the place of the shell that calls it, so that a build in the background can be stopped.
 build() {
   cd "$work/project"
@@ -79,13 +95,26 @@ for gap in "$@"; do
   from=$SECONDS
   docker stop --time 120 "$name" > /dev/null
   sleep "$gap"
+  if [[ -n ${EMPTY:-} ]]; then
+    # start.sh compares this with the image's own id.
+    docker run --rm --entrypoint bash --volume "$name:/data" "$image" -c 'test -s /data/clean && echo another > /data/clean'
+  fi
   docker start "$name" > /dev/null
   starts=$((starts + 1))
   ready "$starts"
   away=$((SECONDS - from))
+  # The first start of a new volume says so too.
+  emptied=$(docker logs "$name" 2>&1 | grep -c 'so the cache starts empty')
+  expected=1
+  if [[ -n ${EMPTY:-} ]]; then expected=$starts; fi
+  if ((emptied != expected)); then
+    echo "test/restart.sh: the cache started empty $emptied times in $starts starts" >&2
+    exit 1
+  fi
   if wait "$running"; then result=passed; else result=failed failed=1; fi
   running=
-  if [[ $result == passed ]] && ! grep -qE ' 12 remote' "$work/build.log"; then
+  ran=$(grep -E ' processes: ' "$work/build.log" | tail -1 || true)
+  if [[ $result == passed ]] && [[ $ran != *' remote'* || $ran =~ sandbox|local|worker ]]; then
     cat "$work/build.log" >&2
     echo "test/restart.sh: not every step ran on the machine" >&2
     exit 1

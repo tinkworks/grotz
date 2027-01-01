@@ -108,6 +108,17 @@ in Docker (not tried on Fly, where a proxy sits in between), one build for each 
 | `--remote_retries=10 --remote_retry_max_delay=60s` | passed at 6 and 27 s, failed at 52 and 66 s |
 | `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 7, 26, 52 and 66 s |
 
+A deploy of a new image also empties the cache, and with it what the build has made so far. On 2027-01-01 (Bazel
+9.3.3, the machine in Docker on the same Mac, `EMPTY=1`), with steps that need what earlier ones made:
+
+| flags | machine away, then back with an empty cache |
+| --- | --- |
+| none | failed at 7 s |
+| `--remote_retries=12 --remote_retry_max_delay=20s` | passed at 7 and 27 s |
+
+So a repository whose builds all have the two flags needs no quiet moment for a deploy: run `deploy.yml` with `now`. The
+builds that run then take longer, as their running steps start again. That isn't tried on Fly yet.
+
 They also apply to every other error that Bazel tries again, so what doesn't go away takes longer to show:
 
 - A machine that is gone: about 105 s and the tries themselves, not 3 s. A failed compile or test still shows
