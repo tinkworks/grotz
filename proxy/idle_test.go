@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -28,12 +30,20 @@ func build(b *builds, repo, invocation string, start time.Time, from, to float64
 	}
 }
 
-func TestIdleLearnsEachRepositorysGaps(t *testing.T) {
+// of is a lease of each tenant.
+func of(builders ...string) []lease {
+	var leases []lease
+	for _, builder := range builders {
+		leases = append(leases, lease{builder, "any"})
+	}
+	return leases
+}
+
+func TestIdleLearnsEachTenantsGaps(t *testing.T) {
 	b := newBuilds()
 	start := time.Unix(0, 0)
-	minute := func(m float64) time.Time { return start.Add(time.Duration(m * float64(time.Minute))) }
 	// No history: the default.
-	if got := b.idleFor(minute(0)); got != idleDefault {
+	if got := b.idleFor(nil); got != idleDefault {
 		t.Fatalf("with nothing known: %v", got)
 	}
 	// simee: 4-minute builds, each 3 minutes after the last ended.
@@ -42,26 +52,43 @@ func TestIdleLearnsEachRepositorysGaps(t *testing.T) {
 		build(b, "o/simee", string(rune('a'+i)), start, at, at+4)
 	}
 	// The calls are 10 s apart, so the gaps are 3 to 3.2 minutes.
-	simee := b.idleFor(minute(39))
+	simee := b.idleFor(of("o/simee"))
 	if simee < 4*time.Minute || simee > 4*time.Minute+20*time.Second {
 		t.Fatalf("simee, gaps of about 3 minutes: %v, want about 4m", simee)
 	}
-	// Long after simee's last call, it isn't building: the default.
-	if got := b.idleFor(minute(60)); got != idleDefault {
-		t.Fatalf("nobody building: %v", got)
+	if got := b.idleFor(of("o/new")); got != idleDefault {
+		t.Fatalf("a tenant not seen before: %v", got)
 	}
-	// rare: builds an hour apart. Alone, it waits the least.
+	// rare: builds an hour apart. Alone, it waits the least, though simee builds at the same time.
 	for i := range 4 {
 		at := float64(100 + i*60)
 		build(b, "o/rare", string(rune('a'+i)), start, at, at+2)
 	}
-	if got := b.idleFor(minute(282)); got != idleMin {
+	b.start("o/simee", "z", start.Add(282*time.Minute))
+	if got := b.idleFor(of("o/rare")); got != idleMin {
 		t.Fatalf("rare, gaps of an hour: %v, want %v", got, idleMin)
 	}
-	// Both building: the longer wait wins.
-	build(b, "o/simee", "z", start, 281, 282)
-	if got := b.idleFor(minute(282)); got != simee {
-		t.Fatalf("both building: %v, want simee's %v", got, simee)
+	// Woken for both: the longer wait wins.
+	if got, want := b.idleFor(of("o/rare", "o/simee")), b.idleFor(of("o/simee")); got != want {
+		t.Fatalf("both: %v, want simee's %v", got, want)
+	}
+}
+
+func TestBuilderIsTheTenantOrTheLegacyRepository(t *testing.T) {
+	legacy := context.Background()
+	for _, c := range []struct {
+		ctx          context.Context
+		client, want string
+	}{
+		{legacy, "o/r/ci", "o/r"},
+		{legacy, "", ""},
+		{withTenant(legacy, legacyTenant), "o/r/ci", "o/r"},
+		{withTenant(legacy, "o/mine"), "o/other/ci", "o/mine"}, // the header has no say
+		{withTenant(legacy, "o/mine"), "", "o/mine"},
+	} {
+		if got := builderOf(c.ctx, c.client); got != c.want {
+			t.Errorf("builderOf(%q, %q) = %q, want %q", tenantOf(c.ctx), c.client, got, c.want)
+		}
 	}
 }
 
@@ -113,14 +140,16 @@ func TestBuildsSideBySideAreNoGap(t *testing.T) {
 	}
 }
 
-func TestALongActionKeepsItsRepositoryBuilding(t *testing.T) {
+func TestOpenListsBuildsWithACallOpen(t *testing.T) {
 	b := newBuilds()
-	for i := range 4 {
-		build(b, "o/r", string(rune('a'+i)), time.Unix(0, 0), float64(i*5), float64(i*5+1))
-	}
-	// One Execute call open for 10 minutes: the repository is still building, so its wait applies.
-	b.start("o/r", "z", time.Unix(1500, 0))
-	if got := b.idleFor(time.Unix(2100, 0)); got == idleDefault {
-		t.Fatalf("a repository with a call open got the default wait")
+	at := time.Unix(0, 0)
+	b.start("o/b", "2", at)
+	b.start("o/a", "1", at)
+	b.start("o/a", "1", at) // a second call of the same build
+	b.start("o/a", "0", at)
+	b.end("o/a", "0", at)
+	b.end("o/a", "1", at)
+	if got, want := b.open(), []lease{{"o/a", "1"}, {"o/b", "2"}}; !slices.Equal(got, want) {
+		t.Fatalf("open: %v, want %v", got, want)
 	}
 }

@@ -547,7 +547,7 @@ To change the key, import a new one with the line above, without `--stage`.
 CAS. The main machine's proxy opens a few extra ports on its private (6PN) address and forwards each
 connection to the same port on loopback inside, where the service listens: `PRIVATE_PORTS=8980,8981,6379`
 (server, worker CAS and Valkey), and only addresses in `PRIVATE_ALLOW` (IPs or CIDRs) are let in; every
-other connection is closed. `tenant.sh deploy` sets these again only when they changed, because that
+other connection is closed. `pool.sh` sets these only when they changed, because that
 restarts the main machine once more. The executor reaches them by the main machine's private name
 (`<app>.internal`), and its own worker address is given back as `EXECUTOR_NAME`. The main worker is
 registered in Valkey as `127.0.0.1:8981`, the name Buildfarm gives the executor for writing outputs
@@ -555,29 +555,72 @@ back, so on the executor `proxy forward` sends that address to the main machine'
 for `6379`, and holds a connection for up to 30 s while the main machine restarts. An executor that connected
 by itself asked for work 3,086 times without a pause when a deploy did that (2026-12-29). Every action an
 executor has in hand when the main machine restarts is still lost, however short the restart. Its cache
-(`CACHE_BYTES`, 30 GB) is on a 40 GB volume and kept only across orderly stops, and it refuses to start
+(`CACHE_BYTES`, 30 GB of a 40 GB volume) is kept only across orderly stops, and it refuses to start
 unless the cache and `EXEC_SPACE_BYTES` (4 GB) for actions fit in `/data`. It refuses to start
 unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the compiler. The executor
 runs its worker outside the network namespace (it must reach this machine), but each action still runs
 in the sandbox's own namespaces, which have no network. `test/executor-role.sh` runs both roles locally.
 
-Executors wake on demand. Name them on the main machine, in waking order, as
-`EXECUTORS=<executor app>.flycast,...`. Every 2 seconds the main machine's proxy reads Buildfarm's queue;
-once actions have waited 10 seconds it wakes the first executor, after each further 30 seconds of
-queueing one more, and it asks again each minute while they queue. It can't reach the executors from its
+`pool.sh` keeps one pool of executors for all tenants. Each is its own app, since Fly mounts a volume only in
+its app, but there is one for each executor, never one for each tenant.
+
+```bash
+./pool.sh status                     # each executor's machine, image, volume and public addresses
+./pool.sh count 2                    # two executors; fewer needs --yes, as their volumes go too
+./pool.sh deploy                     # the main app from this copy, then every executor on its image
+./pool.sh adopt-executor APP         # an executor made elsewhere joins, with its volume
+./pool.sh adopt-main APP --yes       # a grotz of its own becomes an executor, on its volume
+```
+
+It needs `fly`, `jq` and `openssl`, the main app's name and key in `~/.config/grotz/app` and `key`, and for
+`deploy` Docker. It keeps the pool in `~/.config/grotz/pool` (mode 600), allows at most
+`GROTZ_MAX_EXECUTORS` (4), and waits until nobody builds before it restarts a machine. After a failure, run the
+same command again: it does what is left. `--dry-run` first reads from Fly and prints what would change.
+A new executor gets a 40 GB volume, a private flycast address and no public one. `CACHE_BYTES` follows
+from the size of the volume that is there: 85% of it, less the 4 GB for actions.
+
+`adopt-main` releases the app's public addresses and removes every secret but the key. The volume stays,
+but what the app kept on it as a main machine (cache, results, records) is deleted when it first starts as an
+executor. `start-executor.sh` refuses to run on a main machine's volume without `DROP_MAIN_DATA=yes`, which
+only `adopt-main` sets.
+
+To let `deploy.yml` deploy the pool after the main app, give it the executors' apps, and a token that may
+deploy them too (the one in "Set up" is for the main app only). Without `FLY_EXECUTORS` it deploys only the main app:
+
+```bash
+sed -n 's/^executors=//p' ~/.config/grotz/pool | tr -d '\n' | gh secret set FLY_EXECUTORS --repo "$repo"
+fly tokens create org --expiry 8760h | gh secret set FLY_API_TOKEN --repo "$repo" # for every app of the organization
+```
+
+Set `FLY_EXECUTORS` again when the pool changes. An executor that was left on an old image would mix two
+compilers' results, so each wake request names the main machine's image, and an executor with another one
+answers 409 and stops. One deployed before this check existed doesn't.
+
+Executors wake on demand. `EXECUTORS` on the main machine names them (`<executor app>.flycast,...`). Every 2
+seconds the main machine's proxy reads Buildfarm's queue; once actions have waited 10 seconds it wakes one
+executor, after each further 30 seconds of queueing one more, and it asks again each minute while they
+queue. It takes first those that should still be awake, then those that it woke before for a tenant that
+builds now, whose files they have, then the order of `EXECUTORS`. It remembers this only while it is awake
+itself. It can't reach the executors from its
 network namespace, so `proxy wake`, a process outside it that holds only the key and the names, sends each
 a POST to `http://<app>.flycast:8080/wake` with the key. Fly's proxy starts a stopped machine when that
 arrives (`[[services]]` in `fly-executor.toml.in`), so no Fly API token is on a machine that runs actions.
 An executor takes a wake request only with the key (`GROTZ_KEY`, the main machine's), but Fly starts the
 machine for any connection from the organization's private network, so a machine without the key can
-make it run for its idle wait, never longer. It stops itself in order once no action has fetched inputs,
-run or written outputs for a while. The while is learned for each repository: the main
-machine sees each repository's builds (`x-grotz-client` and Bazel's invocation id) and the gaps between
-them, and each wake asks for the 75th percentile of the last 20 gaps plus a minute, for the
-repositories building at that moment. Builds that usually come more than 15 minutes apart get the
-least, 1 minute, because waking again costs a few seconds and waiting costs the machine's hour. A
-repository with fewer than 3 gaps, or calls without the header, get `EXECUTOR_IDLE_MINUTES` (5). The executor app needs a private
-flycast address (`fly ips allocate-v6 --private`) and no public one. The main machine stays awake while a
+make it run for its idle wait, never longer.
+
+An executor is woken for the builds that have an action waiting or running at that moment, and the main
+machine logs which. While one of them has an action open, the main machine asks the executor every 30
+seconds to stay. After that it stops itself in order once no action has fetched inputs, run or written
+outputs for a while. A build that starts later, when nothing queues, doesn't add to this, but Buildfarm
+gives its actions to any worker that is awake, and an executor doesn't stop while it has one.
+
+The while is learned for each tenant, and with the old shared key for each repository in `x-grotz-client`:
+the main machine sees the gaps between a tenant's builds (by Bazel's invocation id), and each request asks
+for the 75th percentile of the last 20 gaps plus a minute, the longest of the tenants the executor was
+woken for. Builds that usually come more than 15 minutes apart get the least, 1 minute, because waking
+again costs a few seconds and waiting costs the machine's hour. A tenant with fewer than 3 gaps, or calls
+without the header, get 5 minutes. The main machine stays awake while a
 build runs, since Bazel's calls are open, and keeps executing actions itself.
 
 ## Against BuildBuddy

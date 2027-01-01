@@ -3,15 +3,18 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -29,39 +32,106 @@ const (
 	wakePidEnv   = "WAKE_PID"
 	wakePort     = "8080"
 	wakePath     = "/wake"
+	imageHeader  = "x-grotz-image" // the main machine's image id, in a wake request
+	imageFile    = "/etc/image-id"
 	// The scaler's pace: wake the first executor once actions have queued this long, one more for
 	// each further step, and ask again an executor that should be awake this often.
 	wakeAfter = 10 * time.Second
 	wakeStep  = 30 * time.Second
 	wakeAgain = time.Minute
+	// An executor is asked to stay this often while a build it was woken for runs: well within
+	// idleMin, so that a late request doesn't let it stop.
+	leaseAgain = 30 * time.Second
+	// An executor on another image than this machine isn't asked again for this long.
+	refusedFor = 5 * time.Minute
+	// unknown is the length of a queue that can't be read.
+	unknown = -1
 	// How often the queue and an executor's worker are read.
 	scalePoll = 2 * time.Second
 	idlePoll  = 5 * time.Second
 )
 
-// scaler decides which executors to wake from how long actions have been queued. It has no clock
-// of its own.
+// scaler decides which executors to wake from how long actions have been queued, and keeps each awake
+// while a build it was woken for runs (its leases). It has no clock of its own.
 type scaler struct {
-	executors   int
 	queuedSince time.Time
-	lastWake    []time.Time
-	wakeAfter   time.Duration
-	wakeStep    time.Duration
-	wakeAgain   time.Duration
+	executors   []executor
+	idleFor     func([]lease) time.Duration
 }
 
-func newScaler(executors int) *scaler {
-	return &scaler{
-		executors: executors,
-		lastWake:  make([]time.Time, executors),
-		wakeAfter: wakeAfter,
-		wakeStep:  wakeStep,
-		wakeAgain: wakeAgain,
+// executor is what the scaler knows of one: only what it asked for, since executors don't report back.
+type executor struct {
+	lastWake time.Time // when it was last asked because actions queued
+	lastAsk  time.Time // when it was last asked for any reason
+	until    time.Time // with nothing to do, it is awake until then
+	leases   []lease   // the builds it was woken for since it last slept
+	// The tenants it was ever woken for: its cache has their files.
+	warm map[string]bool
+}
+
+// ask is a request to an executor: be awake, and stop after idle with nothing to do.
+type ask struct {
+	executor int
+	idle     time.Duration
+	added    []lease // the builds it was not yet woken for
+}
+
+func newScaler(executors int, idleFor func([]lease) time.Duration) *scaler {
+	s := &scaler{executors: make([]executor, executors), idleFor: idleFor}
+	for i := range s.executors {
+		s.executors[i].warm = map[string]bool{}
 	}
+	return s
 }
 
-// step takes the number of queued actions at now and returns the executors to wake.
-func (s *scaler) step(now time.Time, queued int) []int {
+// step takes the number of queued actions and the builds with an Execute call open at now, and returns
+// what to ask of which executors.
+func (s *scaler) step(now time.Time, queued int, open []lease) []ask {
+	var asks []ask
+	send := func(i int, added []lease) {
+		e := &s.executors[i]
+		e.lastAsk = now
+		idle := s.idleFor(e.leases)
+		e.until = now.Add(idle)
+		asks = append(asks, ask{i, idle, added})
+	}
+	for _, i := range s.wanted(now, queued, open) {
+		e := &s.executors[i]
+		if !e.lastWake.IsZero() && now.Sub(e.lastWake) < wakeAgain {
+			continue
+		}
+		e.lastWake = now
+		if !now.Before(e.until) {
+			e.leases = nil // it slept since
+		}
+		// Buildfarm doesn't say whose actions are queued: it is for every build that waits for one now.
+		// A build that starts later, when nothing queues, is none of them.
+		var added []lease
+		for _, l := range open {
+			if !slices.Contains(e.leases, l) {
+				added = append(added, l)
+				e.warm[l.builder] = true
+			}
+		}
+		e.leases = append(e.leases, added...)
+		send(i, added)
+	}
+	for i := range s.executors {
+		e := &s.executors[i]
+		if now.Before(e.until) && now.Sub(e.lastAsk) >= leaseAgain &&
+			slices.ContainsFunc(e.leases, func(l lease) bool { return slices.Contains(open, l) }) {
+			send(i, nil)
+		}
+	}
+	return asks
+}
+
+// wanted returns the executors that should be awake for the queue: one more the longer it lasts, first
+// those that are awake, then those whose cache knows a tenant that builds now, then in EXECUTORS' order.
+func (s *scaler) wanted(now time.Time, queued int, open []lease) []int {
+	if queued == unknown {
+		return nil
+	}
 	if queued <= 0 {
 		s.queuedSince = time.Time{}
 		return nil
@@ -70,18 +140,25 @@ func (s *scaler) step(now time.Time, queued int) []int {
 		s.queuedSince = now
 	}
 	waited := now.Sub(s.queuedSince)
-	if waited < s.wakeAfter {
+	if waited < wakeAfter {
 		return nil
 	}
-	want := min(s.executors, 1+int((waited-s.wakeAfter)/s.wakeStep))
-	var wake []int
-	for i := range want {
-		if s.lastWake[i].IsZero() || now.Sub(s.lastWake[i]) >= s.wakeAgain {
-			s.lastWake[i] = now
-			wake = append(wake, i)
+	rank := func(i int) int {
+		e := &s.executors[i]
+		switch {
+		case now.Before(e.until):
+			return 0
+		case slices.ContainsFunc(open, func(l lease) bool { return e.warm[l.builder] }):
+			return 1
 		}
+		return 2
 	}
-	return wake
+	order := make([]int, len(s.executors))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return rank(a) - rank(b) })
+	return order[:min(len(order), 1+int((waited-wakeAfter)/wakeStep))]
 }
 
 // gauge returns the sum of a Prometheus metric's samples whose labels contain every one of labels,
@@ -139,9 +216,10 @@ func scrape(ctx context.Context, addr string) (string, error) {
 }
 
 // scale runs in `proxy serve`: it reads the server's queue and writes the number of each executor to
-// wake and the seconds it should wait idle (idle.go), one per line, to the pipe. It never affects calls.
+// ask and the seconds it should wait idle (idle.go), one per line, to the pipe. It logs which builds
+// each was woken for. It never affects calls.
 func scale(ctx context.Context, executors int, seen *builds, pipe io.Writer) {
-	s := newScaler(executors)
+	s := newScaler(executors, seen.idleFor)
 	ticker := time.NewTicker(scalePoll)
 	defer ticker.Stop()
 	for {
@@ -151,12 +229,17 @@ func scale(ctx context.Context, executors int, seen *builds, pipe io.Writer) {
 		case now := <-ticker.C:
 			text, err := scrape(ctx, serverMetrics)
 			if err != nil {
-				continue // nothing known is nothing to wake for
+				text = "" // nothing known is nothing to wake for, but builds still keep theirs awake
 			}
-			queued, _ := gauge(text, "queue_size", `queue_name="cpu"`)
-			for _, i := range s.step(now, int(queued)) {
-				idle := int(seen.idleFor(now) / time.Second)
-				if _, err := fmt.Fprintf(pipe, "%d %d\n", i, idle); err != nil {
+			queued := unknown
+			if n, ok := gauge(text, "queue_size", `queue_name="cpu"`); ok {
+				queued = int(n) + int(seen.held.Load())
+			}
+			for _, a := range s.step(now, queued, seen.open()) {
+				for _, l := range a.added {
+					log.Printf("wake: executor %d for %q, invocation %q", a.executor, l.builder, l.invocation)
+				}
+				if _, err := fmt.Fprintf(pipe, "%d %d\n", a.executor, int(a.idle/time.Second)); err != nil {
 					// `proxy wake` has ended: no executor wakes until the machine starts again, and
 					// builds go on here.
 					log.Printf("wake: %v; executors won't wake until the next start", err)
@@ -211,14 +294,20 @@ func executorNames(value string) []string {
 }
 
 // wake reads lines of an executor's number and its idle seconds from standard input and asks each
-// executor to start. A request that fails is logged; the scaler asks again while actions still queue.
+// executor to start, or to stay. A request that fails is logged; the scaler asks again while actions
+// still queue.
 func wake() error {
 	key := os.Getenv("GROTZ_KEY")
 	names := executorNames(os.Getenv(executorsEnv))
 	if key == "" || len(names) == 0 {
 		return fmt.Errorf("wake: GROTZ_KEY and %s must be set", executorsEnv)
 	}
+	image, err := imageID(imageFile)
+	if err != nil {
+		return fmt.Errorf("wake: %w", err)
+	}
 	client := &http.Client{Timeout: 60 * time.Second} // a stopped machine takes a few seconds
+	var refused sync.Map                              // name -> when it may be asked again
 	lines := bufio.NewScanner(os.Stdin)
 	for lines.Scan() {
 		number, seconds, _ := strings.Cut(lines.Text(), " ")
@@ -230,9 +319,15 @@ func wake() error {
 		if err != nil || idle <= 0 {
 			continue
 		}
+		if until, ok := refused.Load(names[i]); ok && time.Now().Before(until.(time.Time)) {
+			continue
+		}
 		go func(name string) {
 			url := fmt.Sprintf("http://%s:%s%s?idle=%d", name, wakePort, wakePath, idle)
-			if err := wakeOne(client, url, key); err != nil {
+			if err := wakeOne(client, url, key, image); err != nil {
+				if errors.Is(err, errOtherImage) {
+					refused.Store(name, time.Now().Add(refusedFor))
+				}
 				log.Printf("wake %s: %v", name, err)
 			}
 		}(names[i])
@@ -240,17 +335,32 @@ func wake() error {
 	return lines.Err()
 }
 
-func wakeOne(client *http.Client, url, key string) error {
+var errOtherImage = errors.New("it has another image than this machine: redeploy it (pool.sh deploy)")
+
+// imageID is the sha256 of an image's /etc/image-id, which names all that can change a result.
+func imageID(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+func wakeOne(client *http.Client, url, key, image string) error {
 	request, err := http.NewRequest(http.MethodPost, url, nil)
 	if err != nil {
 		return err
 	}
 	request.Header.Set(keyHeader, key)
+	request.Header.Set(imageHeader, image)
 	response, err := client.Do(request)
 	if err != nil {
 		return err
 	}
 	response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		return errOtherImage
+	}
 	if response.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("answered %s", response.Status)
 	}
@@ -275,9 +385,67 @@ func busy(text string, err error) bool {
 	return !seen || total > 0
 }
 
-// awake runs on an executor: it answers wake requests that have the key, and ends with 0 once the
-// worker has been idle for a while, so that the machine stops. The while is EXECUTOR_IDLE_MINUTES
-// until a wake request says otherwise with ?idle=SECONDS (idle.go), within idleMin and idleMax.
+// idleClock says when an executor should stop: once it has had no work and no wake request for a while.
+// The main machine repeats the request while a build that the executor was woken for runs, so what
+// other builds do on the main machine doesn't keep the executor awake. Safe for concurrent use.
+type idleClock struct {
+	mu   sync.Mutex
+	last time.Time
+	wait time.Duration
+}
+
+func (c *idleClock) worked(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = now
+}
+
+// asked takes a wake request's ?idle=SECONDS, if it has one.
+func (c *idleClock) asked(now time.Time, idle string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = now
+	if seconds, err := strconv.Atoi(idle); err == nil {
+		c.wait = wakeIdle(seconds)
+	}
+}
+
+// over returns the wait, and whether it has passed.
+func (c *idleClock) over(now time.Time) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wait, now.Sub(c.last) >= c.wait
+}
+
+// awakeHandler answers wake requests that have the key. One from a main machine with another image gets
+// 409 and is sent to other: that machine was deployed without this one, and a result from here could be
+// wrong there (start-executor.sh only knows the image the main machine had when this one was deployed).
+func awakeHandler(want [32]byte, image string, clock *idleClock, other chan<- struct{}) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			return
+		}
+		if r.URL.Path != wakePath || r.Method != http.MethodPost || !keyOK(want, r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if theirs := r.Header.Get(imageHeader); theirs != "" && theirs != image {
+			w.WriteHeader(http.StatusConflict)
+			_ = http.NewResponseController(w).Flush() // the process ends next
+			select {
+			case other <- struct{}{}:
+			default:
+			}
+			return
+		}
+		clock.asked(time.Now(), r.URL.Query().Get("idle"))
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// awake runs on an executor: it answers wake requests, and ends with 0 once the worker has been idle
+// for a while, so that the machine stops. The while is EXECUTOR_IDLE_MINUTES until a wake request says
+// otherwise with ?idle=SECONDS (idle.go), within idleMin and idleMax.
 func awake() error {
 	want, err := readKey()
 	if err != nil {
@@ -287,38 +455,31 @@ func awake() error {
 	if err != nil || minutes <= 0 {
 		return fmt.Errorf("EXECUTOR_IDLE_MINUTES must be a number of minutes above 0")
 	}
-	var idle atomic.Int64
-	idle.Store(int64(time.Duration(minutes) * time.Minute))
+	image, err := imageID(imageFile)
+	if err != nil {
+		return err
+	}
+	clock := &idleClock{last: time.Now(), wait: time.Duration(minutes) * time.Minute}
+	other := make(chan struct{}, 1)
 	server := &http.Server{
-		Addr: ":" + wakePort,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/healthz" {
-				return
-			}
-			if r.URL.Path != wakePath || r.Method != http.MethodPost || !keyOK(want, r) {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			if seconds, err := strconv.Atoi(r.URL.Query().Get("idle")); err == nil {
-				idle.Store(int64(wakeIdle(seconds)))
-			}
-			w.WriteHeader(http.StatusNoContent)
-		}),
+		Addr:              ":" + wakePort,
+		Handler:           awakeHandler(want, image, clock, other),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
-	last := time.Now()
 	ticker := time.NewTicker(idlePoll)
 	defer ticker.Stop()
 	for {
 		select {
 		case err := <-done:
 			return err
+		case <-other:
+			return errors.New("awake: the main machine has another image than this one; stopping")
 		case now := <-ticker.C:
 			if busy(scrape(context.Background(), workerMetrics)) {
-				last = now
-			} else if wait := time.Duration(idle.Load()); now.Sub(last) >= wait {
+				clock.worked(now)
+			} else if wait, over := clock.over(now); over {
 				log.Printf("awake: the worker was idle for %v, stopping", wait)
 				return server.Close()
 			}
