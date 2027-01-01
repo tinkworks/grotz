@@ -210,13 +210,14 @@ jobs:
       - if: always() && matrix.group == 'serving'
         run: docker logs --tail 200 grotz
 
-  # The one check to look at for the image: red unless every group passed.
+  # The one check to look at for the image: red unless every group passed, and lint, which checks the Go tools in it.
   smoke:
     if: always()
-    needs: image
+    needs: [image, lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - run: '[[ $RESULT == success ]]'
+      - run: '[[ $IMAGE == success && $LINT == success ]]'
         env:
-          RESULT: ${{ needs.image.result }}
+          IMAGE: ${{ needs.image.result }}
+          LINT: ${{ needs.lint.result }}
