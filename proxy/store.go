@@ -8,6 +8,8 @@ package main
 //   - It answers `proxy delegate` (delegate.go), which is Buildfarm's read-only storage behind the cache,
 //     over a Unix socket: which blobs the bucket has, and their bytes.
 //
+// It also keeps the results of actions there, for `proxy serve` (store_results.go).
+//
 // The bucket being slow, wrong or gone costs cache hits and never a build: every wait here has a limit,
 // and past it a blob is "missing", so that Bazel uploads it again or runs the action again.
 
@@ -53,8 +55,11 @@ const (
 	maxBlob = 4 << 30
 )
 
-// The settings. All four of the first must be there; the last is optional.
-var storeSettings = []string{"R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_EXPIRE_DAYS"}
+// Tests set it, so as not to wait for the first scan.
+const scanAfterEnv = "R2_SCAN_AFTER"
+
+// The settings. All four of the first must be there; the last two are optional.
+var storeSettings = []string{"R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_EXPIRE_DAYS", scanAfterEnv}
 
 // startStore starts `proxy store` if the bucket is set, as its own user, with the bucket's key and
 // nothing else. It returns the command's environment, without any of that, and with the child as
@@ -86,44 +91,62 @@ func startStore(environment []string) []string {
 		}
 		return kept
 	}
-	pid, err := startStoreProcess(child)
+	pid, results, err := startStoreProcess(child)
 	if err != nil {
 		log.Printf("store: %v; no second tier", err)
 		return kept
 	}
+	if results {
+		kept = append(kept, resultsSocketEnv+"=yes")
+	}
 	return append(kept, storePidEnv+"="+strconv.Itoa(pid))
 }
 
-func startStoreProcess(environment []string) (int, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return 0, err
-	}
-	// The socket is a file, so the other network namespace can reach it. Only the delegate's group gets
-	// into its directory: not the worker, and an action has another /run anyway (sandbox/main.go).
-	dir := filepath.Dir(storeSocket)
+// openSocket makes a socket for the child. It is a file, so the other network namespace can reach it, and only
+// the group gets into its directory: not the worker, and an action has another /run anyway
+// (sandbox/main.go). Only the child keeps the file that is returned: when it is gone, callers are refused at once.
+func openSocket(name string, group int) (*os.File, error) {
+	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o710); err != nil {
-		return 0, err
+		return nil, err
 	}
-	if err := errors.Join(os.Chmod(dir, 0o710), os.Chown(dir, 0, delegateUser)); err != nil {
-		return 0, err
+	if err := errors.Join(os.Chmod(dir, 0o710), os.Chown(dir, 0, group)); err != nil {
+		return nil, err
 	}
-	_ = os.Remove(storeSocket) // a container that is started again has the old one
-	listener, err := net.Listen("unix", storeSocket)
+	_ = os.Remove(name) // a container that is started again has the old one
+	listener, err := net.Listen("unix", name)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	// Only the child keeps it. When the child is gone, the delegate is refused at once.
 	defer listener.Close()
 	listener.(*net.UnixListener).SetUnlinkOnClose(false)
-	if err := errors.Join(os.Chown(storeSocket, 0, delegateUser), os.Chmod(storeSocket, 0o660)); err != nil {
-		return 0, err
+	if err := errors.Join(os.Chown(name, 0, group), os.Chmod(name, 0o660)); err != nil {
+		return nil, err
 	}
-	file, err := listener.(*net.UnixListener).File()
+	return listener.(*net.UnixListener).File()
+}
+
+// startStoreProcess returns the child's PID, and whether it keeps results too.
+func startStoreProcess(environment []string) (pid int, results bool, err error) {
+	self, err := os.Executable()
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	file, err := openSocket(storeSocket, delegateUser)
+	if err != nil {
+		return 0, false, err
 	}
 	defer file.Close()
+	files := []*os.File{file} // 3
+	// A socket of its own: the delegate can't store a result, and `proxy serve` can't read a file.
+	if second, err := openSocket(resultsSocket, resultsSocketUser); err != nil {
+		log.Printf("store: %v; no results in the bucket", err)
+	} else {
+		defer second.Close()
+		results = true
+		files = append(files, second) // 4
+		environment = append(environment, resultsSocketEnv+"=yes")
+	}
 	// Without this directory it only forgets, over a restart, what it has copied.
 	if err := errors.Join(os.MkdirAll(storeStateDir, 0o700), os.Chown(storeStateDir, storeUser, storeUser)); err != nil {
 		log.Printf("store: %v", err)
@@ -132,12 +155,12 @@ func startStoreProcess(environment []string) (int, error) {
 	cmd.Env = environment
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
-	cmd.ExtraFiles = []*os.File{file} // 3
+	cmd.ExtraFiles = files
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: storeUser, Gid: storeUser, Groups: []uint32{}}}
 	if err := cmd.Start(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return cmd.Process.Pid, nil
+	return cmd.Process.Pid, results, nil
 }
 
 // storeMain is `proxy store`. On TERM it copies what is still waiting, for a while, and ends with 0.
@@ -157,6 +180,13 @@ func storeMain() error {
 		}
 		s.expireDays = days
 	}
+	if v := os.Getenv(scanAfterEnv); v != "" {
+		after, err := time.ParseDuration(v)
+		if err != nil || after < 0 {
+			return fmt.Errorf("store: %s must be a duration, such as 5s", scanAfterEnv)
+		}
+		s.scanDelay = after
+	}
 	listener, err := net.FileListener(os.NewFile(3, "store"))
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -165,6 +195,21 @@ func storeMain() error {
 		log.Printf("store: the cache has a second tier; R2_EXPIRE_DAYS says that the bucket's lifecycle rule deletes objects after %d days, and must be right", s.expireDays)
 	} else {
 		log.Print("store: the cache has a second tier; without R2_EXPIRE_DAYS the bucket must have no lifecycle rule that deletes objects")
+	}
+	if os.Getenv(resultsSocketEnv) != "" {
+		image, err := readImageID(imageIDFile)
+		file := os.NewFile(4, "results")
+		var socket net.Listener
+		if err == nil {
+			socket, err = net.FileListener(file)
+		}
+		file.Close() // FileListener has its own copy. With none left, `proxy serve` is refused at once.
+		if err != nil {
+			log.Printf("store: %v; no results in the bucket", err)
+		} else {
+			s.results = newResultStore(s, image)
+			go func() { log.Printf("store: %v", http.Serve(socket, s.results)) }()
+		}
 	}
 	terminated := make(chan os.Signal, 1)
 	signal.Notify(terminated, syscall.SIGTERM, syscall.SIGINT)
@@ -218,8 +263,10 @@ type store struct {
 	meter   *meter
 	suspect atomic.Pointer[digest] // the last blob that couldn't be read, which shows when that has changed
 	journal *journal
-	present *memory // a HEAD or a PUT has just said that it is there
-	bad     *memory // it couldn't be read, whatever a HEAD says
+	checked chan struct{} // closed when the journal is known to fit the bucket, or nothing is known of it
+	results *resultStore  // nil: it keeps none
+	present *memory       // a HEAD or a PUT has just said that it is there
+	bad     *memory       // it couldn't be read, whatever a HEAD says
 	heads   chan struct{}
 	small   chan struct{} // a place for each blob of up to smallRead that is held whole
 	large   chan struct{} // and of up to wholeBlob
@@ -267,6 +314,7 @@ func newStore(bucket *s3Bucket, dir, journalPath string) *store {
 		scan:    make(chan struct{}, 1),
 		pace:    pacer{rate: uploadRate},
 		copying: map[[sha256.Size]byte]bool{},
+		checked: make(chan struct{}),
 	}
 	s.breaker = newBreaker(s.probe)
 	s.meter = newMeter(s.breaker)
@@ -282,6 +330,9 @@ func (s *store) start() {
 	for range uploaders {
 		go s.copyFiles()
 	}
+	if s.results != nil {
+		s.results.start()
+	}
 }
 
 // stop copies what is waiting for at most limit.
@@ -291,7 +342,7 @@ func (s *store) stop(limit time.Duration) {
 	quiet := 0
 	for time.Now().Before(deadline) && !s.breaker.isOpen() && quiet < 4 {
 		// Twice in a row, because the kernel may still be telling about the last files.
-		if len(s.queue) == 0 && s.active.Load() == 0 {
+		if len(s.queue) == 0 && s.active.Load() == 0 && s.results.idle() {
 			quiet++
 		} else {
 			quiet = 0
@@ -758,6 +809,9 @@ func (r *resumed) Close() error {
 //	POST /avoid?late          the same, because the store took too long
 //	GET /metrics              counters, in Prometheus's text format
 func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.serveSaved(w, r) {
+		return
+	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/missing":
 		body, err := io.ReadAll(r.Body)
@@ -1107,6 +1161,7 @@ func (s *store) scans() {
 		}
 	}
 	s.checkJournal()
+	close(s.checked)
 	if !sleep(s.scanDelay) {
 		return
 	}
@@ -1373,6 +1428,23 @@ func (j *journal) has(hash [sha256.Size]byte, expireDays int) bool {
 	defer j.mu.Unlock()
 	day, ok := j.known[journalKey(hash[:12])]
 	return ok && (expireDays == 0 || int(journalDay(time.Time{}))-int(day) < (expireDays+1)/2)
+}
+
+// oldest is the day of the blob that is in the bucket for longest, today if there are none. It is false if
+// any isn't there, or not for long enough, as in has.
+func (j *journal) oldest(blobs []digest, expireDays int) (uint16, bool) {
+	today := journalDay(time.Time{})
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	oldest := today
+	for _, d := range blobs {
+		day, ok := j.known[journalKey(d.hash[:12])]
+		if !ok || expireDays > 0 && int(today)-int(day) >= (expireDays+1)/2 {
+			return 0, false
+		}
+		oldest = min(oldest, day)
+	}
+	return oldest, true
 }
 
 func (j *journal) len() int {
@@ -1648,7 +1720,7 @@ type breaker struct {
 	stretch   time.Duration // the good stretch, which needs some reads too
 
 	mu       sync.Mutex
-	failures [3]int        // in a row, by kind of call: a HEAD that works says little about a GET
+	failures [4]int        // in a row, by kind of call: a HEAD that works says little about a GET
 	closed   chan struct{} // closed while calls may go; made anew when they stop
 	opened   chan struct{} // tells run
 	opens    atomic.Int64
@@ -1671,6 +1743,7 @@ const (
 	callHead = iota
 	callGet
 	callPut
+	callResult
 )
 
 func newBreaker(probe func(context.Context) error) *breaker {
@@ -1852,6 +1925,11 @@ func bucketOf(bounds []float64, v float64) int {
 	return len(bounds)
 }
 
+type storeNumber struct {
+	name, labels, kind string
+	value              int64
+}
+
 func (s *store) writeMetrics(w io.Writer) {
 	open := int64(0)
 	if s.breaker.isOpen() {
@@ -1859,10 +1937,7 @@ func (s *store) writeMetrics(w io.Writer) {
 	}
 	c := &s.count
 	previous := ""
-	for _, m := range []struct {
-		name, labels, kind string
-		value              int64
-	}{
+	numbers := []storeNumber{
 		{"grotz_store_blobs_asked_total", `{answer="present"}`, "counter", c.present.Load()},
 		{"grotz_store_blobs_asked_total", `{answer="missing"}`, "counter", c.missing.Load()},
 		{"grotz_store_blobs_unanswered_total", "", "counter", c.unasked.Load()},
@@ -1883,7 +1958,8 @@ func (s *store) writeMetrics(w io.Writer) {
 		{"grotz_store_breaker_open", "", "gauge", open},
 		{"grotz_store_lost_milliseconds_total", "", "counter", s.meter.total.Load()},
 		{"grotz_store_breaker_opens_total", "", "counter", s.breaker.opens.Load()},
-	} {
+	}
+	for _, m := range append(numbers, s.results.numbers()...) {
 		if m.name != previous {
 			fmt.Fprintf(w, "# TYPE %s %s\n", m.name, m.kind)
 			previous = m.name
@@ -1891,10 +1967,15 @@ func (s *store) writeMetrics(w io.Writer) {
 		fmt.Fprintf(w, "%s%s %d\n", m.name, m.labels, m.value)
 	}
 	fmt.Fprintf(w, "# TYPE grotz_store_seconds histogram\n")
-	for _, h := range []struct {
+	type calls struct {
 		call string
 		*timeHistogram
-	}{{"head", &c.headTime}, {"get", &c.getTime}, {"put", &c.putTime}} {
+	}
+	times := []calls{{"head", &c.headTime}, {"get", &c.getTime}, {"put", &c.putTime}}
+	if s.results != nil {
+		times = append(times, calls{"result", &s.results.lookTime})
+	}
+	for _, h := range times {
 		writeHistogram(w, "grotz_store_seconds", `call="`+h.call+`",`, timeBounds[:], h.buckets[:])
 		fmt.Fprintf(w, "grotz_store_seconds_sum{call=%q} %g\n", h.call, float64(h.micros.Load())/1e6)
 	}

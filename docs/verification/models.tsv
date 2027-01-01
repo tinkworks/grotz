@@ -51,6 +51,11 @@ R2Tier.tla	R2Tier.fullqueue.cfg	property Finishes	an upload waits for room in th
 R2Tier.tla	R2Tier.nolimit.cfg	property Finishes	a HEAD without a time limit
 R2Tier.tla	R2Tier.forgets.cfg	property Finishes	a blob that can't be read is asked for again at once
 R2Tier.tla	R2Tier.breaker.cfg	property Finishes	a read that the open breaker ended is not remembered
+R2Results.tla	R2Results.cfg	pass	the two rules for what is stored are enough, without Buildfarm's look
+R2Results.tla	R2Results.emptied.cfg	pass	files deleted by hand, with Buildfarm's look
+R2Results.tla	R2Results.nowait.cfg	invariant ServedHasFiles	a result is stored before its files
+R2Results.tla	R2Results.ownday.cfg	invariant ServedHasFiles	a result counts from its own day, not its oldest file's
+R2Results.tla	R2Results.unchecked.cfg	property CheckedWhenServed	files deleted by hand, without Buildfarm's look
 FairSlots.tla	FairSlots.cfg	pass	every rule holds
 FairSlots.tla	FairSlots.liveness.cfg	pass	one slot for each machine
 FairSlots.tla	FairSlots.stuck.cfg	pass	slots that never come free don't keep a tenant from its share
