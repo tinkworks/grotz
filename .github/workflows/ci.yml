@@ -55,10 +55,48 @@ jobs:
       # Main saves for everyone, after the tests passed.
       - uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
 
-  # The image, as it runs on Fly: linux x86_64.
-  smoke:
+  # Buildfarm's jars, most of the image's build: built once when the cache has none, so that the groups below don't
+  # all ask Maven Central for the same files at once, which answers 429. What a pull request saves, only it can read.
+  jars:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      JARS: /tmp/jars
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: jars
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.JARS }}
+          key: jars-amd64-${{ hashFiles('buildfarm/**', 'Dockerfile') }}
+          lookup-only: true
+      - if: steps.jars.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$JARS/out"
+          docker build --target jars --tag jars .
+          docker run --rm --entrypoint tar jars -C /out -c . | tar -x -C "$JARS/out"
+          cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"
+      - if: steps.jars.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.JARS }}
+          key: ${{ steps.jars.outputs.cache-primary-key }}
+
+  # The image, as it runs on Fly: linux x86_64. Each group of tests has a runner of its own and builds
+  # the image there. A new test goes in the shortest group.
+  image:
+    name: image (${{ matrix.group }})
+    needs: jars
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [serving, stops, executors, slots, bucket]
+    env:
+      JARS: /tmp/jars
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,15 +106,28 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/bazel" https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64
           echo "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  $RUNNER_TEMP/bazel" | sha256sum --check
           sudo install "$RUNNER_TEMP/bazel" /usr/local/bin/bazel
-      - name: Bazel understands calls that are held back
-        run: GROTZ_TEST_BAZEL=1 go test -count=1 -timeout 9m -run TestBazelWithHeldCalls ./proxy
-        timeout-minutes: 10
-      - run: docker build --tag grotz .
-      - name: It must not start without a key
+      # The jars count only with the checksums of buildfarm/jars-amd64.sha256, which build.sh checks too. Without them,
+      # the image builds its own.
+      - id: jars
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.JARS }}
+          key: jars-amd64-${{ hashFiles('buildfarm/**', 'Dockerfile') }}
+      - name: Build the image
+        run: |
+          if [[ -d $JARS/out ]] && (cd "$JARS/out" && sha256sum --check "$GITHUB_WORKSPACE/buildfarm/jars-amd64.sha256"); then
+            # The directory stands in for the Dockerfile's stage `jars`.
+            docker build --build-context "jars=$JARS" --tag grotz .
+          else
+            docker build --tag grotz .
+          fi
+      - if: matrix.group == 'serving'
+        name: It must not start without a key
         run: |
           if timeout 60 docker run --rm --privileged grotz; then exit 1; fi
           timeout 60 docker run --rm --privileged grotz 2>&1 | grep 'GROTZ_KEY must be set'
-      - name: Start
+      - if: matrix.group == 'serving'
+        name: Start
         run: |
           key=$(openssl rand -hex 32)
           echo "::add-mask::$key"
@@ -85,49 +136,79 @@ jobs:
           GROTZ_KEY=$key docker run --detach --name grotz --privileged --env GROTZ_KEY \
             --volume data:/data --publish 127.0.0.1:8080:8080 --stop-timeout 120 grotz
       # What these two check for shows as a hang.
-      - run: test/smoke.sh grpc://localhost:8080
+      - if: matrix.group == 'serving'
+        run: test/smoke.sh grpc://localhost:8080
         timeout-minutes: 8
-      - name: Metrics are served with the key
+      - if: matrix.group == 'serving'
+        name: Metrics are served with the key
         run: test/metrics.sh grpc://localhost:8080
         timeout-minutes: 2
-      - name: A stall is recorded, with Buildfarm's threads
+      - if: matrix.group == 'serving'
+        name: A stall is recorded, with Buildfarm's threads
         run: test/stall.sh grotz grpc://localhost:8080
         timeout-minutes: 4
-      - name: An upload that goes wrong gets an answer
+      - if: matrix.group == 'serving'
+        name: An upload that goes wrong gets an answer
         run: test/stuck.sh grpc://localhost:8080
         timeout-minutes: 4
-      - name: The cache survives a restart
+      - if: matrix.group == 'serving'
+        name: The cache survives a restart
         run: |
           docker stop grotz
           docker start grotz
           test/smoke.sh grpc://localhost:8080 amd64 cached
-      - run: test/stops.sh grotz
-        timeout-minutes: 10
-      - run: test/evicted.sh grotz
-        timeout-minutes: 10
-      - name: Two tenants, each with its own results
+      - if: matrix.group == 'serving'
+        name: Two tenants, each with its own results
         run: test/tenants.sh grotz
         timeout-minutes: 10
-      - name: A tenant over its storage limit
-        run: test/limits.sh grotz
-        timeout-minutes: 10
-      - name: Two tenants share the machine's slots
-        run: test/fair.sh grotz
-        timeout-minutes: 10
-      - name: A full cache fails the action instead of waiting for room
-        run: test/full.sh grotz
-        timeout-minutes: 5
-      - name: A CAS-only worker and an execution-only worker
-        run: test/executor.sh grotz
-        timeout-minutes: 10
-      - name: The executor role over the private link
-        run: test/executor-role.sh grotz
-        timeout-minutes: 15
-      - name: A failed build's page, and builds without the bucket
+      - if: matrix.group == 'serving'
+        name: A failed build's page, and builds without the bucket
         run: test/results.sh grotz
         timeout-minutes: 10
-      - name: Files in a bucket, and a bucket that fails
+      - if: matrix.group == 'stops'
+        run: test/stops.sh grotz
+        timeout-minutes: 10
+      - if: matrix.group == 'stops'
+        run: test/evicted.sh grotz
+        timeout-minutes: 10
+      - if: matrix.group == 'stops'
+        name: A tenant over its storage limit
+        run: test/limits.sh grotz
+        timeout-minutes: 10
+      - if: matrix.group == 'executors'
+        name: Bazel understands calls that are held back
+        run: GROTZ_TEST_BAZEL=1 go test -count=1 -timeout 9m -run TestBazelWithHeldCalls ./proxy
+        timeout-minutes: 10
+      - if: matrix.group == 'executors'
+        name: The executor role over the private link
+        run: test/executor-role.sh grotz
+        timeout-minutes: 15
+      - if: matrix.group == 'slots'
+        name: Two tenants share the machine's slots
+        run: test/fair.sh grotz
+        timeout-minutes: 10
+      - if: matrix.group == 'slots'
+        name: A full cache fails the action instead of waiting for room
+        run: test/full.sh grotz
+        timeout-minutes: 5
+      - if: matrix.group == 'slots'
+        name: A CAS-only worker and an execution-only worker
+        run: test/executor.sh grotz
+        timeout-minutes: 10
+      - if: matrix.group == 'bucket'
+        name: Files in a bucket, and a bucket that fails
         run: test/r2.sh grotz
         timeout-minutes: 15
-      - if: always()
+      - if: always() && matrix.group == 'serving'
         run: docker logs --tail 200 grotz
+
+  # The one check to look at for the image: red unless every group passed.
+  smoke:
+    if: always()
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: '[[ $RESULT == success ]]'
+        env:
+          RESULT: ${{ needs.image.result }}
