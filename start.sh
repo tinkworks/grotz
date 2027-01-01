@@ -243,7 +243,9 @@ watch_threads() {
   done
 }
 
-java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
+# Both of Java's compilers, as by default: only the second one uses the processor's instructions for SHA-256. With
+# the first alone (-XX:TieredStopAtLevel=1) every upload and every output was hashed at 100 MB/s, not 1500.
+java=(java -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError
   -XX:+UnlockDiagnosticVMOptions -XX:+LogVMOutput)
 # The network's buffers are outside the heap, and by default get as much as the heap. 1000 uploads at once
 # ran out of 2 GB; fly.toml lets 2000 calls in.
