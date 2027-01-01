@@ -5,6 +5,7 @@
 //	proxy listen COMMAND...   open the public port, then run COMMAND cut off from the network
 //	proxy serve               check keys and forward calls; exits with 0 when nobody is building
 //	proxy history             send records of calls from standard input to DATABASE_URL (history.go)
+//	proxy results             store the pages of builds that standard input describes (results.go)
 //	proxy wake                wake the executors named on standard input (scale.go)
 //	proxy store               copy the worker's cache to a bucket and read it back (store.go)
 //	proxy delegate            give Buildfarm what proxy store has (delegate.go)
@@ -57,6 +58,8 @@ func main() {
 		err = serve()
 	case len(os.Args) == 2 && os.Args[1] == "history":
 		err = history()
+	case len(os.Args) == 2 && os.Args[1] == "results":
+		err = results()
 	case len(os.Args) == 2 && os.Args[1] == "wake":
 		err = wake()
 	case len(os.Args) == 2 && os.Args[1] == "awake":
@@ -68,7 +71,7 @@ func main() {
 	case len(os.Args) == 4 && os.Args[1] == "forward":
 		err = forward(os.Args[2], os.Args[3])
 	default:
-		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy wake | proxy awake | proxy store | proxy delegate | proxy forward LISTEN TARGET")
+		err = errors.New("usage: proxy listen COMMAND... | proxy serve | proxy history | proxy results | proxy wake | proxy awake | proxy store | proxy delegate | proxy forward LISTEN TARGET")
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -101,17 +104,19 @@ func listen(command []string) error {
 	if err != nil {
 		return err
 	}
-	// Before the port loses close-on-exec below, so that the history doesn't get it too. None of the children
-	// gets GROTZ_ROOT or GROTZ_REVOKED: each has an environment of its own.
+	// The children start before the port loses close-on-exec below, so that none of them gets it. None gets
+	// GROTZ_ROOT or GROTZ_REVOKED either: each has an environment of its own. The store and the results come
+	// first, because they take their settings out of what the others see.
 	environment := startStore(os.Environ())
 	var pipes []*os.File
+	environment = startResults(environment, &pipes)
 	if os.Getenv("DATABASE_URL") != "" {
 		environment = startHistory(environment, &pipes)
 	}
 	if names := os.Getenv(executorsEnv); len(executorNames(names)) > 0 {
 		environment = startWake(environment, names, &pipes)
 	}
-	// Only now that both children run, so that neither holds the other's pipe.
+	// Only now that the children run, so that none holds another's pipe.
 	for _, pipe := range pipes {
 		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, pipe.Fd(), syscall.F_SETFD, 0); errno != 0 {
 			return os.NewSyscallError("fcntl", errno)
@@ -220,15 +225,27 @@ func serve() error {
 		if hfd, err := strconv.Atoi(v); err == nil {
 			rec = newRecorder(os.NewFile(uintptr(hfd), "history"))
 			defer rec.close()
-			// start.sh ends this with TERM before the history: write out what is waiting first.
-			terminated := make(chan os.Signal, 1)
-			signal.Notify(terminated, syscall.SIGTERM)
-			go func() {
-				<-terminated
-				rec.close()
-				os.Exit(0)
-			}()
 		}
+	}
+	// Without RESULTS_FD (not all of RESULTS_* are set), Bazel's events go to Buildfarm like any call.
+	pages := newResults(os.Getenv(resultsFdEnv))
+	if pages != nil {
+		defer pages.close()
+	}
+	if rec != nil || pages != nil {
+		// start.sh ends this with TERM before the history and the results: write out what is waiting first.
+		terminated := make(chan os.Signal, 1)
+		signal.Notify(terminated, syscall.SIGTERM)
+		go func() {
+			<-terminated
+			if pages != nil {
+				pages.close()
+			}
+			if rec != nil {
+				rec.close()
+			}
+			os.Exit(0)
+		}()
 	}
 
 	// Executors to wake when actions queue (scale.go), with each repository's gaps between builds
@@ -295,6 +312,15 @@ func serve() error {
 			builder, id := buildOf(r)
 			seen.start(builder, id, time.Now())
 			defer func() { seen.end(builder, id, time.Now()) }()
+		}
+		if pages != nil && isBes(r.URL.Path) {
+			// Not watched: a stream is silent while Bazel has nothing to say, and lasts as long as the build.
+			if rec != nil {
+				rec.serve(pages, w, r)
+			} else {
+				pages.ServeHTTP(w, r)
+			}
+			return
 		}
 		switch r.URL.Path {
 		case "/metrics":

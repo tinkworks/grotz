@@ -143,6 +143,10 @@ jobs:
         name: Two tenants, each with its own results
         run: test/tenants.sh grotz
         timeout-minutes: 10
+      - if: matrix.group == 'serving'
+        name: A failed build's page, and builds without the bucket
+        run: test/results.sh grotz
+        timeout-minutes: 10
       - if: matrix.group == 'stops'
         run: test/stops.sh grotz
         timeout-minutes: 10

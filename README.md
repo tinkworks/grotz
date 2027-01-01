@@ -617,6 +617,107 @@ curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/worker"  # worker
 - **Worker execution and cache:** `execution_time_ms`, `input_fetch_time_ms`, `execution_slot_usage`,
   `input_fetch_slot_usage`, `cas_size`, `cas_entry_count`, `cas_ttl_s`.
 
+## Build results
+
+With a bucket, grotz keeps a web page for each build: whether it passed, which targets failed with their
+errors, the tests that failed, some metrics and the end of the terminal's output. Bazel prints its address.
+The pages are in an S3-compatible bucket (Cloudflare R2 here), so reading one doesn't wake the machine.
+
+In `user.bazelrc`, next to the other lines with the key:
+
+```
+build:fly --bes_backend=grpcs://APP.fly.dev
+build:fly --bes_header=x-grotz-key=KEY
+```
+
+and in the project's `.bazelrc`:
+
+```
+build:fly --bes_results_url=https://RESULTS_HOST/t/OWNER/REPO/
+build:fly --bes_upload_mode=nowait_for_upload_complete
+build:fly --bes_timeout=10s
+```
+
+With a tenant's key, add `--bes_header=x-grotz-tenant=OWNER/REPO`. Pages of the old shared key are all under
+`t/legacy/legacy/`. CI needs `--test_output=errors` too, for the output of failed tests to be on the page.
+Deploy with the settings below before adding these lines.
+
+**Keep the last two lines.** By default Bazel waits for the events at the end of a build, and a build that
+passed fails if they can't be sent, for example because the key is wrong or the machine doesn't answer: with
+Bazel 9.3.3, exit code 38 or 45. With `nowait_for_upload_complete` it never fails the build. The next build
+waits for what is left, at most `--bes_timeout`. A CI machine that goes away in the moment the build ends can
+leave the page without its end; `bazel shutdown` as the last step sends what is left. Once grotz has the key it acknowledges every event, and a
+slow or failing bucket shows only in the machine's log.
+
+### What is kept
+
+| Kept | Never kept |
+| --- | --- |
+| The command's name (`build`, `test`), the target patterns, Bazel's version | The command line and options |
+| Start, end, exit code | The environment, the user and the host |
+| Targets that failed, and how many were built | Workspace status and build metadata |
+| Failed actions: target, mnemonic, exit code | The commands of actions |
+| Failed tests: status, attempts, duration | Files and test logs |
+| Numbers: actions, where they ran, times | Everything else that Bazel sends |
+| Errors (32 KB each, 50 at most) and the last 256 KB of the terminal's output | |
+
+Of more than 320 KB of output at once, the middle is left out, and errors in it too.
+
+The terminal's output is text that programs print, so secrets can be in it. Before it leaves the proxy's
+network namespace, grotz removes its own keys, what looks like a secret (`password=`, `Authorization:`,
+GitHub and AWS keys, private keys and others), the options that `--announce_rc` prints, the commands and
+environment that `--verbose_failures` prints, and terminal control codes. That is best effort: **a test that
+prints a secret in some other form puts it on the page.** So the pages need a login. Paths of the machine that
+ran Bazel, with its user's name, can be on them too.
+
+A build's id is no secret, since public CI logs print it. It doesn't open a page.
+
+### Who can write a page
+
+- The tenant in a page's address comes from the key, and the id must be a UUID, so no tenant can write to
+  another's pages.
+- A finished page is never replaced: the bucket is told to store it only over the unfinished page of the
+  same build. A second build with the same id gets no page, and the machine's log says so.
+- Whoever has a tenant's key can still send made-up events, for a build that never was or that hasn't ended.
+  If events came over more than one connection, the page says so, and if two clients sent them at the same
+  time, it says not to rely on it.
+
+A page is first written at the first failure, then at most every 30 seconds, and at the end. If Bazel is
+killed, it says that no end was reported. If the machine restarts during a build, what came before is missing,
+and the page says that too. At most 32 builds of a tenant and 128 in all are kept at once; the others go on
+without a page.
+
+The stream of events is open for as long as the build, so it keeps the machine awake, for 2 hours at most if
+nothing comes. In the history it is one call, `.../PublishBuildToolEventStream`, and its `millis` is the length
+of the build, not of a slow call. "When calls stand still" leaves it out.
+
+### Turn it on
+
+Without all four settings nothing changes. The owner does this once:
+
+1. Create an R2 bucket for nothing else. In its settings, add an object lifecycle rule that deletes objects
+   after 30 days. Leave its public `r2.dev` address off.
+2. Create an R2 API token with "Object Read & Write" for that bucket only.
+3. Create an [Access](https://developers.cloudflare.com/cloudflare-one/applications/) application for the
+   host that will show the pages, with a policy that lets in only you. For more tenants, make one for each
+   path `t/OWNER/REPO`. Do this before the next step, or the pages are public until you do.
+4. In the bucket's settings, connect that host as a custom domain. Open a page in a private window: it must ask
+   for a login.
+5. Hand the settings to Fly without printing them, for example from a file that you then delete:
+
+   ```bash
+   fly secrets import --app "$app" < results.env
+   ```
+
+   ```
+   RESULTS_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
+   RESULTS_BUCKET=...
+   RESULTS_ACCESS_KEY_ID=...
+   RESULTS_SECRET_ACCESS_KEY=...
+   ```
+
+Only one process gets these, `proxy results`, as a user of its own outside the proxy's network namespace.
+
 ## When calls stand still
 
 The proxy watches every call but `Execute` and `WaitExecution`, which are silent while an action runs. It
@@ -821,7 +922,7 @@ Known limits:
 
 ## Against BuildBuddy
 
-- No results pages and no CI runner. Leave out the `--bes_*` flags.
+- No CI runner, and results pages only as far as "Build results" says. Without it, leave out the `--bes_*` flags.
 - 16 cores, not 80 or more at once.
 - The first call after a sleep waits for the machine.
 - Actions have no network, and a limit of 10 minutes (tests: their own, up to an hour). They can't run
@@ -996,6 +1097,7 @@ test/full.sh grotz                         # the same; a cache full of files in 
 test/tenants.sh grotz                      # the same; two tenants, each with its own key and results
 test/executor.sh grotz                     # the same; a CAS-only worker and an execution-only worker
 test/executor-role.sh grotz                # the same; ROLE=executor on its own machine, over the private link
+test/results.sh grotz                      # the same; pages of builds, in a local S3 server
 test/r2.sh grotz                           # the same; the second tier, with a bucket in a container
 ```
 
