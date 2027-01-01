@@ -1,8 +1,17 @@
 A cached file that can't be opened (#126).
 
 - A read whose open fails for another reason than a missing file (no descriptor left, for one) deletes
-  nothing and fails with that error, which reaches the client as UNKNOWN; Bazel tries again. Before, the
-  file and its entry were removed, also under the actions that used them.
+  nothing and fails with that error. Before, the file and its entry were removed, also under the actions
+  that used them.
+- WorkerInstance made NOT_FOUND of every such error and took the worker out of the index. Now only a
+  missing file does that. Others become DEADLINE_EXCEEDED, which the server passes on and which Bazel and
+  an executor's read try again after a pause. UNKNOWN, INTERNAL and ABORTED would make the server ask the
+  worker again at once, without an end, and UNAVAILABLE would make it drop the worker; an executor's read
+  doesn't try RESOURCE_EXHAUSTED again.
+- A file that still can't be opened a minute after the first failure, with no success between, is deleted
+  and counts as missing, if nothing uses it and the worker has descriptors left. Otherwise it would be
+  reported as present, and no client would upload it again. While actions use it, it stays, and reads of
+  it fail. This is about opening: a file that opens and then fails to read stays too.
 - A missing file of an entry that nothing uses: as before, the entry goes and the index is told, once.
 - A missing file of an entry in use: the read is "not found" and the index is told, once. The entry stays,
   marked as lost, until the actions that hold it have released it. Before, it was removed, unlinking it met
@@ -11,6 +20,8 @@ A cached file that can't be opened (#126).
   entry without a file its file back. A lost entry isn't served or found, a write or fetch of its key
   stores the file again and tells the index, and its size stays counted: the actions' links keep the
   bytes. All of it changes under the cache's monitor, and files move into place only there.
+- Directories move into place outside the monitor. If the eviction of a lost entry takes the new directory
+  of its key away before that has its entry, the directory is fetched again.
 - A release goes on past an input whose entry is gone, and then throws.
 - A put that finds the file of a stored entry missing tells the index, after it has left the monitor, and
   not if the key was stored again in the meantime.
@@ -18,10 +29,18 @@ A cached file that can't be opened (#126).
 newInputRemovesNonExistentEntry used an entry with a reference; it now has none, which is what it tests.
 
 diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
-index 172634b..ef685d2 100644
+index 172634b..dc55264 100644
 --- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
 +++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
-@@ -439,7 +439,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -110,6 +110,7 @@ import java.net.URISyntaxException;
+ import java.nio.channels.ClosedByInterruptException;
+ import java.nio.channels.ClosedChannelException;
+ import java.nio.file.FileStore;
++import java.nio.file.DirectoryStream;
+ import java.nio.file.Files;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
+@@ -439,7 +440,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
          return false;
        }
      }
@@ -32,7 +51,7 @@ index 172634b..ef685d2 100644
        if (result != null) {
          result.mergeFrom(DigestUtil.toDigest(digest)).setSizeBytes(entry.size);
        }
-@@ -499,6 +501,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -499,6 +502,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
    }
  
    private boolean entryExists(Entry e) {
@@ -42,7 +61,7 @@ index 172634b..ef685d2 100644
      if (!e.existsDeadline.isExpired()) {
        return true;
      }
-@@ -589,8 +594,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -589,8 +595,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      Entry e = getEntry(key);
      if (e != null) {
        InputStream input = null;
@@ -50,19 +69,22 @@ index 172634b..ef685d2 100644
        try {
 -        input = compressorInputStream(compressor, Files.newInputStream(getPath(digest, key)));
 +        input = compressorInputStream(compressor, Files.newInputStream(path));
++        e.unreadable = null;
          input.skip(offset);
        } catch (IOException ioEx) {
          if (!(ioEx instanceof NoSuchFileException)) {
-@@ -599,21 +605,25 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -599,21 +607,27 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                Level.WARNING,
                format("error opening %s at %d", DigestUtil.toString(digest), offset),
                ioEx);
 +          // This says nothing of the file (there can be no descriptor left, for one): it stays, and
-+          // the caller can try again.
++          // the caller can try again. Only one that fails for long is given up.
 +          if (input != null) {
 +            input.close();
 +          }
-+          throw ioEx;
++          if (!deleteUnreadable(e, path)) {
++            throw ioEx;
++          }
          }
  
          if (e.referenceCount >= 0) {
@@ -88,7 +110,7 @@ index 172634b..ef685d2 100644
              onExpire.accept(ImmutableList.of(digest));
            }
            e = null;
-@@ -1678,19 +1688,36 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -1678,19 +1692,36 @@ public abstract class CASFileCache implements ContentAddressableStorage {
    @SuppressWarnings("NonAtomicOperationOnVolatileField")
    protected int decrementInputReferences(Iterable<String> inputFiles) {
      int entriesDereferenced = 0;
@@ -135,10 +157,31 @@ index 172634b..ef685d2 100644
      }
      return entriesDereferenced;
    }
-@@ -1747,6 +1774,41 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -1747,6 +1778,62 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      // but we're only called in contexts where it doesn't exist...
    }
  
++  /**
++   * Deletes a file that could not be opened for a minute, if nothing uses it and there are
++   * descriptors left. It would be reported as present, and so never be uploaded again.
++   */
++  @SuppressWarnings("PMD.CompareObjectsWithEquals")
++  private synchronized boolean deleteUnreadable(Entry e, Path path) {
++    Deadline unreadable = e.unreadable;
++    if (unreadable == null) {
++      e.unreadable = Deadline.after(1, MINUTES);
++      return false;
++    }
++    if (!unreadable.isExpired() || e.referenceCount != 0 || storage.get(e.key) != e) {
++      return false;
++    }
++    try (DirectoryStream<Path> descriptor = Files.newDirectoryStream(getRoot())) {
++      return Files.deleteIfExists(path);
++    } catch (IOException ioEx) {
++      return false;
++    }
++  }
++
 +  /**
 +   * For an entry whose file is gone. Unreferenced, it is dropped. Referenced, it stays, marked as
 +   * lost: the actions that hold it have their own links to the file and must find the entry to
@@ -177,7 +220,7 @@ index 172634b..ef685d2 100644
    protected String getDirectoryKey(Digest digest) {
      return digestFilename(digest) + "_dir";
    }
-@@ -2023,7 +2085,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2023,7 +2110,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
            } catch (IOException ioEx) {
              interrupted = causedByInterrupted(ioEx);
            }
@@ -188,7 +231,7 @@ index 172634b..ef685d2 100644
          }
        }
        // Reuse the parsed blob digest where we have one; recover it from a `_dir` key otherwise.
-@@ -2505,10 +2569,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2505,10 +2594,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      }
  
      if (!entryExists(e)) {
@@ -200,7 +243,7 @@ index 172634b..ef685d2 100644
        return false;
      }
  
-@@ -2572,7 +2633,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2572,7 +2658,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      boolean interrupted = false;
      CacheFullException cacheFull = null;
      Iterable<ListenableFuture<Digest>> expiredDigestsFutures;
@@ -210,7 +253,7 @@ index 172634b..ef685d2 100644
        if (referenceIfExists(key)) {
          return false;
        }
-@@ -2603,7 +2666,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2603,7 +2691,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                        }
                        FileEntryKey fileEntryKey = parseFileEntryKey(expiredKey, expiredEntry.size);
                        if (fileEntryKey != null
@@ -220,7 +263,7 @@ index 172634b..ef685d2 100644
                          return immediateFuture(null);
                        }
                        expiredKeyCounter.inc();
-@@ -2633,6 +2697,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2633,6 +2722,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
          builder.add(digest);
        }
      }
@@ -230,7 +273,7 @@ index 172634b..ef685d2 100644
      Set<Digest> expiredDigests = builder.build();
      if (!expiredDigests.isEmpty()) {
        onExpire.accept(expiredDigests);
-@@ -2800,6 +2867,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2800,6 +2892,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
          // of the same key deletes it, and the entry then inserted for a file that isn't there, or
          // the entry that was found could be gone before it is referenced.
          boolean inserted = false;
@@ -238,7 +281,7 @@ index 172634b..ef685d2 100644
          try {
            synchronized (CASFileCache.this) {
              Path path = CASFileCache.this.getPath(actual, key);
-@@ -2809,7 +2877,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2809,7 +2902,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
                fileStoreMover.move(writePath, path);
              }
              if (listed) {
@@ -248,7 +291,7 @@ index 172634b..ef685d2 100644
              } else {
                checkState(
                    safeStorageInsertion(key, entry) == null, "storage conflict with key %s", key);
-@@ -2823,7 +2892,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2823,7 +2917,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
            }
          }
  
@@ -257,36 +300,79 @@ index 172634b..ef685d2 100644
            log.log(Level.FINER, "lost the race to insert " + key);
          } else if (writeWinner.get()) {
            log.log(Level.FINER, "won the race to insert " + key);
-@@ -2847,6 +2916,8 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+@@ -2847,6 +2941,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
      final long size;
      int referenceCount;
      Deadline existsDeadline;
 +    // its file is gone, and the index knows; written under the cache's monitor
 +    volatile boolean lost = false;
++    // set when its file can't be opened, until it can; once expired, the file is given up
++    volatile Deadline unreadable = null;
  
      private Entry() {
        key = null;
 diff --git a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
-index 9f57d7c..8b905ee 100644
+index 9f57d7c..9ceeb44 100644
 --- a/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
 +++ b/src/main/java/build/buildfarm/cas/cfc/DirectoryEntryCFC.java
-@@ -317,7 +317,13 @@ public class DirectoryEntryCFC extends CASFileCache {
+@@ -317,8 +317,20 @@ public class DirectoryEntryCFC extends CASFileCache {
              }
            }
            Entry e = new Entry(key, blobSizeInBytes, Deadline.after(10, HOURS));
 -          safeStorageInsertion(key, e);
+-          return immediateFuture(result);
 +          synchronized (this) {
-+            if (safeStorageInsertion(key, e) != null) {
-+              // the directory was gone while actions held its entry, which has it back now
-+              referenceRestored(key);
-+              dischargeAndNotify(key, blobSizeInBytes);
++            if (Files.exists(path)) {
++              if (safeStorageInsertion(key, e) != null) {
++                // the directory was gone while actions held its entry, which has it back now
++                referenceRestored(key);
++                dischargeAndNotify(key, blobSizeInBytes);
++              }
++              return immediateFuture(result);
 +            }
++            dischargeAndNotify(key, blobSizeInBytes);
 +          }
-           return immediateFuture(result);
++          // The lost entry of this key was evicted after the move above, and the directory with it.
++          // That entry is gone now.
++          return add(path, digest, directoriesIndex, service);
          },
          service);
+   }
+diff --git a/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java b/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java
+index 2da4d8e..8efb08b 100644
+--- a/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java
++++ b/src/main/java/build/buildfarm/worker/shard/WorkerInstance.java
+@@ -51,6 +51,7 @@ import io.grpc.stub.ServerCallStreamObserver;
+ import io.prometheus.client.Counter;
+ import java.io.IOException;
+ import java.io.InputStream;
++import java.nio.file.NoSuchFileException;
+ import java.util.UUID;
+ import java.util.function.Consumer;
+ import java.util.logging.Level;
+@@ -129,9 +130,19 @@ public class WorkerInstance extends NodeInstance {
+ 
+           @Override
+           public void onError(Throwable t) {
+-            if (t instanceof IOException) {
++            if (t instanceof NoSuchFileException) {
+               blobObserver.onError(Status.NOT_FOUND.withCause(t).asException());
+               removeBlobLocation();
++            } else if (t instanceof IOException) {
++              // The blob is here, and can't be read now. Of the codes that Bazel and an executor's
++              // read try again, with a pause, only this one goes through the server as it is: it
++              // drops a worker for UNAVAILABLE, and for UNKNOWN, INTERNAL and ABORTED it asks the
++              // worker again at once, without an end (ServerInstance.fetchBlobFromWorker).
++              blobObserver.onError(
++                  Status.DEADLINE_EXCEEDED
++                      .withDescription(DigestUtil.toString(digest) + " can't be read now")
++                      .withCause(t)
++                      .asException());
+             } else {
+               blobObserver.onError(t);
+             }
 diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
-index b88c5aa..4541b49 100644
+index b88c5aa..f71b509 100644
 --- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
 +++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
 @@ -1066,6 +1066,7 @@ class CASFileCacheTest {
@@ -297,7 +383,7 @@ index b88c5aa..4541b49 100644
      entry.before = entry;
      entry.after = entry;
      storage.put(nonexistentKey, entry);
-@@ -1722,6 +1723,283 @@ class CASFileCacheTest {
+@@ -1722,6 +1723,319 @@ class CASFileCacheTest {
      verify(onExpire, times(1)).accept(ImmutableList.of(blob.getDigest()));
    }
  
@@ -351,14 +437,50 @@ index b88c5aa..4541b49 100644
 +      assertThat(entry.lost).isFalse();
 +
 +      // the next read finds it
++      assertThat(entry.unreadable).isNotNull();
 +      Files.delete(path);
 +      Files.write(path, content.toByteArray());
 +      try (InputStream in =
 +          fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0)) {
 +        assertThat(ByteString.readFrom(in)).isEqualTo(content);
 +      }
++      assertThat(entry.unreadable).isNull();
 +    }
 +    verifyNoInteractions(onExpire);
++  }
++
++  @Test
++  public void aFileThatCannotBeOpenedForLongIsLostOnceNothingUsesIt() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("can't be opened again");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Path path = putReferenced(content);
++    Entry entry = storage.get(digest.getHash());
++    replaceWithALinkToItself(path);
++    assertThrows(
++        IOException.class,
++        () -> fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0));
++    assertThat(entry.unreadable.isExpired()).isFalse();
++    entry.unreadable = Deadline.after(0, SECONDS);
++
++    // in use
++    IOException e =
++        assertThrows(
++            IOException.class,
++            () -> fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0));
++    assertThat(e).isNotInstanceOf(NoSuchFileException.class);
++    assertThat(storage.get(digest.getHash())).isSameInstanceAs(entry);
++    verifyNoInteractions(onExpire);
++
++    decrementReference(path);
++    assertNotFound(digest);
++
++    assertThat(storage).isEmpty();
++    assertThat(fileCache.size()).isEqualTo(0);
++    verify(onExpire, times(1)).accept(ImmutableList.of(digest));
++    upload(content);
++    try (InputStream in = fileCache.newInput(Compressor.Value.IDENTITY, digest, /* offset= */ 0)) {
++      assertThat(ByteString.readFrom(in)).isEqualTo(content);
++    }
 +  }
 +
 +  @Test
@@ -581,3 +703,186 @@ index b88c5aa..4541b49 100644
    @Test
    public void emptyWriteIsComplete() throws IOException {
      Write write = getWrite(DIGEST_UTIL.compute(ByteString.EMPTY));
+diff --git a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+index 49b1109..548bd9c 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/DirectoryEntryCFCTest.java
+@@ -53,6 +53,7 @@ import com.google.common.jimfs.Configuration;
+ import com.google.common.jimfs.Jimfs;
+ import com.google.common.util.concurrent.ListenableFuture;
+ import com.google.protobuf.ByteString;
++import io.grpc.Deadline;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.FileStore;
+@@ -66,6 +67,7 @@ import java.util.UUID;
+ import java.util.concurrent.ConcurrentMap;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicReference;
+ import java.util.function.Consumer;
+ import org.junit.After;
+ import org.junit.Before;
+@@ -206,6 +208,69 @@ class DirectoryEntryCFCTest {
+     }
+   }
+ 
++  // An action holds the entry of a directory that is gone. Another fetches the directory and waits
++  // for room, and the first ends: its entry's eviction makes room, and takes the new directory.
++  @Test
++  public void directoryEvictedWithItsLostEntryIsFetchedAgain() throws Exception {
++    fileCache.setSpaceWaitDeadline(Duration.ofSeconds(30));
++    ByteString content = ByteString.copyFromUtf8("evicted with its entry");
++    Digest fileDigest = DIGEST_UTIL.compute(content);
++    blobs.put(fileDigest, content);
++    Directory directory =
++        Directory.newBuilder()
++            .addFiles(
++                FileNode.newBuilder().setName("file").setDigest(DigestUtil.toDigest(fileDigest)))
++            .build();
++    Digest digest = DIGEST_UTIL.compute(directory);
++    Map<build.bazel.remote.execution.v2.Digest, Directory> index =
++        ImmutableMap.of(DigestUtil.toDigest(digest), directory);
++    String key = fileCache.getDirectoryKey(digest);
++    String fileKey = CASFileCache.getKey(fileDigest, /* isExecutable= */ false);
++    ExecutorService synchronous = newDirectExecutorService();
++    try {
++      Path path =
++          getInterruptiblyOrIOException(fileCache.putDirectory(digest, index, synchronous)).path();
++      ByteString held = ByteString.copyFrom(new byte[(int) (1024 * 1024 - fileCache.size())]);
++      Digest heldDigest = DIGEST_UTIL.compute(held);
++      blobs.put(heldDigest, held);
++      fileCache.put(heldDigest, /* isExecutable= */ false);
++      Directories.remove(path, Files.getFileStore(root));
++      storage.get(key).existsDeadline = Deadline.after(0, SECONDS);
++
++      AtomicReference<Throwable> error = new AtomicReference<>();
++      Thread second =
++          new Thread(
++              () -> {
++                try {
++                  getInterruptiblyOrIOException(
++                      fileCache.putDirectory(digest, index, synchronous));
++                } catch (Throwable t) {
++                  error.set(t);
++                }
++              });
++      second.start();
++      // the file's entry goes first, which isn't enough
++      while (second.isAlive()
++          && (storage.containsKey(fileKey) || second.getState() != Thread.State.TIMED_WAITING)) {
++        Thread.sleep(1);
++      }
++      assertThat(Files.exists(path)).isTrue();
++      fileCache.decrementReferences(
++          ImmutableList.of(),
++          ImmutableList.of(DigestUtil.toDigest(digest)),
++          DIGEST_UTIL.getDigestFunction());
++      second.join(SECONDS.toMillis(10));
++
++      assertThat(second.isAlive()).isFalse();
++      assertThat(error.get()).isNull();
++      assertThat(Files.readAllBytes(path.resolve("file"))).isEqualTo(content.toByteArray());
++      assertThat(storage.get(key).referenceCount).isEqualTo(1);
++      assertThat(fileCache.size()).isEqualTo(1024 * 1024);
++    } finally {
++      synchronous.shutdown();
++    }
++  }
++
+   @Test
+   public void completedDirectoryFetchCanBeRepeatedAfterRemoval() throws Exception {
+     ByteString content = ByteString.copyFromUtf8("cached input");
+diff --git a/src/test/java/build/buildfarm/worker/shard/BUILD b/src/test/java/build/buildfarm/worker/shard/BUILD
+index 1475a4b..278c5ce 100644
+--- a/src/test/java/build/buildfarm/worker/shard/BUILD
++++ b/src/test/java/build/buildfarm/worker/shard/BUILD
+@@ -23,6 +23,7 @@ java_test(
+         "@buildfarm_maven//:com_google_truth_truth",
+         "@buildfarm_maven//:io_grpc_grpc_api",
+         "@buildfarm_maven//:io_grpc_grpc_core",
++        "@buildfarm_maven//:io_grpc_grpc_stub",
+         "@buildfarm_maven//:org_apache_commons_commons_pool2",
+         "@buildfarm_maven//:org_mockito_mockito_core",
+         "@remoteapis//build/bazel/remote/execution/v2:remote_execution_java_proto",
+diff --git a/src/test/java/build/buildfarm/worker/shard/WorkerInstanceTest.java b/src/test/java/build/buildfarm/worker/shard/WorkerInstanceTest.java
+index 20479a8..1084d9c 100644
+--- a/src/test/java/build/buildfarm/worker/shard/WorkerInstanceTest.java
++++ b/src/test/java/build/buildfarm/worker/shard/WorkerInstanceTest.java
+@@ -15,7 +15,12 @@
+ package build.buildfarm.worker.shard;
+ 
+ import static build.buildfarm.instance.Instance.SENTINEL_PAGE_TOKEN;
++import static com.google.common.truth.Truth.assertThat;
++import static org.mockito.ArgumentMatchers.anyLong;
+ import static org.mockito.Mockito.any;
++import static org.mockito.Mockito.doAnswer;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
+ import static org.mockito.Mockito.times;
+ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+@@ -33,14 +38,19 @@ import com.google.common.base.Throwables;
+ import com.google.common.collect.ImmutableList;
+ import com.google.longrunning.Operation;
+ import com.google.protobuf.ByteString;
++import io.grpc.Status;
+ import io.grpc.StatusRuntimeException;
++import io.grpc.stub.ServerCallStreamObserver;
+ import java.io.IOException;
+ import java.net.SocketException;
++import java.nio.file.FileSystemException;
++import java.nio.file.NoSuchFileException;
+ import java.util.concurrent.ExecutionException;
+ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.junit.runners.JUnit4;
++import org.mockito.ArgumentCaptor;
+ import org.mockito.Mock;
+ import org.mockito.MockitoAnnotations;
+ 
+@@ -86,6 +96,43 @@ public class WorkerInstanceTest {
+     verify(backplane, times(1)).putActionResult(key, result);
+   }
+ 
++  private Status getBlobFailingWith(Digest digest, IOException failure) {
++    doAnswer(
++            invocation -> {
++              ServerCallStreamObserver<ByteString> observer = invocation.getArgument(4);
++              observer.onError(failure);
++              return null;
++            })
++        .when(storage)
++        .get(any(), any(), anyLong(), anyLong(), any(), any());
++    ServerCallStreamObserver<ByteString> blobObserver = mock(ServerCallStreamObserver.class);
++    instance.getBlob(
++        Compressor.Value.IDENTITY,
++        digest,
++        /* offset= */ 0,
++        /* count= */ digest.getSize(),
++        blobObserver,
++        RequestMetadata.getDefaultInstance());
++    ArgumentCaptor<Throwable> error = ArgumentCaptor.forClass(Throwable.class);
++    verify(blobObserver, times(1)).onError(error.capture());
++    return Status.fromThrowable(error.getValue());
++  }
++
++  @Test
++  public void onlyAMissingFileIsNotFoundAndLeavesTheIndex() throws IOException {
++    Digest digest = DIGEST_UTIL.compute(ByteString.copyFromUtf8("Hello, World"));
++
++    Status status =
++        getBlobFailingWith(
++            digest, new FileSystemException("file", /* other= */ null, "Too many open files"));
++    assertThat(status.getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
++    verify(backplane, never()).removeBlobLocation(any(), any());
++
++    status = getBlobFailingWith(digest, new NoSuchFileException("file"));
++    assertThat(status.getCode()).isEqualTo(Status.Code.NOT_FOUND);
++    verify(backplane, times(1)).removeBlobLocation(digest, "test");
++  }
++
+   @Test(expected = UnsupportedOperationException.class)
+   public void listOperationsIsUnsupported() {
+     ImmutableList.Builder<Operation> operations = new ImmutableList.Builder<>();
