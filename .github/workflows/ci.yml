@@ -66,6 +66,9 @@ jobs:
       - name: A stall is recorded, with Buildfarm's threads
         run: test/stall.sh grotz grpc://localhost:8080
         timeout-minutes: 4
+      - name: An upload that goes wrong gets an answer
+        run: test/stuck.sh grpc://localhost:8080
+        timeout-minutes: 4
       - name: The cache survives a restart
         run: |
           docker stop grotz
