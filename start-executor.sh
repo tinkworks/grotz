@@ -122,6 +122,9 @@ stop() {
   if kill -0 "$worker" 2> /dev/null; then
     kill -KILL "$worker" 2> /dev/null || true
     echo "start-executor: the worker did not stop in 100 s, so the next start is empty"
+  elif [[ $signal == TERM && ! -f /data/worker/cache/lru.txt ]]; then
+    # It writes the list of its files last. Without it, the next start would have to read them all.
+    echo "start-executor: stopped, but the cache could not be saved, so the next start is empty"
   elif [[ $signal == TERM ]]; then
     sync -f /data && echo "$image" > /data/clean && sync -f /data
     echo "start-executor: stopped, cache kept"
