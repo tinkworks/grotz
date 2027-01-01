@@ -5,6 +5,8 @@
 # $FAKE/log, and what an import reads follows it. FAKE_FAIL is the beginning of a call that fails, and FAKE_HALF of one
 # that fails once it is done. With a file `lag` in an app, its list of secrets is the one in there. FAKE_BLIND is a secret
 # after whose import the list can't be read, and FAKE_MEANWHILE one that somebody else sets while this waits.
+# FAKE_APPS is another answer to the list of apps, and FAKE_PUBLIC a public address that an executor's deploy adds. An app
+# is in the organization in its file `org`, or else in `personal`.
 # shellcheck disable=SC2016 # jq's variables
 set -euo pipefail
 echo "$*" >> "$FAKE/log"
@@ -30,7 +32,16 @@ change() {
   mv "$file.new" "$file"
 }
 case "$1 ${2:-}" in
-  'apps list') find "$FAKE/apps" -mindepth 1 -maxdepth 1 -exec basename {} \; | jq -R '{Name: .}' | jq -s . ;;
+  'apps list')
+    if [[ -n ${FAKE_APPS:-} ]]; then
+      echo "$FAKE_APPS"
+    else
+      for dir in "$FAKE"/apps/*; do
+        org=personal
+        if [[ -e $dir/org ]]; then org=$(< "$dir/org"); fi
+        jq -n --arg name "$(basename "$dir")" --arg org "$org" '{Name: $name, Organization: {Slug: $org}}'
+      done | jq -s .
+    fi ;;
   'apps create')
     mkdir "$FAKE/apps/$3"
     for file in machine volumes ips secrets; do echo '[]' > "$FAKE/apps/$3/$file"; done ;;
@@ -60,6 +71,7 @@ case "$1 ${2:-}" in
       env=$(sed -nE 's/^  ([A-Z_]+) = (".*")$/"\1": \2/p' "$config" | paste -sd, -)
       echo "[{\"id\":\"e\",\"state\":\"stopped\",\"private_ip\":\"${FAKE_IP:-${ip:-fdaa::$(basename "$app")}}\",
         \"config\":{\"image\":\"$image@sha256:1\",\"env\":{$env}}}]" > "$app/machine"
+      if [[ -n ${FAKE_PUBLIC:-} ]]; then change ips --arg a "$FAKE_PUBLIC" '. + [{Type: "v6", Address: $a}]'; fi
     else
       echo x >> "$FAKE/deploys"
       change machine --arg image "registry/main:$(($(wc -l < "$FAKE/deploys")))" '.[0].config.image = $image'

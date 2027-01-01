@@ -8,7 +8,7 @@ use std::fmt;
 use ring::digest::{SHA256, digest};
 
 use crate::answers::{Machine, Volume};
-use crate::apps::{Apps, Copy, Executor, Image, Link, NEW_VOLUME, cache_bytes, join_apps, new_name, parse_apps};
+use crate::apps::{Apps, Copy, Executor, Image, Link, cache_bytes, join_apps, new_name, parse_apps};
 use crate::error::{Error, Result};
 use crate::files::{self, Lock};
 use crate::fly::When;
@@ -117,38 +117,6 @@ impl<'s> Pool<'s> {
         self.file.main_before.contains(app)
     }
 
-    /// Makes what an executor needs before it is deployed, and reads its volume and machine.
-    fn prepare(&self, app: &Secret) -> Result<(Volume, Option<Machine>)> {
-        let new_volume = || Volume { name: NEW_VOLUME.0.to_owned(), gigabytes: NEW_VOLUME.1 };
-        if !self.apps.exists(app, &self.main)? {
-            if self.was_main(app) {
-                let file = self.settings.pool.display();
-                return Err(Error::new(format!("an adopted app is gone from Fly; take it out of {file}")));
-            }
-            self.apps.create(app)?;
-            if self.dry {
-                self.apps.add_private(app)?;
-                self.apps.create_volume(app)?;
-                return Ok((new_volume(), None));
-            }
-        }
-        // Before the deploy, which would give an app without an address a public one.
-        self.apps.only_private(app)?;
-        let volume = match self.apps.volume(app)? {
-            Some(volume) => volume,
-            None if self.was_main(app) => return Err(Error::new("an adopted app has no volume")),
-            None => {
-                self.apps.create_volume(app)?;
-                new_volume()
-            }
-        };
-        if self.was_main(app) {
-            // The database, the private link and the executors it had as a main machine.
-            self.apps.only_key(app)?;
-        }
-        Ok((volume, self.apps.machine(app)?))
-    }
-
     /// Deploys an executor on the main machine's image, if it isn't on it already. Returns its private address.
     fn deploy_executor(&self, app: &Secret, volume: &Volume, before: Option<&Machine>, image: &Image, copy: &Copy) -> Result<String> {
         let executor = Executor {
@@ -187,7 +155,7 @@ impl<'s> Pool<'s> {
         if !executors.is_empty() {
             let image = self.apps.image(&self.main)?;
             for app in &executors {
-                let (volume, machine) = self.prepare(app)?;
+                let (volume, machine) = self.apps.prepare(app, &self.main, self.was_main(app))?;
                 let address = self.deploy_executor(app, &volume, machine.as_ref(), &image, copy)?;
                 if !self.file.keyed.1.contains(app) {
                     self.file.keyed.1.push(app.clone());
@@ -266,8 +234,8 @@ impl<'s> Pool<'s> {
             } else {
                 let forgot = if self.dry { "would forget" } else { "forgot" };
                 eprintln!(
-                    "grotz: {forgot} {}, which isn't among the apps this fly sees, so it was not destroyed; if it is somewhere \
-                     still, it goes on costing money until you destroy it",
+                    "grotz: {forgot} {}, which isn't among the apps this fly sees; if an earlier run destroyed it, all is done, but \
+                     if it is somewhere still, it goes on costing money until you destroy it",
                     app.expose()
                 );
             }
@@ -414,13 +382,19 @@ pub(crate) fn change(settings: &Settings, dry: bool, change: Change<'_>) -> Resu
 }
 
 /// The last half of `deploy`, for the deploy workflow: for the apps in `FLY_APP` and `FLY_EXECUTORS`, without the files. It
-/// can't open the main app's private link, so it fails if that would be needed. Its log is public: it names no app.
-pub(crate) fn deploy_executors(settings: &Settings) -> Result<()> {
+/// can't open the main app's private link, so it fails if that would be needed. Its log is public: it names no app. With
+/// `check` it only looks at the two variables, so that a wrong one stops the workflow before it deploys anything.
+pub(crate) fn deploy_executors(settings: &Settings, check: bool) -> Result<()> {
     let variable = |name| settings::text(name)?.ok_or_else(|| Error::new(format!("{name} must be set")));
     let main = app_name(variable("FLY_APP")?.trim()).ok_or_else(|| Error::new("FLY_APP is not the name of an app"))?;
     let list: String = variable("FLY_EXECUTORS")?.split_whitespace().collect();
+    // A comma too many is no harm.
+    let list = list.split(',').filter(|app| !app.is_empty()).collect::<Vec<_>>().join(",");
     let executors = parse_apps(&list).filter(|apps| !apps.is_empty() && !apps.contains(&main));
     let executors = executors.ok_or_else(|| Error::new("FLY_EXECUTORS is not a list of executors' apps with commas between them"))?;
+    if check {
+        return Ok(());
+    }
     let copy = Copy::find()?;
     let apps = Apps::new(settings, false, [&main].into_iter().chain(&executors).cloned().collect());
     let pool = Pool { settings, apps, dry: false, main, key: None, file: File::default(), max: executors.len() };

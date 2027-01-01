@@ -172,6 +172,82 @@ fn an_app_that_is_not_seen_is_not_gone() {
 }
 
 #[test]
+fn a_destroy_that_was_done_and_reported_as_failed_is_not_denied() {
+    let fly = Fly::new("pool-destroy-half");
+    let home = fly.home("home");
+    home.ok("pool count 1");
+    let fail = format!("apps destroy {}", executors(&home)[0]);
+    home.fails("pool count 0 --yes", &[("FAKE_HALF", &fail)], "run the same command again");
+    let ran = home.ok("pool count 0 --yes");
+    assert!(ran.err.contains("if an earlier run destroyed it, all is done") && !ran.err.contains("not destroyed"), "{ran}");
+}
+
+#[test]
+fn each_one_that_was_destroyed_is_out_of_the_file_at_once() {
+    let fly = Fly::new("pool-destroy-two");
+    let home = fly.home("home");
+    home.ok("pool count 2");
+    let two = executors(&home);
+    home.fails("pool count 0 --yes", &[("FAKE_FAIL", &format!("apps destroy {}", two[0]))], "run the same command again");
+    assert!(!fly.has(&two[1]) && executors(&home) == two[..1]);
+}
+
+#[test]
+fn the_link_waits_for_main() {
+    let fly = Fly::new("pool-link-busy");
+    let home = fly.home("home");
+    fly.change(MAIN, "machine", "stopped", "started");
+    let ran = home.fails("pool count 1", &[], "not idle within 60 minutes");
+    assert_eq!((ran.calls("deploy --app grotz-exec-"), ran.calls(IMPORT_MAIN)), (1, 0), "{ran}");
+}
+
+#[test]
+fn an_adoption_waits_before_it_changes_anything() {
+    let fly = Fly::new("pool-adopt-busy");
+    let home = fly.home("home");
+    fly.app("old-exec", &executor(IS_EXECUTOR), &volume("old_cache", 100));
+    fly.app("simee", &executor(IS_MAIN), &volume("simee_data", 400));
+    for (app, command) in [("old-exec", "pool adopt-executor old-exec"), ("simee", "pool adopt-main simee --yes")] {
+        fly.change(app, "machine", "stopped", "started");
+        let ran = home.fails(command, &[], "not idle within 60 minutes");
+        assert!(!ran.changed() && !home.config("pool").exists(), "{ran}");
+    }
+}
+
+#[test]
+fn an_adopted_app_without_its_volume_gets_no_new_one() {
+    let fly = Fly::new("pool-adopted-volume");
+    let home = fly.home("home");
+    fly.app("simee", &executor(IS_MAIN), &volume("simee_data", 400));
+    home.ok("pool adopt-main simee --yes");
+    fly.set("simee", "volumes", "[]");
+    assert!(!home.fails("pool count 1", &[], "an adopted app has no volume").changed());
+}
+
+#[test]
+fn an_app_with_two_volumes_or_machines_is_refused() {
+    let fly = Fly::new("pool-two-of");
+    let home = fly.home("home");
+    home.ok("pool count 1");
+    let one = executors(&home).remove(0);
+    for (file, why) in [("volumes", "more than one volume"), ("machine", "more than one machine")] {
+        let good = fly.get(&one, file);
+        let item = good.trim().strip_prefix('[').unwrap().strip_suffix(']').unwrap();
+        fly.set(&one, file, &format!("[{item},{item}]"));
+        assert!(!home.fails("pool count 1", &[], why).changed(), "{file}");
+        fly.set(&one, file, &good);
+    }
+}
+
+#[test]
+fn a_public_address_that_comes_with_the_deploy_is_taken_away() {
+    let fly = Fly::new("pool-public");
+    let home = fly.home("home");
+    let ran = home.run_with("pool count 1", &[("FAKE_PUBLIC", "2a09::9")]);
+    assert!(ran.ok && !fly.get(&executors(&home)[0], "ips").contains("2a09::"), "{ran}");
+}
+
+#[test]
 fn a_link_that_could_not_be_set_is_set_by_the_next_run() {
     let fly = Fly::new("pool-link");
     let home = fly.home("home");
@@ -305,10 +381,17 @@ fn a_main_app_is_adopted_only_with_yes_and_only_if_it_is_a_grotz() {
 
 /// As the deploy workflow runs it: without the files and the key.
 fn in_workflow(fly: &Fly, list: &str, env: &[(&str, &str)]) -> Ran {
+    workflow(fly, DEPLOY, list, env)
+}
+
+const DEPLOY: &str = "pool deploy-executors";
+const CHECK: &str = "pool deploy-executors --check";
+
+fn workflow(fly: &Fly, command: &str, list: &str, env: &[(&str, &str)]) -> Ran {
     let home = Home { fly, dir: fly.0.join("runner") };
     let mut all = vec![("FLY_APP", MAIN), ("FLY_EXECUTORS", list)];
     all.extend(env);
-    let ran = home.run_with("pool deploy-executors", &all);
+    let ran = home.run_with(command, &all);
     let public = format!("{}{}", ran.out, ran.err);
     assert!(!public.contains("simee") && !public.contains("grotz-"), "the public log shows a name: {ran}");
     assert!(!home.dir.exists(), "it keeps nothing");
@@ -338,10 +421,19 @@ fn the_workflow_deploys_the_executors_without_files_or_names() {
     assert!(!ran.ok, "{ran}");
     let ran = in_workflow(&fly, "simee", &[("FAKE_IP", "fdaa::other")]);
     assert!(!ran.ok && ran.err.contains("new private address"), "main doesn't let it in: {ran}");
-    for (list, why) in [("", "must be set"), ("simee,,simee", "not a list"), (MAIN, "not a list"), ("si mee!", "not a list")] {
-        let ran = in_workflow(&fly, list, &[]);
-        assert!(!ran.ok && ran.err.contains(why) && ran.log.is_empty(), "{list:?}: {ran}");
+    for (list, why) in
+        [("", "must be set"), (",", "not a list"), ("simee,,simee", "not a list"), (MAIN, "not a list"), ("si mee!", "not a list")]
+    {
+        for command in [DEPLOY, CHECK] {
+            let ran = workflow(&fly, command, list, &[]);
+            assert!(!ran.ok && ran.err.contains(why) && ran.log.is_empty(), "{command} {list:?}: {ran}");
+        }
     }
+    // The script took a comma too many.
+    let ran = workflow(&fly, CHECK, "simee,,", &[]);
+    assert!(ran.ok && ran.log.is_empty(), "{ran}");
+    let ran = in_workflow(&fly, ",simee,", &[]);
+    assert!(ran.ok && ran.calls("machine list --app simee") == 1, "{ran}");
     fly.app("simee-web", &executor(""), &volume("x", 100));
     let ran = in_workflow(&fly, "simee-web", &[]);
     assert!(!ran.ok && !ran.changed() && ran.err.contains("not an executor"), "{ran}");

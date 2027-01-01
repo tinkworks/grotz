@@ -48,6 +48,12 @@ jobs:
         timeout-minutes: 5
         env:
           CARGO_INCREMENTAL: 0
+      # A list that is wrong stops the deploy here, too.
+      - if: env.HAS_POOL == 'true'
+        run: target/ci/grotz pool deploy-executors --check
+        env:
+          FLY_APP: ${{ secrets.FLY_APP }}
+          FLY_EXECUTORS: ${{ secrets.FLY_EXECUTORS }}
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         with:
           version: 0.5.33

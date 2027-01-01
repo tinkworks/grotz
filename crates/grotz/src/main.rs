@@ -79,7 +79,11 @@ enum PoolCommand {
         yes: bool,
     },
     /// For deploy.yml: deploy the executors in `FLY_EXECUTORS` on the image of `FLY_APP`
-    DeployExecutors,
+    DeployExecutors {
+        /// Only look whether the two are right
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Args)]
@@ -129,6 +133,9 @@ enum TenantCommand {
         #[command(flatten)]
         name: OwnName,
         count: usize,
+        /// Forget one that is to go and isn't among the apps that `fly` sees
+        #[arg(long)]
+        yes: bool,
     },
     /// Deploy the app of a tenant that has one from this copy of the repository, then its executors
     Deploy(OwnName),
@@ -195,7 +202,7 @@ fn run_tenant(dry: bool, command: TenantCommand) -> Result<()> {
         }
         TenantCommand::List => tenant::list(&settings()?),
         TenantCommand::Destroy { name, yes } => on_own(&name.tenant, "destroy", own::Change::Destroy { yes }),
-        TenantCommand::Executors { name, count } => on_own(&name.tenant, "executors", own::Change::Executors(count)),
+        TenantCommand::Executors { name, count, yes } => on_own(&name.tenant, "executors", own::Change::Executors { count, yes }),
         TenantCommand::Deploy(name) => on_own(&name.tenant, "deploy", own::Change::Deploy),
         TenantCommand::Create(_) => Err(Error::new("no app is made for a tenant any more: run 'grotz tenant add owner/repo'")),
     }
@@ -209,7 +216,7 @@ fn run_pool(dry: bool, command: PoolCommand) -> Result<()> {
         PoolCommand::Deploy => pool::change(&settings, dry, pool::Change::Deploy),
         PoolCommand::AdoptExecutor { app } => pool::change(&settings, dry, pool::Change::AdoptExecutor(&app)),
         PoolCommand::AdoptMain { app, yes } => pool::change(&settings, dry, pool::Change::AdoptMain { app: &app, yes }),
-        PoolCommand::DeployExecutors if dry => Err(Error::new("deploy-executors has no dry run")),
-        PoolCommand::DeployExecutors => pool::deploy_executors(&settings),
+        PoolCommand::DeployExecutors { .. } if dry => Err(Error::new("deploy-executors has no dry run")),
+        PoolCommand::DeployExecutors { check } => pool::deploy_executors(&settings, check),
     }
 }

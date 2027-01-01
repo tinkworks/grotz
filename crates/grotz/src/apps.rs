@@ -10,7 +10,7 @@ use std::{env, fs, thread};
 
 use ring::digest::{SHA256, digest};
 
-use crate::answers::{self, Address, Machine, Volume, without_digest};
+use crate::answers::{self, Address, Listed, Machine, Volume, without_digest};
 use crate::error::{Error, Result};
 use crate::files::{Scratch, uninterrupted};
 use crate::fly::{Fly, When};
@@ -54,6 +54,13 @@ pub(crate) struct Image {
     name: String,
     /// Of `/etc/image-id`, which an executor must match.
     id: String,
+}
+
+impl Image {
+    /// For a dry run that asks `fly` nothing.
+    pub(crate) fn stand_in() -> Self {
+        Self { name: "IMAGE".to_owned(), id: "IMAGE_ID".to_owned() }
+    }
 }
 
 /// An executor as it is to be.
@@ -205,13 +212,18 @@ impl<'s> Apps<'s> {
         read(&answer).ok_or_else(|| Error::new(format!("{why}: fly's answer isn't understood")))
     }
 
+    /// The apps that this account sees.
+    pub(crate) fn list(&self) -> Result<Vec<Listed>> {
+        self.ask(&["apps", "list", "--json"], answers::apps, "the apps")
+    }
+
     /// Whether `app` is there. An app that isn't listed may only be out of this account's sight, so `main` must be.
     pub(crate) fn exists(&self, app: &Secret, main: &Secret) -> Result<bool> {
-        let names = self.ask(&["apps", "list", "--json"], answers::names, "the apps")?;
-        if !names.iter().any(|name| name == main.expose()) {
+        let apps = self.list()?;
+        if !apps.iter().any(|listed| listed.name == main.expose()) {
             return Err(Error::new("the main app isn't among the apps this fly sees; sign in to its account"));
         }
-        Ok(names.iter().any(|name| name == app.expose()))
+        Ok(apps.iter().any(|listed| listed.name == app.expose()))
     }
 
     /// The app's one machine, if it has one.
@@ -263,6 +275,40 @@ impl<'s> Apps<'s> {
     pub(crate) fn create_volume(&self, app: &Secret) -> Result<()> {
         let (name, size) = NEW_VOLUME;
         self.change(&["volumes", "create", name, "--app", app.expose(), "--region", "iad", "--size", &size.to_string(), "--yes"])
+    }
+
+    /// Makes what an executor of `main` needs before it is deployed, and reads its volume and machine. What is there
+    /// already stays, so a run that stopped half way is finished by the next. An app that `was_main` is never made again:
+    /// its volume has what is to be kept.
+    pub(crate) fn prepare(&self, app: &Secret, main: &Secret, was_main: bool) -> Result<(Volume, Option<Machine>)> {
+        let new_volume = || Volume { name: NEW_VOLUME.0.to_owned(), gigabytes: NEW_VOLUME.1 };
+        if !self.exists(app, main)? {
+            if was_main {
+                let file = self.settings.pool.display();
+                return Err(Error::new(format!("an adopted app is gone from Fly; take it out of {file}")));
+            }
+            self.create(app)?;
+            if self.dry {
+                self.add_private(app)?;
+                self.create_volume(app)?;
+                return Ok((new_volume(), None));
+            }
+        }
+        // Before the deploy, which would give an app without an address a public one.
+        self.only_private(app)?;
+        let volume = match self.volume(app)? {
+            Some(volume) => volume,
+            None if was_main => return Err(Error::new("an adopted app has no volume")),
+            None => {
+                self.create_volume(app)?;
+                new_volume()
+            }
+        };
+        if was_main {
+            // The database, the private link and the executors it had as a main machine.
+            self.only_key(app)?;
+        }
+        Ok((volume, self.machine(app)?))
     }
 
     /// Removes the app with its machines, volumes and addresses, for good.

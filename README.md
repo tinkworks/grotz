@@ -218,7 +218,9 @@ apps in an organization.
 
 `executors TENANT COUNT` gives a tenant 0 to `GROTZ_MAX_EXECUTORS` (2) executor machines, each its own app
 named `grotz-exec-<12 hex digits>` with a 40 GB volume, a private flycast address and no public one (see
-"A second machine"). It creates or destroys apps to reach the count, deploys each on the image the
+"A second machine"). After a failure, run the same command again: it finishes what is half made or half removed.
+An executor that this `fly` doesn't see isn't destroyed: `executors` refuses, and with `--yes` forgets it and says so.
+It creates or destroys apps to reach the count, deploys each on the image the
 tenant's machine runs, and sets that machine's `PRIVATE_PORTS`, `PRIVATE_ALLOW` and `EXECUTORS` as
 secrets, which outlive its deploys. An executor refuses to run on another image than the tenant's
 machine, so a tenant with executors must be redeployed with `deploy TENANT`, not `fly deploy`: it deploys
@@ -599,7 +601,8 @@ fly tokens create org --expiry 8760h | gh secret set FLY_API_TOKEN --repo "$repo
 ```
 
 Set `FLY_EXECUTORS` again when the pool changes. With executors, `deploy.yml` first builds `grotz` from the commit that it
-deploys, with the toolchain and crates that the commit pins; if that fails, nothing is deployed. Without them it needs only
+deploys, with the toolchain and crates that the commit pins; if that fails, or
+`FLY_EXECUTORS` isn't a list of apps, nothing is deployed. Without them it needs only
 `wait-idle.sh`. An executor that was left on an old image would mix two
 compilers' results, so each wake request names the main machine's image, and an executor with another one
 answers 409 and stops. One deployed before this check existed doesn't.

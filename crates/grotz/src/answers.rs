@@ -43,7 +43,22 @@ pub(crate) struct Address {
     pub(crate) address: String,
 }
 
-/// The names in a list of apps or secrets.
+/// An app in the list of those that this account sees.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Listed {
+    pub(crate) name: String,
+    /// The short name of its organization, if the answer has one.
+    pub(crate) organization: Option<String>,
+}
+
+pub(crate) fn apps(json: &str) -> Option<Vec<Listed>> {
+    list(json, |app| {
+        let organization = app.get("Organization").or_else(|| app.get("organization")).and_then(|of| field(of, "slug"));
+        Some(Listed { name: field(app, "name")?, organization: organization.filter(|slug| !slug.is_empty()) })
+    })
+}
+
+/// The names in a list of secrets.
 pub(crate) fn names(json: &str) -> Option<Vec<String>> {
     list(json, |item| field(item, "name"))
 }
@@ -103,6 +118,16 @@ mod tests {
         assert_eq!(names(r#"[{"name":"A","digest":"x"},{"Name":"B"}]"#), Some(vec!["A".to_owned(), "B".to_owned()]));
         for bad in NO_LISTS.iter().chain(&[r#"[{"name":"A"},{"digest":"x"}]"#]) {
             assert_eq!(names(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn apps_are_read_whole_or_not_at_all() {
+        let json = r#"[{"Name":"a","Organization":{"Slug":"personal"}},{"name":"b","organization":{"slug":"o"}},{"Name":"c"}]"#;
+        let app = |name: &str, of: Option<&str>| Listed { name: name.to_owned(), organization: of.map(str::to_owned) };
+        assert_eq!(apps(json), Some(vec![app("a", Some("personal")), app("b", Some("o")), app("c", None)]));
+        for bad in NO_LISTS.iter().chain(&[r#"[{"Name":"a"},{"Organization":{"Slug":"o"}}]"#]) {
+            assert_eq!(apps(bad), None, "{bad:?}");
         }
     }
 
