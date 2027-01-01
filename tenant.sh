@@ -426,6 +426,8 @@ tenant_key() {
 # would let a revoked key work again.
 read_list() {
   [[ -e $list_file ]] || return 0
+  # Those lines tell an older copy of the list from the newest, and this doesn't know how to keep them.
+  ! grep -q '^marker ' "$list_file" || die "$list_file is kept by 'grotz tenant' now; use that (README)"
   LC_ALL=C awk '
     (NF != 3 && NF != 4) || $1 !~ /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/ || $2 !~ /^[0-9]+$/ \
       || ($3 != "live" && $3 != "revoked") || seen[$1]++ { exit 1 }
@@ -636,6 +638,9 @@ init_root() {
   [[ -n $dry ]] || echo "tenant.sh: GROTZ_ROOT is set from $root_file"
 }
 
+# The pool's commands are moving to a program (README, "One for each tenant"); this stays for the others.
+hint() { echo "tenant.sh: 'grotz tenant $1' does this too, and will replace it (README)" >&2; }
+
 # A test sources this for the functions alone.
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
@@ -645,10 +650,12 @@ tenant=${2:-}
 case $cmd in
   create) die "no app is made for a tenant any more: run '$0 add owner/repo'" ;;
   list)
+    hint list
     list_tenants
     exit
     ;;
   init-root)
+    hint init-root
     init_root
     exit
     ;;
@@ -656,6 +663,9 @@ esac
 [[ -n $cmd && -n $tenant ]] || usage
 if [[ $tenant == */* ]]; then
   valid_pool_tenant "$tenant" || die "a tenant is owner/repo, each of letters, digits, ., _ and - (at most 200)"
+  case $cmd in
+    add | rotate-key | remove | show) hint "$cmd" ;;
+  esac
   case $cmd in
     add) add "$tenant" ;;
     rotate-key) rotate_pool_key "$tenant" ;;

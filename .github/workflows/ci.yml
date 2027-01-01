@@ -27,6 +27,35 @@ jobs:
       - run: test/wait-idle.sh
       - run: zizmor --offline --quiet --min-severity medium .github/workflows
 
+  # The command-line tool, crates/. The steps are those of the other tinkworks Rust repositories.
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
+      # warns and the job goes on. The last step saves what it didn't find.
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-shear@1.14.1
+      - run: cargo fmt --all --check
+      - run: cargo deny --locked check
+      - run: cargo shear
+      - run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+      - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci
+      # nextest leaves out the example in the crate's documentation.
+      - run: cargo test --locked --profile ci --doc --workspace
+      # The test of tenant.sh, which the tool must do the same as.
+      - run: cargo build --locked --profile ci --package grotz
+      - run: test/tenant.sh
+        env:
+          GROTZ: target/ci/grotz
+      # Main saves for everyone, after the tests passed.
+      - uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
+
   # The image, as it runs on Fly: linux x86_64.
   smoke:
     runs-on: ubuntu-24.04
