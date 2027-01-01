@@ -295,10 +295,9 @@ func serve() error {
 			active.Add(-1)
 		}()
 		if strings.HasSuffix(r.URL.Path, executePathSuffix) {
-			repo := repoOf(cleanClient(lastValue(r.Header, clientHeader)))
-			id := decodeMetadata(r.Header.Get(metadataHeader)).Invocation
-			seen.start(repo, id, time.Now())
-			defer func() { seen.end(repo, id, time.Now()) }()
+			builder, id := buildOf(r)
+			seen.start(builder, id, time.Now())
+			defer func() { seen.end(builder, id, time.Now()) }()
 		}
 		if pages != nil && isBes(r.URL.Path) {
 			// Not watched: a stream is silent while Bazel has nothing to say, and lasts as long as the build.

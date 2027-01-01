@@ -3,7 +3,7 @@ name: deploy
 # By hand only. It waits until the machine sleeps, so that it cuts off no running build; "now" deploys
 # at once. Needs two secrets: FLY_API_TOKEN, and FLY_APP, the app's name. The name is a secret
 # so that this public log doesn't show the address. A third, FLY_EXECUTORS, lists the apps of the executor
-# pool, comma-separated (pool.sh says how to set it); they are then deployed on the same image.
+# pool, comma-separated (`grotz pool` says how to set it); they are then deployed on the same image.
 on:
   workflow_dispatch:
     inputs:
@@ -31,9 +31,29 @@ jobs:
         run: tr ',' '\n' <<< "$FLY_EXECUTORS" | sed -n 's/^[[:space:]]*\([^[:space:]]\)/::add-mask::\1/p'
         env:
           FLY_EXECUTORS: ${{ secrets.FLY_EXECUTORS }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: env.HAS_POOL != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The executors need `grotz`, so it is built here, from this commit, with the versions and checksums in
+      # Cargo.lock and the toolchain in rust-toolchain.toml. First, so that a build that fails stops the deploy
+      # before it has changed anything. The code, the toolchain and the dependencies come from the caches that CI's
+      # job `rust` saves on main, and without them from where that job has them.
+      - if: env.HAS_POOL == 'true'
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
+        with:
+          deps-prefix: deps-Linux-X64-rust-
+      - if: env.HAS_POOL == 'true'
+        run: cargo build --locked --profile ci --package grotz
+        timeout-minutes: 5
+        env:
+          CARGO_INCREMENTAL: 0
+      # A list that is wrong stops the deploy here, too.
+      - if: env.HAS_POOL == 'true'
+        run: target/ci/grotz pool deploy-executors --check
+        env:
+          FLY_APP: ${{ secrets.FLY_APP }}
+          FLY_EXECUTORS: ${{ secrets.FLY_EXECUTORS }}
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         with:
           version: 0.5.33
@@ -52,9 +72,11 @@ jobs:
           FLY_APP: ${{ secrets.FLY_APP }}
       # An executor left on the old image stops when the new machine wakes it: run this workflow again.
       - if: env.HAS_POOL == 'true'
-        run: ./pool.sh deploy-executors
+        run: target/ci/grotz pool deploy-executors
         env:
           FLY: flyctl
+          # Empty waits until each executor sleeps.
+          GROTZ_DEPLOY_NOW: ${{ inputs.now && '1' || '' }}
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ secrets.FLY_APP }}
           FLY_EXECUTORS: ${{ secrets.FLY_EXECUTORS }}
