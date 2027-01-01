@@ -257,7 +257,10 @@ until ready; do
   sleep 0.1
 done
 end_buildfarm=TERM
-setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve &
+(
+  if [[ -n $delegate_fd ]]; then exec {delegate_fd}>&-; fi
+  exec setpriv --reuid keycheck --regid keycheck --clear-groups --bounding-set=-all --no-new-privs proxy serve
+) &
 proxy_pid=$!
 watch_threads &
 threads_pid=$!

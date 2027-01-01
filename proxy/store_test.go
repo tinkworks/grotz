@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,6 +178,7 @@ func TestStoreResumes(t *testing.T) {
 func TestStoreMissingMany(t *testing.T) {
 	server, bucket := newBucketServer(t)
 	s := newTestStore(t, bucket)
+	s.headLimit, s.batchLimit = 2*time.Second, 2*time.Second // a busy machine is not a bucket that fails
 	var now, most atomic.Int64
 	server.hook(func(http.ResponseWriter, *http.Request) bool {
 		n := now.Add(1)
@@ -311,19 +314,244 @@ func TestStoreUnreadableIsMissing(t *testing.T) {
 	}
 }
 
-// When too many read at once, one that gives up waiting makes its blob missing, or it would be promised
-// and refused for ever.
-func TestStoreReadsSaturated(t *testing.T) {
+// trickle has a server send every object at a rate, in bytes a second.
+func trickle(server *bucketServer, rate int) {
+	server.hook(func(w http.ResponseWriter, r *http.Request) bool {
+		data := server.get(strings.TrimPrefix(r.URL.Path, "/blobs/"))
+		if r.Method != http.MethodGet || data == nil {
+			return true
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		began := time.Now()
+		for sent := 0; sent < len(data) && r.Context().Err() == nil; {
+			part := data[sent:min(len(data), sent+max(1, rate/100))]
+			_, _ = w.Write(part)
+			_ = http.NewResponseController(w).Flush()
+			sent += len(part)
+			time.Sleep(time.Until(began.Add(time.Duration(sent) * time.Second / time.Duration(rate))))
+		}
+		return false
+	})
+}
+
+// A bucket that sends a little all the time never stands still. Below the least rate its blobs are missing
+// soon all the same, and the breaker opens; above it they are read.
+func TestStoreTrickles(t *testing.T) {
 	server, bucket := newBucketServer(t)
 	s := newTestStore(t, bucket)
-	s.small = make(chan struct{}) // never free
-	data, d := blob(100)
-	server.set(d.key(), data)
-	if _, err := readAll(s, d, 0); err == nil {
-		t.Fatal("read")
+	s.slack = 600 * time.Millisecond
+	// A busy machine is not a bucket that fails.
+	s.headLimit, s.batchLimit, s.idleLimit = 2*time.Second, 2*time.Second, 2*time.Second
+	trickle(server, 16*minRate)
+	for _, size := range []int{wholeBlob, wholeBlob + 1<<20} {
+		data, d := blob(size)
+		server.set(d.key(), data)
+		if got, err := readAll(s, d, 0); err != nil || !bytes.Equal(got, data) {
+			t.Errorf("above the rate, %d bytes: %d, %v", size, len(got), err)
+		}
 	}
-	if !s.missing(context.Background(), []digest{d})[0] {
-		t.Error("still present")
+	if s.count.readErrors.Load() != 0 {
+		t.Errorf("above the rate: %d errors", s.count.readErrors.Load())
+	}
+	trickle(server, minRate/4)
+	reads := 0
+	for ; reads < breakerFailures && !s.breaker.isOpen(); reads++ { // a read can count as two failures
+		data, d := blob(wholeBlob + reads - 1)
+		server.set(d.key(), data)
+		if s.missing(context.Background(), []digest{d})[0] {
+			t.Fatal("missing at first")
+		}
+		began := time.Now()
+		if got, err := readAll(s, d, 0); err == nil {
+			t.Errorf("below the rate, %d bytes: %d, %v", d.size, len(got), err)
+		}
+		if took := time.Since(began); took > 4*time.Second {
+			t.Errorf("below the rate: took %v", took)
+		}
+		if !s.missing(context.Background(), []digest{d})[0] {
+			t.Error("below the rate: still present")
+		}
+	}
+	if n := s.count.readErrors.Load(); n != int64(reads) || !s.breaker.isOpen() {
+		t.Errorf("below the rate: %d errors in %d reads, breaker open: %v", n, reads, s.breaker.isOpen())
+	}
+}
+
+// A fast start is no credit for a trickle after it.
+func TestStoreTricklesLater(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	s.slack = 300 * time.Millisecond
+	data, d := blob(40 << 20)
+	server.hook(func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		_, _ = w.Write(data[:39<<20])
+		for i := 39 << 20; r.Context().Err() == nil; i++ {
+			_, _ = w.Write(data[i : i+1])
+			_ = http.NewResponseController(w).Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+		return false
+	})
+	began := time.Now()
+	if _, err := readAll(s, d, 0); err == nil {
+		t.Error("read")
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+// A caller that leaves says nothing of the bucket, unless it had waited for it for long: the worker gives up
+// on inputs that take a minute, and would be promised the same blob again.
+func TestStoreCallerLeaves(t *testing.T) {
+	for _, size := range []int{1000, wholeBlob + 1} {
+		for _, patience := range []time.Duration{time.Minute, 50 * time.Millisecond} {
+			server, bucket := newBucketServer(t)
+			s := newTestStore(t, bucket)
+			s.patience, s.idleLimit = patience, time.Minute
+			data, d := blob(size)
+			server.set(d.key(), data)
+			server.hook(func(_ http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodGet {
+					<-r.Context().Done()
+				}
+				return true
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			time.AfterFunc(150*time.Millisecond, cancel)
+			r, err := s.open(ctx, d, 0)
+			if err == nil {
+				_, err = io.ReadAll(r)
+				r.Close()
+			}
+			if err == nil {
+				t.Fatal("read")
+			}
+			gaveUp := patience < time.Second
+			if got := s.count.readErrors.Load() == 1; got != gaveUp {
+				t.Errorf("%d bytes, patience %v: counted: %v", size, patience, got)
+			}
+			if got := s.missing(context.Background(), []digest{d})[0]; got != gaveUp {
+				t.Errorf("%d bytes, patience %v: missing: %v", size, patience, got)
+			}
+			if s.breaker.failures[callGet] != 0 {
+				t.Errorf("%d bytes: the breaker counts a caller that left", size)
+			}
+		}
+	}
+}
+
+// Callers that don't take their blobs hold no more memory than there are places, and keep nobody waiting.
+func TestStoreSlowCallers(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	s.holdLimit = 20 * time.Millisecond
+	s.idleLimit = 5 * time.Second // the test's own server is busy
+	s.slack = 10 * time.Second
+	data, d := blob(wholeBlob)
+	server.set(d.key(), data)
+	heap := func() int64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := heap()
+	const callers = 300
+	readers := make([]io.ReadCloser, callers)
+	var wait sync.WaitGroup
+	for i := range readers {
+		wait.Go(func() {
+			r, err := s.open(context.Background(), d, 0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			readers[i] = r
+			_, _ = io.ReadFull(r, make([]byte, 1000))
+		})
+	}
+	wait.Wait()
+	if t.Failed() {
+		t.FailNow()
+	}
+	if held := heap() - before; held > int64(cap(s.large)*wholeBlob+callers*128<<10) {
+		t.Errorf("%d callers hold %d MiB", callers, held>>20)
+	}
+	began := time.Now()
+	if got, err := readAll(s, d, 0); err != nil || !bytes.Equal(got, data) || time.Since(began) > 3*time.Second {
+		t.Errorf("one more: %d bytes, %v, %v", len(got), err, time.Since(began))
+	}
+	for _, r := range readers {
+		r.Close()
+		r.Close()
+	}
+	if len(s.large) != 0 {
+		t.Errorf("%d places are still taken", len(s.large))
+	}
+	if s.bad.has(d) {
+		t.Error("callers that left made it missing")
+	}
+}
+
+// Without a place a blob goes through as it comes, and is checked all the same.
+func TestStoreNoPlace(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	s.small, s.holdLimit = make(chan struct{}), time.Millisecond // never free
+	g, call := startDelegate(t, s)
+	data, d := blob(200_000)
+	server.set(d.key(), data)
+	if got, err := readAll(s, d, 100); err != nil || !bytes.Equal(got, data[100:]) {
+		t.Errorf("%d bytes, %v", len(got), err)
+	}
+	for _, size := range []int{10, 3000, 200_000} {
+		wrong, d := blob(size)
+		wrong[size-1] ^= 1
+		server.set(d.key(), wrong)
+		if status, _ := call(delegateRead, readRequest(d, 0)); status != "5" && status != "10" {
+			t.Errorf("%d corrupt bytes: %s", size, status)
+		}
+		if g.storeErrors.Load() != 0 {
+			t.Errorf("%d corrupt bytes: the delegate takes the store for gone", size)
+		}
+		if !s.missing(context.Background(), []digest{d})[0] {
+			t.Errorf("%d corrupt bytes: present", size)
+		}
+	}
+}
+
+// A question with a wrong size doesn't make a file be copied again, and an object of a wrong size does.
+func TestStoreWrongSize(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	data, d := blob(1000)
+	putFile(t, s, data, hex.EncodeToString(d.hash[:])+"_exec")
+	s.copyOnce(file{hash: d.hash})
+	s.present.drop(d)
+	wrong := digest{d.hash, 999}
+	if !s.missing(context.Background(), []digest{wrong})[0] {
+		t.Error("the wrong size is present")
+	}
+	if _, err := readAll(s, wrong, 0); err == nil {
+		t.Error("the wrong size was read")
+	}
+	if !s.journal.has(d.hash, 0) {
+		t.Error("a wrong question has the file copied again")
+	}
+	server.set(d.key(), data[:999])
+	if !s.missing(context.Background(), []digest{d})[0] || s.journal.has(d.hash, 0) {
+		t.Error("an object of the wrong size stays")
+	}
+	s.copyOnce(file{hash: d.hash})
+	if !bytes.Equal(server.get(d.key()), data) || s.missing(context.Background(), []digest{d})[0] {
+		t.Error("it wasn't replaced")
+	}
+	server.set(d.key(), nil)
+	s.present.drop(d)
+	if !s.missing(context.Background(), []digest{d})[0] || s.journal.has(d.hash, 0) {
+		t.Error("a lost object isn't copied again")
 	}
 }
 

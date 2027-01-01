@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ func startDelegate(t *testing.T, store http.Handler) (*delegate, func(method str
 	}
 	g := newDelegate(socket)
 	g.question, g.read, g.idle, g.pause = 300*time.Millisecond, 300*time.Millisecond, 300*time.Millisecond, 50*time.Millisecond
+	g.notice, g.young = 100*time.Millisecond, 0
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +107,9 @@ func TestDelegate(t *testing.T) {
 	server, bucket := newBucketServer(t)
 	_, call := startDelegate(t, newTestStore(t, bucket))
 	data, d := blob(wholeBlob + 300_000)
+	compressed := func(d digest) []byte {
+		return protoBytes(1, []byte("shard/compressed-blobs/zstd/"+strings.Replace(strings.TrimPrefix(d.key(), "cas/"), "-", "/", 1)))
+	}
 	small, s := blob(7)
 	_, absent := blob(9)
 	server.set(d.key(), data)
@@ -130,7 +135,7 @@ func TestDelegate(t *testing.T) {
 	for name, request := range map[string][]byte{
 		"absent":     readRequest(absent, 0),
 		"past end":   readRequest(s, 100),
-		"compressed": protoBytes(1, []byte("shard/compressed-blobs/zstd/"+strings.Replace(strings.TrimPrefix(s.key(), "cas/"), "-", "/", 1))),
+		"compressed": compressed(s),
 		"blake3":     protoBytes(1, []byte("shard/blobs/blake3/"+strings.Replace(strings.TrimPrefix(s.key(), "cas/"), "-", "/", 1))),
 		"a part":     append(readRequest(s, 0), protoNumber(3, 2)...),
 		"nonsense":   protoBytes(1, []byte("x")),
@@ -138,6 +143,10 @@ func TestDelegate(t *testing.T) {
 		if status, answer := call(delegateRead, request); status != "5" || len(answer) > 0 {
 			t.Errorf("Read, %s: %s, %d bytes", name, status, len(answer))
 		}
+	}
+	// It was refused compressed, so the next question has Bazel upload it. The other one is still there.
+	if status, answer := call(delegateFind, findRequest(d, s)); status != "0" || !bytes.Equal(answer, protoBytes(2, digestMessage(s))) {
+		t.Errorf("FindMissingBlobs after a compressed read: %s, %x", status, answer)
 	}
 	if status, _ := call("google.bytestream.ByteStream/Write", nil); status != "12" {
 		t.Errorf("Write: %s", status)
@@ -212,4 +221,87 @@ func TestDelegateMetrics(t *testing.T) {
 			t.Errorf("no %q in\n%s", c.want, recorder.Body)
 		}
 	}
+}
+
+// A read that the delegate gives up on is counted and makes the blob missing. One whose caller leaves does
+// neither.
+func TestDelegateGivesUp(t *testing.T) {
+	for _, size := range []int{1000, wholeBlob + 1<<20} {
+		for _, leaves := range []bool{false, true} {
+			server, bucket := newBucketServer(t)
+			s := newTestStore(t, bucket)
+			s.idleLimit, s.slack = 10*time.Second, 10*time.Second // it would wait for longer than the delegate
+			data, d := blob(size)
+			server.set(d.key(), data)
+			reading := make(chan struct{}, 1)
+			server.hook(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != http.MethodGet {
+					return true
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(size))
+				_, _ = w.Write(data[:size/2])
+				_ = http.NewResponseController(w).Flush()
+				reading <- struct{}{}
+				<-r.Context().Done()
+				return false
+			})
+			g, call := startDelegate(t, s)
+			if leaves {
+				g.read, g.idle = 10*time.Second, 10*time.Second
+				ctx, cancel := context.WithCancel(context.Background())
+				go func() { <-reading; time.Sleep(50 * time.Millisecond); cancel() }()
+				message := readRequest(d, 0)
+				body := append(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(message))), message...)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					g.readBlob(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body)))
+				}()
+				<-done
+				time.Sleep(100 * time.Millisecond)
+			} else if status, _ := call(delegateRead, readRequest(d, 0)); status != "5" && status != "10" {
+				t.Errorf("%d bytes: %s", size, status)
+			}
+			if got := s.count.readErrors.Load() == 1; got == leaves {
+				t.Errorf("%d bytes, the caller leaves: %v; counted: %v", size, leaves, got)
+			}
+			if missing := s.missing(context.Background(), []digest{d})[0]; missing == leaves {
+				t.Errorf("%d bytes, the caller leaves: %v; missing: %v", size, leaves, missing)
+			}
+		}
+	}
+}
+
+// A read that goes on where the last delegate died ends, and its blob is missing.
+func TestDelegateAfterDeath(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	data, d := blob(100)
+	server.set(d.key(), data)
+	g, call := startDelegate(t, newTestStore(t, bucket))
+	g.young = time.Minute
+	if status, answer := call(delegateRead, readRequest(d, 0)); status != "0" || len(answer) < 100 {
+		t.Errorf("a new read: %s, %d bytes", status, len(answer))
+	}
+	if status, answer := call(delegateRead, readRequest(d, 50)); status != "5" || len(answer) > 0 {
+		t.Errorf("the rest of a read: %s, %d bytes", status, len(answer))
+	}
+	if _, answer := call(delegateFind, findRequest(d)); len(answer) == 0 {
+		t.Error("still present")
+	}
+}
+
+// Calls that come while the store isn't asked don't keep it from being asked again.
+func TestDelegatePauseEnds(t *testing.T) {
+	server, bucket := newBucketServer(t)
+	data, d := blob(100)
+	server.set(d.key(), data)
+	g, call := startDelegate(t, newTestStore(t, bucket))
+	g.down(context.Background(), io.EOF)
+	for range 20 {
+		if _, answer := call(delegateFind, findRequest(d)); len(answer) == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error("still not asked")
 }

@@ -46,8 +46,8 @@ const (
 	workerCache   = "/data/worker/cache" // buildfarm.yml
 	storePidEnv   = "STORE_PID"
 
-	// Blobs up to this size are checked whole before their first byte is given out. Of a larger one only
-	// the end is held back until the check.
+	// Blobs up to this size are checked whole before their first byte is given out, if there is a place to
+	// hold them (hold). Of any other only the end is held back until the check.
 	wholeBlob = 4 << 20
 	// More than a worker's cache takes (maxEntrySizeBytes, 2 GiB), and less than what one PUT may send.
 	maxBlob = 4 << 30
@@ -206,6 +206,9 @@ type store struct {
 	batchMost  time.Duration
 	idleLimit  time.Duration // for a GET or a PUT to move on
 	tries      int           // for a read
+	slack      time.Duration // how far a read may be behind minRate
+	patience   time.Duration // a caller that leaves a read after waiting so long for the bucket gave up on it
+	holdLimit  time.Duration // for a place to hold a blob whole
 	scanDelay  time.Duration // after the start: builds first
 	scanEvery  time.Duration // at least this between two scans
 
@@ -214,7 +217,7 @@ type store struct {
 	present *memory // a HEAD or a PUT has just said that it is there
 	bad     *memory // it couldn't be read, whatever a HEAD says
 	heads   chan struct{}
-	small   chan struct{} // reads of up to smallRead at once
+	small   chan struct{} // a place for each blob of up to smallRead that is held whole
 	large   chan struct{} // and of up to wholeBlob
 
 	queue   chan file // new files
@@ -237,6 +240,9 @@ const (
 	uploaders  = 16
 	queueSize  = 1 << 16
 	uploadRate = 64 << 20 // bytes a second, so that a build keeps the disk and the network
+	// Bytes a second that a read must bring, or any byte now and then would keep it going for hours. The
+	// worker gives up on all inputs of an action after a minute.
+	minRate = 1 << 20
 )
 
 func newStore(bucket *s3Bucket, dir, journalPath string) *store {
@@ -244,6 +250,7 @@ func newStore(bucket *s3Bucket, dir, journalPath string) *store {
 		bucket: bucket, dir: dir,
 		headLimit: 500 * time.Millisecond, batchLimit: 500 * time.Millisecond, batchMost: 3 * time.Second,
 		idleLimit: 4 * time.Second, tries: 3,
+		slack: 10 * time.Second, patience: 30 * time.Second, holdLimit: 250 * time.Millisecond,
 		scanDelay: 30 * time.Second, scanEvery: 5 * time.Minute,
 		journal: openJournal(journalPath, bucket.Endpoint+"/"+bucket.Bucket),
 		// Short, so that an object that is deleted is not called present for long.
@@ -380,7 +387,7 @@ func (s *store) head(ctx context.Context, d digest) (found, known bool) {
 	case errors.Is(err, errNoObject):
 		s.breaker.ok(callHead)
 		s.count.headTime.observe(took)
-		s.journal.forget(d.hash) // if it was there, its file is copied again
+		s.forgetCopy(d)
 		return false, true
 	case ctx.Err() != nil && took < s.headLimit*9/10:
 		return false, false // the whole question ran out of time, or the caller left: says nothing of R2
@@ -391,6 +398,7 @@ func (s *store) head(ctx context.Context, d digest) (found, known bool) {
 	s.breaker.ok(callHead)
 	s.count.headTime.observe(took)
 	if object.Size >= 0 && object.Size != d.size {
+		s.journal.forget(d.hash) // so that its file replaces it
 		return false, true
 	}
 	// Not for long enough to be read.
@@ -402,10 +410,27 @@ func (s *store) head(ctx context.Context, d digest) (found, known bool) {
 	return true, true
 }
 
+// forgetCopy is for a blob that the bucket doesn't have: if it was copied once, its file is copied again.
+// The journal knows no sizes. If the file has another size, it's the question that was wrong.
+func (s *store) forgetCopy(d digest) {
+	if !s.journal.has(d.hash, 0) {
+		return
+	}
+	for _, exec := range []bool{false, true} {
+		info, err := os.Lstat(filepath.Join(s.dir, file{d.hash, exec}.name()))
+		if err == nil && info.Size() != d.size {
+			return
+		}
+	}
+	s.journal.forget(d.hash)
+}
+
 var errCorrupt = errors.New("the bytes don't have the hash they are stored under")
+var errSlow = errors.New("the bucket sends too slowly")
+var errLeft = errors.New("the caller left")
 
 // open returns a blob from an offset on. The reader never gives out the last byte of a blob whose hash is
-// wrong; up to wholeBlob it doesn't even give out the first. An error is a miss.
+// wrong; of one that is held whole, not even the first. An error is a miss.
 func (s *store) open(ctx context.Context, d digest, offset int64) (io.ReadCloser, error) {
 	if d.size <= 0 || d.size > maxBlob || offset < 0 || offset > d.size || s.bad.has(d) {
 		s.count.misses.Add(1)
@@ -413,45 +438,67 @@ func (s *store) open(ctx context.Context, d digest, offset int64) (io.ReadCloser
 	}
 	if s.breaker.isOpen() {
 		// Remembered like any failed read: the breaker can close before the build asks again.
-		return nil, s.unreadable(ctx, d, errors.New("the bucket isn't asked now"))
+		return nil, s.unreadable(ctx, d, errors.New("the bucket isn't asked now"), 0)
 	}
-	gate := s.large
-	if d.size <= smallRead {
-		gate = s.small
-	}
-	if d.size <= wholeBlob {
-		// Until it is read whole, and not until the caller has taken it: the memory is the caller's then.
-		limited, cancel := context.WithTimeout(ctx, time.Duration(s.tries)*s.idleLimit)
-		defer cancel()
-		select {
-		case gate <- struct{}{}:
-		case <-limited.Done():
-			return nil, s.unreadable(limited, d, limited.Err())
+	if free := s.hold(ctx, d); free != nil {
+		whole, err := s.openWhole(ctx, d)
+		if err != nil {
+			free()
+			return nil, err
 		}
-		defer func() { <-gate }()
-		ctx = limited
+		return &heldBlob{bytes.NewReader(whole[offset:]), free}, nil
 	}
-	source := &resumed{s: s, ctx: ctx, d: d}
-	if err := source.connect(); err != nil {
-		source.Close()
-		return nil, s.unreadable(ctx, d, err)
+	source := s.source(ctx, d)
+	r := &blobReader{s: s, d: d, source: source, checked: source.verified()}
+	if _, err := io.CopyN(io.Discard, r, offset); err != nil {
+		r.Close()
+		return nil, err // r has counted it
 	}
-	checked := &verified{src: source, hash: sha256.New(), want: d.hash, left: d.size}
+	return r, nil
+}
+
+// hold takes a place in memory for a blob, until free is called. Without one, because the blob is too large
+// or slow callers have all places, the blob goes through as it comes, so no caller waits for another.
+func (s *store) hold(ctx context.Context, d digest) (free func()) {
 	if d.size > wholeBlob {
-		r := &blobReader{s: s, ctx: ctx, d: d, source: source, checked: checked}
-		if _, err := io.CopyN(io.Discard, r, offset); err != nil {
-			r.Close()
-			return nil, err // r has counted it
-		}
-		return r, nil
+		return nil
 	}
+	places := s.large
+	if d.size <= smallRead {
+		places = s.small
+	}
+	limit := time.NewTimer(s.holdLimit)
+	defer limit.Stop()
+	select {
+	case places <- struct{}{}:
+		return sync.OnceFunc(func() { <-places })
+	case <-limit.C:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// heldBlob keeps its place until the caller has taken it.
+type heldBlob struct {
+	io.Reader
+	free func()
+}
+
+func (h *heldBlob) Close() error {
+	h.Reader = nil
+	h.free()
+	return nil
+}
+
+func (s *store) openWhole(ctx context.Context, d digest) ([]byte, error) {
+	source := s.source(ctx, d)
 	defer source.Close()
 	whole := make([]byte, d.size)
-	if _, err := io.ReadFull(checked, whole); err != nil {
-		return nil, s.unreadable(ctx, d, err)
+	if _, err := io.ReadFull(source.verified(), whole); err != nil {
+		return nil, s.unreadable(ctx, d, err, source.waited)
 	}
 	s.readWhole(d, source.modified)
-	return io.NopCloser(bytes.NewReader(whole[offset:])), nil
+	return whole, nil
 }
 
 // readWhole is for a blob that arrived and has the right hash. The worker will store it, and it needn't
@@ -463,8 +510,10 @@ func (s *store) readWhole(d digest, modified time.Time) {
 	s.count.readBytes.Add(d.size)
 }
 
-// unreadable counts a failed read, and keeps the blob from being called present for a while.
-func (s *store) unreadable(ctx context.Context, d digest, err error) error {
+// unreadable counts a failed read, and keeps the blob from being called present for a while. waited is how
+// long the bucket took. A caller that leaves says nothing of the bucket, unless it had waited for long: then
+// the next one would fare the same.
+func (s *store) unreadable(ctx context.Context, d digest, err error, waited time.Duration) error {
 	switch {
 	case errors.Is(err, errCorrupt):
 		s.count.corrupt.Add(1)
@@ -473,23 +522,29 @@ func (s *store) unreadable(ctx context.Context, d digest, err error) error {
 		log.Printf("store: %s is corrupt in the bucket; it is missing until it is copied again", d.key())
 	case errors.Is(err, errNoObject):
 		s.count.misses.Add(1)
-	case errors.Is(ctx.Err(), context.Canceled):
-		return err // the caller left
+	case (errors.Is(err, errLeft) || errors.Is(ctx.Err(), context.Canceled)) && waited < s.patience:
+		return err
 	default:
 		s.count.readErrors.Add(1)
 	}
-	s.bad.add(d)
-	s.present.drop(d)
-	if errors.Is(err, errCorrupt) || errors.Is(err, errNoObject) {
+	s.avoid(d)
+	if errors.Is(err, errCorrupt) {
 		s.journal.forget(d.hash)
+	} else if errors.Is(err, errNoObject) {
+		s.forgetCopy(d)
 	}
 	return err
 }
 
-// blobReader is a large blob on its way.
+// avoid makes a blob missing for a while, so that the next question about it has Bazel upload it.
+func (s *store) avoid(d digest) {
+	s.bad.add(d)
+	s.present.drop(d)
+}
+
+// blobReader is a blob on its way, of which no more than a part is in memory.
 type blobReader struct {
 	s       *store
-	ctx     context.Context
 	d       digest
 	source  *resumed
 	checked *verified
@@ -500,7 +555,7 @@ func (r *blobReader) Read(p []byte) (int, error) {
 	n, err := r.checked.Read(p)
 	if !r.done && err != nil && err != io.EOF {
 		r.done = true
-		_ = r.s.unreadable(r.ctx, r.d, err)
+		_ = r.s.unreadable(r.source.ctx, r.d, err, r.source.waited)
 	} else if !r.done && err == nil && r.checked.left == 0 {
 		r.done = true
 		r.s.readWhole(r.d, r.source.modified)
@@ -508,7 +563,13 @@ func (r *blobReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (r *blobReader) Close() error { return r.source.Close() }
+func (r *blobReader) Close() error {
+	if !r.done {
+		r.done = true
+		_ = r.s.unreadable(r.source.ctx, r.d, errLeft, r.source.waited)
+	}
+	return r.source.Close()
+}
 
 // verified passes bytes on and hashes them. The read that brings the last of them fails if the hash is
 // wrong, and gives out nothing.
@@ -544,7 +605,8 @@ func (v *verified) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// resumed reads an object, and goes on from where it was when a connection ends or stands still.
+// resumed reads an object, and goes on from where it was when a connection ends or stands still. It ends
+// when the bucket is too slow.
 type resumed struct {
 	s    *store
 	ctx  context.Context
@@ -556,6 +618,26 @@ type resumed struct {
 	// When the object was stored.
 	modified time.Time
 	idle     *time.Timer
+	// Time spent waiting for the bucket, and not for the caller: all of it, and how much may still go by.
+	// Each byte adds to the second at minRate, up to slack, so a fast start pays for no standstill.
+	waited, spare time.Duration
+}
+
+func (s *store) source(ctx context.Context, d digest) *resumed {
+	return &resumed{s: s, ctx: ctx, d: d, spare: s.slack}
+}
+
+func (r *resumed) verified() *verified {
+	return &verified{src: r, hash: sha256.New(), want: r.d.hash, left: r.d.size}
+}
+
+// limit is for one wait for the bucket, and took notes what came of it.
+func (r *resumed) limit() time.Duration { return min(r.s.idleLimit, r.spare) }
+
+func (r *resumed) took(since time.Time, n int) {
+	took := time.Since(since)
+	r.waited += took
+	r.spare = min(r.s.slack, r.spare-took+time.Duration(n)*time.Second/minRate)
 }
 
 func (r *resumed) connect() error {
@@ -563,23 +645,26 @@ func (r *resumed) connect() error {
 		r.used++
 		began := time.Now()
 		ctx, cancel := context.WithCancel(r.ctx)
-		idle := time.AfterFunc(r.s.idleLimit, cancel)
+		idle := time.AfterFunc(r.limit(), cancel)
 		body, object, err := r.s.bucket.Get(ctx, r.d.key(), r.at)
+		idle.Stop()
+		r.took(began, 0)
 		if err == nil && object.Size >= 0 && object.Size != r.d.size-r.at {
 			body.Close()
 			err = errCorrupt
 		}
 		if err == nil {
-			idle.Stop()
 			r.s.count.getTime.observe(time.Since(began))
 			r.body, r.stop, r.idle, r.modified = body, cancel, idle, object.Modified
 			return nil
 		}
-		idle.Stop()
 		cancel()
 		if errors.Is(err, errCorrupt) || errors.Is(err, errNoObject) {
 			r.s.breaker.ok(callGet)
 			return err
+		}
+		if r.spare <= 0 {
+			err = errSlow
 		}
 		if !r.again(err) {
 			return err
@@ -593,7 +678,7 @@ func (r *resumed) again(err error) bool {
 		return false
 	}
 	r.s.breaker.fail(callGet, err)
-	return r.ctx.Err() == nil && r.used < r.s.tries && !r.s.breaker.isOpen()
+	return r.ctx.Err() == nil && r.spare > 0 && r.used < r.s.tries && !r.s.breaker.isOpen()
 }
 
 func (r *resumed) Read(p []byte) (int, error) {
@@ -603,16 +688,24 @@ func (r *resumed) Read(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		// Only while it waits for the bucket: the caller may take its time.
-		r.idle.Reset(r.s.idleLimit)
-		n, err := r.body.Read(p)
-		r.idle.Stop()
-		r.at += int64(n)
-		if n > 0 || err == nil {
-			return n, nil // an error comes again with the next read
-		}
-		if r.at == r.d.size {
-			return 0, io.EOF
+		err := errSlow
+		if r.spare > 0 {
+			began := time.Now()
+			r.idle.Reset(r.limit())
+			var n int
+			n, err = r.body.Read(p)
+			r.idle.Stop()
+			r.took(began, n)
+			r.at += int64(n)
+			if n > 0 || err == nil {
+				return n, nil // an error comes again with the next read
+			}
+			if r.at == r.d.size {
+				return 0, io.EOF
+			}
+			if r.spare <= 0 {
+				err = errSlow
+			}
 		}
 		r.Close()
 		if !r.again(err) {
@@ -634,6 +727,8 @@ func (r *resumed) Close() error {
 //
 //	POST /missing             32 bytes of hash and 8 of size for each blob; a byte for each, 1: missing
 //	GET /blob/HASH/SIZE?N     the blob from byte N on, or 404
+//	POST /avoid               a blob, as above, that the delegate couldn't give out: it is missing for a while
+//	POST /avoid?late          the same, because the store took too long
 //	GET /metrics              counters, in Prometheus's text format
 func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
@@ -643,12 +738,7 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		digests := make([]digest, len(body)/digestSize)
-		for i := range digests {
-			record := body[i*digestSize:]
-			copy(digests[i].hash[:], record)
-			digests[i].size = int64(binary.BigEndian.Uint64(record[sha256.Size:]))
-		}
+		digests := parseDigests(body)
 		answer := make([]byte, len(digests))
 		for i, missing := range s.missing(r.Context(), digests) {
 			if missing {
@@ -656,6 +746,17 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_, _ = w.Write(answer)
+	case r.Method == http.MethodPost && r.URL.Path == "/avoid":
+		body, err := io.ReadAll(io.LimitReader(r.Body, digestSize+1))
+		if err != nil || len(body) != digestSize {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.avoid(parseDigests(body)[0])
+		if r.URL.RawQuery == "late" {
+			s.count.readErrors.Add(1) // the call itself ended as if the caller had left
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/blob/"):
 		name, length, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/blob/"), "/")
 		hash, ok := parseHash(name)
@@ -671,9 +772,24 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer blob.Close()
+		// What fails at once is a 404, and after that the headers are out: a call that ends without them
+		// looks like a store that is gone.
+		buffer := make([]byte, min(size, 64<<10))
+		n, err := blob.Read(buffer)
+		if err != nil && err != io.EOF {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		w.Header().Set("Content-Length", strconv.FormatInt(size-offset, 10))
 		w.Header().Set("Content-Type", "application/octet-stream")
-		if _, err := io.CopyBuffer(struct{ io.Writer }{w}, blob, make([]byte, 128<<10)); err != nil {
+		_, err = w.Write(buffer[:n])
+		if err == nil && int64(n) < size-offset {
+			err = http.NewResponseController(w).Flush()
+		}
+		if err == nil {
+			_, err = io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{blob}, buffer)
+		}
+		if err != nil {
 			panic(http.ErrAbortHandler) // so that the delegate sees that it is cut short
 		}
 	case r.Method == http.MethodGet && r.URL.Path == "/metrics":
@@ -685,6 +801,16 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 const digestSize = sha256.Size + 8
+
+func parseDigests(body []byte) []digest {
+	digests := make([]digest, len(body)/digestSize)
+	for i := range digests {
+		record := body[i*digestSize:]
+		copy(digests[i].hash[:], record)
+		digests[i].size = int64(binary.BigEndian.Uint64(record[sha256.Size:]))
+	}
+	return digests
+}
 
 // --- Copying
 

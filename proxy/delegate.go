@@ -103,6 +103,11 @@ type delegate struct {
 	store *http.Client
 	// How long to wait for an answer, longer than the store's own limits; only a store that hangs takes it.
 	question, read, idle time.Duration
+	// For telling the store about a blob.
+	notice time.Duration
+	// For so long after its start, a read from an offset on is taken for one that the last delegate died in.
+	started time.Time
+	young   time.Duration
 	// After that, don't ask again for a while.
 	pause     time.Duration
 	downUntil atomic.Int64
@@ -122,6 +127,9 @@ func newDelegate(socket string) *delegate {
 		question: 5 * time.Second,
 		read:     20 * time.Second,
 		idle:     20 * time.Second,
+		notice:   time.Second,
+		started:  time.Now(),
+		young:    10 * time.Second,
 		pause:    5 * time.Second,
 	}
 }
@@ -140,10 +148,12 @@ func (g *delegate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var errPaused = errors.New("the store didn't answer a moment ago")
+
 // ask sends a request to the store. The error is for the store itself: no answer, or not in time.
 func (g *delegate) ask(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
 	if time.Now().UnixNano() < g.downUntil.Load() {
-		return nil, errors.New("the store didn't answer a moment ago")
+		return nil, errPaused
 	}
 	request, err := http.NewRequestWithContext(ctx, method, "http://store"+path, bytes.NewReader(body))
 	if err != nil {
@@ -152,9 +162,10 @@ func (g *delegate) ask(ctx context.Context, method, path string, body []byte) (*
 	return g.store.Do(request)
 }
 
-// down notes that the store failed, unless it was the caller that left.
+// down notes that the store failed, unless it was the caller that left, or the store wasn't asked: that
+// must not make the pause longer.
 func (g *delegate) down(caller context.Context, err error) {
-	if caller.Err() != nil {
+	if caller.Err() != nil || errors.Is(err, errPaused) {
 		return
 	}
 	g.storeErrors.Add(1)
@@ -244,25 +255,45 @@ func (g *delegate) readBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// ReadRequest: resource_name is 1, read_offset 2, read_limit 3.
-	name, size, ok := parseResource(string(lengthField(message, 1)))
+	name, size, compressed, ok := parseResource(string(lengthField(message, 1)))
 	offset, _ := varintField(message, 2)
 	limit, _ := varintField(message, 3)
-	// A part without the end can't be checked, and Buildfarm asks for none. Nor is there anything
-	// compressed: the standard library has no zstd.
-	if !ok || offset > uint64(size) || limit != 0 && limit < uint64(size)-offset {
+	// A part without the end can't be checked, and Buildfarm asks for none. It does ask for compressed
+	// blobs, for a Bazel with --remote_cache_compression, but can't take one: it counts the compressed bytes
+	// as if they were the blob's (ReadThroughInputStream). So that Bazel isn't told again that the blob is
+	// there, and uploads it, it is missing from now on.
+	if ok && compressed {
+		g.avoid(r.Context(), name, size, "")
+	}
+	if !ok || compressed || offset > uint64(size) || limit != 0 && limit < uint64(size)-offset {
 		g.unsupported.Add(1)
 		refuse(w, r, "5", "not stored in this form", http.StatusNotFound)
+		return
+	}
+	// The worker tries a read that broke off five times more, at once, and then the build fails. A blob that is
+	// missing it can do without: if delegates die one after the other, no build has to wait for the last one.
+	if offset > 0 && time.Since(g.started) < g.young {
+		g.avoid(r.Context(), name, size, "")
+		refuse(w, r, "5", "the delegate ended while it sent this", http.StatusNotFound)
 		return
 	}
 	// The timer ends the call to the store when it neither answers nor sends, and not while
 	// Buildfarm takes its time.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	timer := time.AfterFunc(g.read, cancel)
+	var late atomic.Bool
+	// The store reads what is before the offset too, for the hash.
+	timer := time.AfterFunc(g.read+time.Duration(offset/minRate)*time.Second, func() {
+		late.Store(true)
+		cancel()
+	})
 	defer timer.Stop()
 	response, err := g.ask(ctx, http.MethodGet, fmt.Sprintf("/blob/%s/%d?%d", name, size, offset), nil)
 	timer.Stop()
 	if err != nil {
+		if late.Load() {
+			g.avoid(r.Context(), name, size, "late")
+		}
 		g.down(r.Context(), err)
 		refuse(w, r, "5", "the store doesn't answer", http.StatusNotFound)
 		return
@@ -282,6 +313,9 @@ func (g *delegate) readBlob(w http.ResponseWriter, r *http.Request) {
 		timer.Stop()
 		if err != nil {
 			g.cut.Add(1)
+			if late.Load() {
+				g.avoid(r.Context(), name, size, "late")
+			}
 			w.Header().Set(http.TrailerPrefix+"Grpc-Status", "10")
 			w.Header().Set(http.TrailerPrefix+"Grpc-Message", "the store stopped sending")
 			return
@@ -302,17 +336,32 @@ func (g *delegate) readBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
 }
 
-// parseResource reads INSTANCE/blobs/HASH/SIZE. Other hash functions have their name before the hash,
-// and compressed blobs are under compressed-blobs/zstd.
-func parseResource(resource string) (hash string, size int64, ok bool) {
-	parts := strings.Split(resource, "/")
-	if len(parts) < 3 || parts[len(parts)-3] != "blobs" {
-		return "", 0, false
+// avoid tells the store that a blob couldn't be given out, before Buildfarm hears of it. To the store, a
+// call that is late looks the same as a caller that left.
+func (g *delegate) avoid(caller context.Context, name string, size int64, why string) {
+	hash, _ := parseHash(name)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(caller), g.notice)
+	defer cancel()
+	response, err := g.ask(ctx, http.MethodPost, "/avoid?"+why, binary.BigEndian.AppendUint64(hash[:], uint64(size)))
+	if err != nil {
+		g.down(context.Background(), err)
+		return
 	}
+	response.Body.Close()
+}
+
+// parseResource reads INSTANCE/blobs/HASH/SIZE and INSTANCE/compressed-blobs/zstd/HASH/SIZE. Other hash
+// functions have their name before the hash.
+func parseResource(resource string) (hash string, size int64, compressed, ok bool) {
+	parts := strings.Split(resource, "/")
+	if len(parts) < 3 {
+		return "", 0, false, false
+	}
+	compressed = len(parts) > 3 && parts[len(parts)-4] == "compressed-blobs" && parts[len(parts)-3] == "zstd"
 	hash = parts[len(parts)-2]
 	size, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
 	_, isHash := parseHash(hash)
-	return hash, size, isHash && err == nil && size > 0
+	return hash, size, compressed, (compressed || parts[len(parts)-3] == "blobs") && isHash && err == nil && size > 0
 }
 
 // readMessage reads the one message of a request.

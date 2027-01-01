@@ -289,8 +289,10 @@ file that the rule deletes before it is read; Bazel then has to upload it again.
 **R2 can cost hits, not builds.** A file counts as present only if R2 said so in the last 30 s. A question has
 half a second, and a millisecond more for each file in it, up to 3 s; what isn't answered by then is missing,
 and Bazel uploads it. After 5 failures in a row R2 isn't asked at all until it answers again. Every file from
-R2 is hashed before its last byte is given out. A wrong one is logged and counted, and is missing until the
-next copy replaces it. It isn't deleted, because a slow reader could then delete the good copy.
+R2 is hashed before its last byte is given out. A read that stands still for 4 s is tried twice more, and one
+that is 10 s behind 1 MB a second is given up; the file is then missing for a minute, so Bazel uploads it. A
+wrong one is logged and counted, and is missing until the next copy replaces it. It isn't deleted, because a
+slow reader could then delete the good copy.
 
 **What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
 in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.
@@ -302,13 +304,16 @@ the 10 minutes after the last call, and at a stop 12 s for what still waits.
 each month, about $0.02 for a GB each month, and nothing for reading out; Fly takes $0.02 for each GB sent there.
 For a file below about 200 KB the PUT costs more than a month of storage. A million files of 2 KB cost
 $4.50 once, and then 4 cents a month. Small files are copied all the same: an action with one input or output
-missing gains nothing from the others. `grotz_store_upload_size_bytes` counts them by size.
+missing gains nothing from the others. With `R2_EXPIRE_DAYS`, a file that stays in the cache is copied again
+every half of that time, and each copy costs a PUT and its bytes: with 30 days, a million files that stay cost
+$9 a month. `grotz_store_upload_size_bytes` counts them by size.
 
 The counters are at `/metrics/store`, with the key as for the others below: reads (`hit`, `miss`, `error`,
 `corrupt`), uploads, drops, the queue, bytes, how long calls take, and `grotz_store_breaker_open`, 1 while R2
 isn't asked.
 
-Don't use Bazel's `--remote_cache_compression` with it: a file that is only in R2 can't be read compressed.
+Don't use Bazel's `--remote_cache_compression` with it: Buildfarm can't read a file compressed that is only in
+R2. The read fails, and for the next minute the file is missing, so that Bazel uploads it or makes it again.
 
 ## Turn it off
 

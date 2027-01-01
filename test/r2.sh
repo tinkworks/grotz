@@ -5,20 +5,22 @@
 #
 #   test/r2.sh IMAGE [amd64|arm64]
 #
-# The bucket is a Versity S3 Gateway (Apache-2.0) over a directory, which checks signatures and hashes.
+# The bucket is a Versity S3 Gateway (Apache-2.0) over a directory, which checks signatures and hashes. grotz
+# gets to it through a forwarder that can send as slowly as it is told.
 set -euo pipefail
 
 image=$1
 arch=${2:-amd64}
 name=grotz-r2
 bucket=grotz-r2-bucket # the container, its network and its volume
+wire=grotz-r2-wire
 gateway=versity/versitygw:v1.0.20@sha256:c2f9b9289d237b85736214dfbef376b7d092b8540e1456d547aaa35dd03ad0b3
 cd "$(dirname "$0")/project"
 GROTZ_KEY=$(openssl rand -hex 32)
 R2_ACCESS_KEY_ID=test$(openssl rand -hex 8)
 R2_SECRET_ACCESS_KEY=$(openssl rand -hex 32)
 export GROTZ_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
-export R2_ENDPOINT=http://$bucket:7070 R2_BUCKET=blobs
+export R2_ENDPOINT=http://$wire:7070 R2_BUCKET=blobs
 tmp=$(mktemp -d)
 log=$tmp/log
 printf 'common --remote_header=x-grotz-key=%s\n' "$GROTZ_KEY" > "$tmp/rc"
@@ -30,7 +32,7 @@ cleanup() {
   bazel --output_base="$tmp/gates" shutdown > /dev/null 2>&1 || true
   chmod -R u+w "$tmp" 2> /dev/null || true
   remove_grotz
-  docker rm --force "$bucket" > /dev/null 2>&1 || true
+  docker rm --force "$bucket" "$wire" > /dev/null 2>&1 || true
   docker volume rm --force "$bucket" > /dev/null 2>&1 || true
   docker network rm "$bucket" > /dev/null 2>&1 || true
   rm -rf "$tmp" r2
@@ -83,6 +85,10 @@ files() {
     echo "genrule(name = \"use$n\", srcs = [\"in$n\"], outs = [\"out$n\"], cmd = \"sleep 2 && cat \$< \$< > \$@\", tags = [\"manual\"])"
   done > r2/BUILD.bazel
 }
+# rate N: what comes from the bucket takes its time, N bytes a second for each connection; 0: all at once.
+rate() { docker exec "$wire" sh -c "echo $1 > /tmp/new && mv /tmp/new /tmp/rate"; }
+# sent: how many bytes came from the bucket.
+sent() { docker exec "$wire" cat /tmp/sent; }
 sha() { openssl dgst -sha256 -r "$1" | cut -c1-64; }
 
 start --env R2_BUCKET # one setting isn't all
@@ -96,6 +102,39 @@ in_bucket 'mkdir -p /bucket/blobs'
 ROOT_ACCESS_KEY=$R2_ACCESS_KEY_ID ROOT_SECRET_KEY=$R2_SECRET_ACCESS_KEY docker run --detach --name "$bucket" \
   --network "$bucket" --volume "$bucket:/bucket" --env ROOT_ACCESS_KEY --env ROOT_SECRET_KEY \
   "$gateway" --region auto --quiet --keep-alive posix /bucket > /dev/null
+
+docker run --detach --name "$wire" --network "$bucket" --env TO="$bucket" --entrypoint python3 "$image" -c '
+import os, socket, threading, time
+lock, sent = threading.Lock(), 0
+def write(name, n):
+    with open(name + ".new", "w") as f: f.write(str(n))
+    os.rename(name + ".new", name)
+def pump(a, b, down):
+    global sent
+    try:
+        while True:
+            rate = int(open("/tmp/rate").read()) if down else 0
+            data = a.recv(min(65536, rate // 10) if rate else 65536)
+            if not data: break
+            if rate: time.sleep(len(data) / rate)
+            b.sendall(data)
+            if down:
+                with lock:
+                    sent += len(data)
+                    write("/tmp/sent", sent)
+    except OSError: pass
+    for s in a, b:
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def serve(a):
+    try: b = socket.create_connection((os.environ["TO"], 7070))
+    except OSError: return a.close()
+    threading.Thread(target=pump, args=(a, b, False), daemon=True).start()
+    pump(b, a, True)
+write("/tmp/rate", 0); write("/tmp/sent", 0)
+listener = socket.create_server(("", 7070), backlog=1024)
+while True: threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+' > /dev/null
 
 start "${with_bucket[@]}"
 # Only `proxy store` has the key, and only the delegate gets to its socket. `env -i`, because what docker
@@ -140,28 +179,59 @@ for n in 1 2; do
 done
 echo "ok: the next build reads from it, and a lost and a changed blob are uploaded again"
 
-# during WHAT FUNCTION: a build of new files, and FUNCTION while it runs.
+# during WHAT FUNCTION: a build of new files, one of them, of 40 MB, only in the bucket, and FUNCTION while
+# the store reads that one at 2 MB a second.
 during() {
-  files 1 2 3 4 5 6 7 8
-  local start=$SECONDS building status=0
-  remote build --jobs=2 //r2:use{1,2,3,4,5,6,7,8} &
+  files 1 2 3 4 5 6 7 8 40
+  local start=$SECONDS building status=0 before read='' sum
+  sum=$(sha r2/in40)
+  docker run --rm --interactive --volume "$bucket:/bucket" --entrypoint sh "$image" \
+    -c "cat > /bucket/blobs/cas/$sum-40000000" < r2/in40
+  rate 2000000
+  start=$SECONDS
+  before=$(sent)
+  remote build --jobs=4 //r2:use{40,1,2,3,4,5,6,7,8} &
   building=$!
-  for _ in {1..60}; do
-    if docker exec "$name" pgrep -f '^sleep 2' > /dev/null; then break; fi
+  for _ in {1..100}; do
+    if [[ $(($(sent) - before)) -gt 4000000 ]]; then
+      read=yes
+      break
+    fi
     sleep 0.2
   done
+  [[ -n $read ]] || fail "$1: nothing was read from the bucket"
+  [[ -z $(docker exec "$name" find /data/worker/cache -name "$sum" -size 40000000c) ]] ||
+    fail "$1: the file had arrived before"
   "$2"
   wait $building || status=$?
   [[ $status == 0 ]] || fail "$1: the build failed"
-  [[ $((SECONDS - start)) -lt 60 ]] || fail "$1: the build took $((SECONDS - start)) s"
+  [[ $((SECONDS - start)) -lt 90 ]] || fail "$1: the build took $((SECONDS - start)) s"
   [[ $(logged 'Removed worker') == 0 ]] || fail "$1: the server dropped the worker"
   echo "ok: $1, $((SECONDS - start)) s"
 }
+reads() { metric "grotz_store_reads_total{result=\"$1\"}"; }
+hits=$(reads hit) errors=$(reads error)
+during "the bucket is slow, but not too slow" true
+[[ $(reads hit) -gt $hits && $(reads error) == "$errors" ]] || fail "a slow read didn't come to its end"
+
 pause() { docker pause "$bucket" > /dev/null; }
 during "the bucket hangs" pause
+for _ in {1..120}; do # the copies of what was built hang too, 16 s each time
+  if [[ $(metric grotz_store_breaker_opens_total) -gt 0 ]]; then break; fi
+  sleep 0.5
+done
 [[ $(metric grotz_store_breaker_opens_total) -gt 0 ]] || fail "the breaker never opened"
+[[ $(reads error) -gt $errors ]] || fail "the read that hung wasn't counted"
 docker unpause "$bucket" > /dev/null
+rate 0
 copied "after the bucket hung"
+
+errors=$(reads error)
+trickle() { rate 5000; }
+during "the bucket trickles" trickle
+[[ $(reads error) -gt $errors ]] || fail "the read that trickled wasn't counted"
+rate 0
+copied "after the bucket trickled"
 
 kill_delegate() {
   for _ in {1..10}; do
@@ -173,6 +243,7 @@ during "the delegate dies again and again" kill_delegate
 kill_store() { docker exec "$name" pkill -KILL -U store; }
 during "the store dies" kill_store
 [[ $(metric grotz_store_up) == 0 ]] || fail "the store is still there"
+rate 0
 
 docker restart -t 120 "$name" > /dev/null
 for _ in {1..240}; do
