@@ -135,6 +135,9 @@ func newDelegate(socket string) *delegate {
 }
 
 func (g *delegate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.passSaved(w, r) {
+		return
+	}
 	switch r.URL.Path {
 	case "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs":
 		g.findMissing(w, r)

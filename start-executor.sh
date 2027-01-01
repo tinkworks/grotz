@@ -105,7 +105,8 @@ done
 # In the machine's own network namespace, unlike the main role: the worker must reach the main
 # machine. Each action still runs in the sandbox's own namespaces (no network), so this does not
 # give an action the network.
-java=(java -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError -Xmx24g)
+# Both of Java's compilers, for SHA-256 (start.sh).
+java=(java -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -Xmx24g)
 # No --bounding-set=-all or --no-new-privs, as in start.sh: the worker starts the sandbox, which is
 # setuid root and needs its capabilities to set up each action.
 env -i PATH="$PATH" LANG=C.UTF-8 setpriv --reuid buildfarm --regid buildfarm --clear-groups \

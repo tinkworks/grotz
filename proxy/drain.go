@@ -687,55 +687,19 @@ func (s *store) notCopied() ([]digest, error) {
 	}
 }
 
-// filesOf lists what an ActionResult names: output_files (2) with their digest (2), output_directories (3) with their
-// tree_digest (3) and what the tree names, stdout_digest (6) and stderr_digest (8).
+// filesOf lists the files that an ActionResult names. A Tree that is nowhere has none: the result is of no use on any
+// machine.
 func (s *store) filesOf(ctx context.Context, result []byte) ([]digest, error) {
-	var found []digest
-	add := func(message []byte) (digest, bool) {
-		hash, ok := parseHash(string(lengthField(message, 1)))
-		size, _ := varintField(message, 2)
-		// Of another hash function: nothing of it is ever copied.
-		if !ok || size == 0 || size > maxBlob {
-			return digest{}, false
+	return namedFiles(result, func(d digest) ([]digest, error) {
+		tree, err := s.readTree(ctx, d)
+		if errors.Is(err, errNoObject) {
+			return nil, nil
 		}
-		d := digest{hash, int64(size)}
-		found = append(found, d)
-		return d, true
-	}
-	err := eachField(result, func(field uint64, value []byte) error {
-		switch field {
-		case 2:
-			add(lengthField(value, 2))
-		case 3:
-			d, ok := add(lengthField(value, 3))
-			if !ok {
-				return nil
-			}
-			tree, err := s.readTree(ctx, d)
-			if errors.Is(err, errNoObject) {
-				return nil // it is nowhere, and so the result is of no use on any machine
-			}
-			if err != nil {
-				return err
-			}
-			// Tree: root (1) and children (2), each a Directory with files (1), each with a digest (2).
-			return eachField(tree, func(field uint64, directory []byte) error {
-				if field != 1 && field != 2 {
-					return nil
-				}
-				return eachField(directory, func(field uint64, node []byte) error {
-					if field == 1 {
-						add(lengthField(node, 2))
-					}
-					return nil
-				})
-			})
-		case 6, 8:
-			add(value)
+		if err != nil {
+			return nil, err
 		}
-		return nil
+		return treeFiles(tree)
 	})
-	return found, err
 }
 
 func (s *store) readTree(ctx context.Context, d digest) ([]byte, error) {

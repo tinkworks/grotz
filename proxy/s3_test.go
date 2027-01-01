@@ -62,10 +62,18 @@ func dialTest(t *testing.T, server *httptest.Server, transport *http.Transport) 
 
 func (b *bucketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
-	b.calls[r.Method]++
+	method := r.Method
+	if r.URL.Path == "/blobs" {
+		method = "LIST"
+	}
+	b.calls[method]++
 	before := b.before
 	b.mu.Unlock()
 	if before != nil && !before(w, r) {
+		return
+	}
+	if r.URL.Path == "/blobs" {
+		b.list(w, r)
 		return
 	}
 	key := strings.TrimPrefix(r.URL.Path, "/blobs/")
@@ -100,6 +108,31 @@ func (b *bucketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		_, _ = w.Write(data)
 	}
+}
+
+// list answers ListObjectsV2, 1000 names at a time. The token of a part is the last name before it.
+func (b *bucketServer) list(w http.ResponseWriter, r *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	query := r.URL.Query()
+	after := strings.TrimPrefix(query.Get("continuation-token"), "a/+= ")
+	var names []string
+	for name := range b.objects {
+		if strings.HasPrefix(name, query.Get("prefix")) && name > after {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	more := ""
+	if len(names) > 1000 {
+		names = names[:1000]
+		more = "<NextContinuationToken>a/+= " + names[999] + "</NextContinuationToken>"
+	}
+	fmt.Fprintf(w, `<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>%t</IsTruncated>%s`, more != "", more)
+	for _, name := range names {
+		fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>1</Size></Contents>", name)
+	}
+	fmt.Fprint(w, "</ListBucketResult>")
 }
 
 func (b *bucketServer) get(key string) []byte {
@@ -150,6 +183,25 @@ func TestSign(t *testing.T) {
 	b.sign(put, hex.EncodeToString(sum[:]))
 	if got := put.Header.Get("Authorization"); !strings.HasSuffix(got, "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd") {
 		t.Errorf("PUT: %s", got)
+	}
+	list, _ := http.NewRequest(http.MethodGet, "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J", nil)
+	b.sign(list, emptySum)
+	if got := list.Header.Get("Authorization"); !strings.HasSuffix(got, "Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7") {
+		t.Errorf("list: %s", got)
+	}
+}
+
+func TestListRefusesWhatItCannotRead(t *testing.T) {
+	server, b := newBucketServer(t)
+	for _, page := range []string{
+		"", "<html>", "<Error><Code>AccessDenied</Code></Error>",
+		"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>", // and no word on how to go on
+		"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a",
+	} {
+		server.hook(func(w http.ResponseWriter, _ *http.Request) bool { _, _ = io.WriteString(w, page); return false })
+		if _, _, err := b.List(context.Background(), "ac/", ""); err == nil {
+			t.Errorf("%q passes for a list", page)
+		}
 	}
 }
 
