@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 90
     env:
       HAS_POOL: ${{ secrets.FLY_EXECUTORS != '' }}
+      LABEL: run-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       # The list is one secret, so GitHub would hide only the whole of it.
       - if: env.HAS_POOL == 'true'
@@ -57,6 +58,13 @@ jobs:
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         with:
           version: 0.5.33
+      # The image goes to Fly's registry before the wait: to build it takes minutes, in which somebody could
+      # begin a build that the deploy then cuts off. --local-only builds here, not on a builder machine in the Fly
+      # account. The label has the run and its attempt, so that it never names another image.
+      - run: flyctl deploy --local-only --build-only --push --image-label "$LABEL"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          FLY_APP: ${{ secrets.FLY_APP }}
       # A deploy stops the one machine, and a running build would lose it: wait until it sleeps (wait-idle.sh).
       - if: ${{ !inputs.now }}
         run: ./wait-idle.sh "$FLY_APP"
@@ -64,9 +72,8 @@ jobs:
           FLY: flyctl
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ secrets.FLY_APP }}
-      # --local-only builds here, not on a builder machine in the Fly account. --ha=false: one
-      # machine, not two.
-      - run: flyctl deploy --local-only --ha=false
+      # --ha=false: one machine, not two.
+      - run: flyctl deploy --image "registry.fly.io/$FLY_APP:$LABEL" --ha=false
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ secrets.FLY_APP }}
