@@ -120,6 +120,9 @@ jobs:
       - name: The executor role over the private link
         run: test/executor-role.sh grotz
         timeout-minutes: 15
+      - name: A failed build's page, and builds without the bucket
+        run: test/results.sh grotz
+        timeout-minutes: 10
       - name: Files in a bucket, and a bucket that fails
         run: test/r2.sh grotz
         timeout-minutes: 15
