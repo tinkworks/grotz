@@ -33,7 +33,7 @@ const (
 	wakePidEnv   = "WAKE_PID"
 	wakePort     = "8080"
 	wakePath     = "/wake"
-	imageHeader  = "x-grotz-image" // the main machine's image id, in a wake request
+	imageHeader  = "x-grotz-image" // the main machine's linkID (private.go), in a wake request
 	imageFile    = "/etc/image-id"
 	// The scaler's pace: wake the first executor once actions have queued this long, one more for
 	// each further step, and ask again an executor that should be awake this often.
@@ -345,7 +345,7 @@ func wake() error {
 	if err != nil {
 		return fmt.Errorf("wake: %w", err)
 	}
-	return wakeFrom(os.Stdin, &http.Client{Timeout: wakeTimeout}, names, key, image)
+	return wakeFrom(os.Stdin, &http.Client{Timeout: wakeTimeout}, names, key, linkID(image))
 }
 
 // wakeFrom reads scale's lines. Each executor has its own goroutine while it is asked, and only one.
@@ -427,7 +427,7 @@ func (w *waker) keepAsking(name string, waiting *atomic.Bool, send func(idle int
 	}
 }
 
-var errOtherImage = errors.New("it has another image than this machine: redeploy it (grotz pool deploy)")
+var errOtherImage = errors.New("it has another image than this machine, or an older proxy: redeploy it (grotz pool deploy)")
 
 // imageID is the sha256 of an image's /etc/image-id, which names all that can change a result.
 func imageID(path string) (string, error) {
@@ -519,7 +519,9 @@ func (c *idleClock) stop(now time.Time) (time.Duration, bool) {
 
 // awakeHandler answers wake requests that have the key. One from a main machine with another image gets
 // 409 and is sent to other: that machine was deployed without this one, and a result from here could be
-// wrong there (start-executor.sh only knows the image the main machine had when this one was deployed).
+// wrong there (start-executor.sh only knows the image the main machine had when this one was deployed). The
+// private link lets nothing of this one through to that machine either (private.go); the 409 tells the main
+// machine not to ask again, and reaches an executor that has no connection open.
 // Without other, this executor works for one machine and goes on: a new machine asks while it still has
 // actions of the old one. Only its own machine's requests keep it awake.
 func awakeHandler(want [32]byte, image string, clock *idleClock, other chan<- struct{}) http.Handler {
@@ -552,8 +554,9 @@ func awakeHandler(want [32]byte, image string, clock *idleClock, other chan<- st
 }
 
 // awake runs on an executor: it answers wake requests, and ends with 0 once the worker has been idle
-// for a while, so that the machine stops. The while is EXECUTOR_IDLE_MINUTES until a wake request says
-// otherwise with ?idle=SECONDS (idle.go), within idleMin and idleMax.
+// for a while, so that the machine stops, or once the main machine turns out to have another image. The
+// while is EXECUTOR_IDLE_MINUTES until a wake request says otherwise with ?idle=SECONDS (idle.go), within
+// idleMin and idleMax.
 func awake() error {
 	want, err := readKey()
 	if err != nil {
@@ -574,7 +577,7 @@ func awake() error {
 	}
 	server := &http.Server{
 		Addr:              ":" + wakePort,
-		Handler:           awakeHandler(want, image, clock, other),
+		Handler:           awakeHandler(want, linkID(image), clock, other),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	done := make(chan error, 1)
@@ -587,7 +590,8 @@ func awake() error {
 			return err
 		case <-other:
 			time.Sleep(time.Second) // the machine stops after this, and the answer must be out by then
-			return errors.New("awake: the main machine has another image than this one; stopping")
+			log.Printf("awake: %v; stopping", errOtherMain)
+			return server.Close()
 		case now := <-ticker.C:
 			if busy(scrape(context.Background(), workerMetrics)) {
 				clock.worked(now)

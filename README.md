@@ -885,7 +885,10 @@ by itself asked for work 3,086 times without a pause when a deploy did that (202
 executor has in hand when the main machine restarts is still lost, however short the restart. Its cache
 (`CACHE_BYTES`, 30 GB of a 40 GB volume) is kept only across orderly stops, and it refuses to start
 unless the cache and `EXEC_SPACE_BYTES` (4 GB) for actions fit in `/data`. It refuses to start
-unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the compiler. The executor
+unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the compiler. That is the image the
+main machine had when the executor was deployed, so each connection on the private link also begins with the
+executor's image id, and the main machine passes nothing on before it has found it to be its own. An executor that was
+awake while the main machine was deployed with another image (`now`) so gets no action from it, and stops. The executor
 runs its worker outside the network namespace (it must reach this machine), but each action still runs
 in the sandbox's own namespaces, which have no network. `test/executor-role.sh` runs both roles locally.
 
@@ -926,8 +929,9 @@ Set `FLY_EXECUTORS` again when the pool changes. With executors, `deploy.yml` fi
 deploys, with the toolchain and crates that the commit pins; if that fails, or
 `FLY_EXECUTORS` isn't a list of apps, nothing is deployed. Without them it needs only
 `wait-idle.sh`. An executor that was left on an old image would mix two
-compilers' results, so each wake request names the main machine's image, and an executor with another one
-answers 409 and stops. One deployed before this check existed doesn't.
+compilers' results, so the main machine lets nothing of it through (above), and each wake request names the
+main machine's image: an executor with another one answers 409 and stops. An executor and a main machine of which only
+one has the check on the link refuse each other in the same way, whatever their images, until both are deployed.
 
 Executors wake on demand. `EXECUTORS` on the main machine names them (`<executor app>.flycast,...`). Every 2
 seconds the main machine's proxy reads Buildfarm's queue; once actions have waited 10 seconds it wakes one

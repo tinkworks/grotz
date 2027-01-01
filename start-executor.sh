@@ -28,10 +28,11 @@ fi
 
 # Answers the main machine's wake requests on port 8080 (fly-executor.toml.in), which is what starts
 # this machine, so it goes first. It ends with 0 once the worker has been idle for
-# EXECUTOR_IDLE_MINUTES, and then this stops the worker in order and the machine stops
-# (proxy/scale.go). Only the key, the idle time and whether MAIN_HOST is one machine go to it. While one
-# machine takes over from another, MAIN_HOST is the name of one (ID.vm.APP.internal), and the other can
-# ask this one too: with another image that is refused, and the work for MAIN_HOST goes on.
+# EXECUTOR_IDLE_MINUTES, or when the main machine has another image, and then this stops the worker in
+# order and the machine stops (proxy/scale.go). Only the key, the idle time and whether MAIN_HOST is one
+# machine go to it. While one machine takes over from another, MAIN_HOST is the name of one
+# (ID.vm.APP.internal), and the other can ask this one too: with another image that is refused, and the
+# work for MAIN_HOST goes on.
 one_main=
 if [[ $MAIN_HOST == *.vm.*.internal ]]; then one_main=yes; fi
 env -i PATH="$PATH" GROTZ_KEY="$key" EXECUTOR_IDLE_MINUTES="${EXECUTOR_IDLE_MINUTES:-5}" MAIN_IS_ONE_MACHINE="$one_main" \
@@ -89,17 +90,24 @@ sed -e "s|@EXECUTOR_NAME@|$EXECUTOR_NAME|g" \
 # worker registered in Valkey: 127.0.0.1:8981, which is right only inside the main machine's
 # namespace. Here that address forwards to the main machine's private link, so the same name works.
 # Valkey is reached the same way, so that the worker waits for its next work while the main machine
-# restarts (proxy/forward.go). The forwards outlive the exec below and end with the machine.
+# restarts (proxy/forward.go). The forwards end with the machine, or with 0 when the main machine turns out
+# to have another image than this one: it was deployed while this one was awake (#136), and lets nothing
+# from here through. Then this script gets a TERM, as for any other orderly stop. That can come at once,
+# before there is a worker to stop.
+trap 'exit 0' TERM INT
 for port in 8981 6379; do
-  env -i PATH="$PATH" setpriv --reuid 65534 --regid 65534 --clear-groups --bounding-set=-all \
-    --no-new-privs /usr/local/bin/proxy forward "127.0.0.1:$port" "$MAIN_HOST:$port" &
+  {
+    env -i PATH="$PATH" setpriv --reuid 65534 --regid 65534 --clear-groups --bounding-set=-all \
+      --no-new-privs /usr/local/bin/proxy forward "127.0.0.1:$port" "$MAIN_HOST:$port" && kill -TERM $$
+  } &
 done
 for port in 8981 6379; do
   for _ in {1..100}; do
-    (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null && break
+    (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null && continue 2
     sleep 0.05
   done
-  (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null || { echo "start-executor: the forward to $MAIN_HOST:$port did not start" >&2; exit 1; }
+  echo "start-executor: the forward of port $port did not start" >&2
+  exit 1
 done
 
 # In the machine's own network namespace, unlike the main role: the worker must reach the main
@@ -139,7 +147,8 @@ stop() {
   exit 0
 }
 trap stop TERM INT
-# The worker ending by itself is a failure: no marker. `proxy awake` ending with 0 is the idle stop.
+# The worker ending by itself is a failure: no marker. `proxy awake` ending with 0 is the idle
+# stop, or the one for a main machine with another image.
 status=0
 wait -n -p ended "$worker" "$awake" || status=$?
 if [[ $ended == "$awake" && $status == 0 ]]; then stop; fi

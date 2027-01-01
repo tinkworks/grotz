@@ -162,13 +162,13 @@ log "$executor" 'kept the cache of the last orderly stop'
 wake_status() {
   docker exec "$executor" bash -c 'exec 3<> /dev/tcp/127.0.0.1/8080
     printf "POST /wake HTTP/1.0\r\nx-grotz-key: %s\r\nx-grotz-image: %s\r\n\r\n" "$1" "$2" >&3; head -1 <&3' \
-    _ "$1" "${2:-$image_id}" | tr -d '\r'
+    _ "$1" "${2:-$image_id/link1}" | tr -d '\r' # proxy/private.go, linkID
 }
 [[ $(wake_status "$key") == *' 204 '* ]] || fail "the executor refused a wake with the key: $(wake_status "$key")"
 [[ $(wake_status "$(printf '%064d' 0)") == *' 401 '* ]] || fail "the executor took a wake with a wrong key"
 # It ends when a main machine with another image wakes it: that one was deployed without it.
 [[ $(wake_status "$key" another-image) == *' 409 '* ]] || fail "the executor took a wake from another image"
-[[ $(timeout 60 docker wait "$executor") == 1 ]] || fail "the executor did not stop for a main machine with another image"
+[[ $(timeout 60 docker wait "$executor") == 0 ]] || fail "the executor did not stop in order for a main machine with another image"
 starts=$(($(docker logs "$executor" 2>&1 | grep -c 'initialized') + 1))
 docker start "$executor" > /dev/null
 
@@ -205,12 +205,41 @@ while [[ $(executed) -le $before && $salt -lt $last ]]; do
 done
 [[ $(executed) -gt $before ]] || fail "the executor took no work after the main machine's restart"
 
-# With nothing to do, it stops itself in order, so that the machine stops.
+# The main machine is replaced by one with another image, in place, while the executor is awake and asks it
+# for work (#136). The executor must get none, and stop in order. The main machine forgets on a stop who was
+# registered, so a registration would show that the executor reached the new Valkey.
+registered() { docker exec "$main" valkey-cli -h 127.0.0.1 hget Workers_execute "$executor:8982"; }
+[[ -n $(registered) ]] || fail "the executor was not registered before the main machine was replaced"
+docker exec "$main" sh -c 'echo another >> /etc/image-id'
+docker cp --quiet "$main:/etc/image-id" "$work/image-id"
+docker restart --time 120 "$main" > /dev/null
+for _ in {1..240}; do
+  if [[ $(docker logs "$main" 2>&1 | grep -c '^start: ready') -ge 3 ]]; then break; fi
+  sleep 0.5
+done
+remote base2 test //:greeting_test --action_env=GROTZ_SALT=another > "$work/t4.log" 2>&1 ||
+  { cat "$work/t4.log" >&2; fail "a build on the main machine with another image failed"; }
+[[ $(timeout 120 docker wait "$executor") == 0 ]] ||
+  { docker logs "$executor" 2>&1 | tail -20 >&2; fail "the executor did not stop in order for a main machine that was replaced"; }
+grep -q 'forward: the main machine has another image' <<< "$(docker logs "$executor" 2>&1)" ||
+  fail "the executor stopped, but not for the main machine's image"
+[[ -z $(registered) ]] || fail "an executor on another image reached the main machine's Valkey"
+
+# Deployed on that image too, it works for that machine. With nothing to do, it stops itself in order, so that
+# the machine stops.
 docker rm --force "$executor" > /dev/null
-docker run --detach --name "$executor" --privileged --network "$net" --mount "type=volume,src=$volume,dst=/data" \
+docker create --name "$executor" --privileged --network "$net" --mount "type=volume,src=$volume,dst=/data" \
   --env ROLE=executor --env MAIN_HOST="$main" --env EXECUTOR_NAME="$executor" --env "GROTZ_KEY=$key" \
-  --env MAIN_IMAGE_ID="$image_id" --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 \
+  --env MAIN_IMAGE_ID="$(docker exec "$main" sha256sum /etc/image-id | cut -d' ' -f1)" \
+  --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 \
   --env EXECUTOR_IDLE_MINUTES=1 "$image" > /dev/null
+docker cp --quiet "$work/image-id" "$executor:/etc/image-id"
+docker start "$executor" > /dev/null
+for _ in {1..120}; do
+  if [[ -n $(registered) ]]; then break; fi
+  sleep 0.5
+done
+[[ -n $(registered) ]] || fail "the executor with the new image did not register"
 [[ $(timeout 240 docker wait "$executor") == 0 ]] ||
   { docker logs "$executor" 2>&1 | tail -20 >&2; fail "the idle executor did not stop by itself with 0"; }
 idle_log=$(docker logs "$executor" 2>&1)
@@ -219,4 +248,4 @@ if ! grep -q 'idle for 1m0s' <<< "$idle_log" || ! grep -q 'stopped, cache kept' 
   fail "the idle executor did not stop in order"
 fi
 
-echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped for another image, refused a main machine's volume, waited for the main machine while it restarted ($more errors), stopped itself when idle"
+echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped for another image that woke it or that it connected to, refused a main machine's volume, waited for the main machine while it restarted ($more errors), stopped itself when idle"

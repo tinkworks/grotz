@@ -35,6 +35,8 @@ func TestParseAllow(t *testing.T) {
 	}
 }
 
+var testLink = linkID("image")
+
 // privateTest starts a backend on loopback and a private listener in front of it, like serve does.
 func privateTest(t *testing.T, allow string) (front, backend string) {
 	t.Helper()
@@ -51,7 +53,7 @@ func privateTest(t *testing.T, allow string) (front, backend string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { listener.Close() })
-	go servePrivate(listener, port, parseAllow(allow))
+	go servePrivate(listener, port, testLink, parseAllow(allow))
 	return listener.Addr().String(), echo.URL
 }
 
@@ -62,6 +64,10 @@ func TestPrivateForwardsAllowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
+	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := greet(connection, testLink); err != nil {
+		t.Fatal(err)
+	}
 	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := connection.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi")); err != nil {
 		t.Fatal(err)
@@ -80,7 +86,7 @@ func TestPrivateRefusesOthers(t *testing.T) {
 	}
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
-	_, _ = connection.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+	_, _ = connection.Write([]byte(linkHello + testLink + "\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"))
 	// Closing with the request unread resets the connection, so the read may fail: what matters
 	// is that nothing came back.
 	answer, _ := io.ReadAll(connection)
