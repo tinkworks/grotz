@@ -444,8 +444,19 @@ func addDigest(to *[]digest, message []byte) error {
 // offer takes a result that should go to the bucket, and says whether it will wait for its files here.
 func (r *resultStore) offer(key string, result []byte) bool {
 	files, trees, err := resultFiles(result)
+	// A small result can name one large Tree many times: each is read once, and all of them have one limit.
+	read := map[digest]bool{}
+	left := int64(maxTree)
 	for _, tree := range trees {
-		if err != nil {
+		if err != nil || len(files) > maxNamedFiles {
+			break
+		}
+		if read[tree] {
+			continue
+		}
+		read[tree] = true
+		if left -= tree.size; left < 0 {
+			err = errBadResult
 			break
 		}
 		var inside []digest

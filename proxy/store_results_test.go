@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -239,10 +240,10 @@ func TestResultLookupHasALimit(t *testing.T) {
 		server, bucket := newBucketServer(t)
 		s := newTestStore(t, bucket)
 		r := newTestResults(t, s)
-		var wait time.Duration
+		var wait atomic.Int64
 		server.hook(func(w http.ResponseWriter, r *http.Request) bool {
 			select {
-			case <-time.After(wait):
+			case <-time.After(time.Duration(wait.Load())):
 			case <-r.Context().Done():
 				return false
 			}
@@ -257,7 +258,7 @@ func TestResultLookupHasALimit(t *testing.T) {
 			}
 			return time.Since(start)
 		}
-		wait = time.Hour
+		wait.Store(int64(time.Hour))
 		for range breakerFailures {
 			if took := look(); took > 310*time.Millisecond {
 				t.Errorf("a lookup took %s", took)
@@ -275,7 +276,7 @@ func TestResultLookupHasALimit(t *testing.T) {
 		if s.breaker.isOpen() {
 			t.Error("slow results keep the files from being read")
 		}
-		wait = 0
+		wait.Store(0)
 		time.Sleep(r.pause)
 		look()
 		if server.count(http.MethodGet) != asked+1 {
@@ -351,10 +352,51 @@ func TestResultsWaitingAreBounded(t *testing.T) {
 		}
 		go r.sweeps()
 		time.Sleep(r.patience + time.Second)
-		if len(r.waiting) != 0 || r.size != 0 {
-			t.Errorf("%d results wait for ever, with %d bytes", len(r.waiting), r.size)
+		if n, size := waitingNow(r); n != 0 || size != 0 {
+			t.Errorf("%d results wait for ever, with %d bytes", n, size)
 		}
 	})
+}
+
+// A result of a few kilobytes that names a Tree again and again costs no more than one that names it once.
+func TestResultReadsEachTreeOnce(t *testing.T) {
+	_, bucket := newBucketServer(t)
+	s := newTestStore(t, bucket)
+	r := newTestResults(t, s)
+	_, one := blob(100)
+	_, two := blob(200)
+	content := testTree(one, two)
+	tree := digestOfBytes(content)
+	if err := os.WriteFile(filepath.Join(s.dir, file{hash: tree.hash}.name()), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, action := blob(100)
+	key := mustKey(t, r, legacyTenant, action)
+	again := make([]digest, 20_000)
+	for i := range again {
+		again[i] = tree
+	}
+	if !r.offer(key, actionResult(nil, again...)) {
+		t.Fatal("refused")
+	}
+	if n := len(r.waiting[key].files); n != 3 {
+		t.Errorf("it waits for %d files, not for the Tree and its two", n)
+	}
+	// Different ones have one limit together.
+	half := digest{tree.hash, maxTree/2 + 1}
+	if !r.offer(key, actionResult(nil, half)) {
+		t.Error("one is refused")
+	}
+	if r.offer(key, actionResult(nil, half, digest{tree.hash, maxTree/2 + 2})) {
+		t.Error("two that are too large together are taken")
+	}
+}
+
+// waitingNow is how many results wait, and their bytes.
+func waitingNow(r *resultStore) (int, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.waiting), r.size
 }
 
 func TestResultUploadIsTriedAgain(t *testing.T) {
@@ -364,12 +406,12 @@ func TestResultUploadIsTriedAgain(t *testing.T) {
 		r := newTestResults(t, s)
 		close(s.checked)
 		r.start()
-		fails := 2
+		var fails atomic.Int32
+		fails.Store(2)
 		server.hook(func(w http.ResponseWriter, r *http.Request) bool {
-			if fails == 0 {
+			if fails.Add(-1) < 0 {
 				return true
 			}
-			fails--
 			w.WriteHeader(http.StatusInternalServerError)
 			return false
 		})
@@ -380,11 +422,11 @@ func TestResultUploadIsTriedAgain(t *testing.T) {
 		if server.get(key) == nil {
 			t.Error("it was given up")
 		}
-		fails = 3
+		fails.Store(3)
 		_, action = blob(100)
 		r.offer(mustKey(t, r, legacyTenant, action), actionResult(nil))
 		time.Sleep(time.Second)
-		if n := len(r.waiting); n != 0 || r.uploadErrors.Load() != 1 {
+		if n, _ := waitingNow(r); n != 0 || r.uploadErrors.Load() != 1 {
 			t.Errorf("%d still wait", n)
 		}
 	})
@@ -504,9 +546,10 @@ func TestResultsAreListed(t *testing.T) {
 			found = r.look(context.Background(), key) != nil
 			return found, server.count(http.MethodGet) - before
 		}
-		fail := true
+		var fail atomic.Bool
+		fail.Store(true)
 		server.hook(func(w http.ResponseWriter, r *http.Request) bool {
-			if r.URL.Path == "/blobs" && fail && r.URL.Query().Has("continuation-token") {
+			if r.URL.Path == "/blobs" && fail.Load() && r.URL.Query().Has("continuation-token") {
 				w.WriteHeader(http.StatusInternalServerError)
 				return false
 			}
@@ -523,7 +566,7 @@ func TestResultsAreListed(t *testing.T) {
 				t.Fatal("a result isn't found while the list isn't whole")
 			}
 		}
-		fail = false
+		fail.Store(false)
 		time.Sleep(r.listAgain)
 		if found, asked := look(missing); found || asked != 0 {
 			t.Errorf("a result that isn't there: asked %d times", asked)
