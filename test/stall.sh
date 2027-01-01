@@ -56,7 +56,8 @@ done
 
 until_true 60 "no stall was recorded" recorded stall
 stall=$(get records | grep '"event":"stall"' | tail -1)
-grep -q '"waits_for":{"buildfarm to answer":3}' <<< "$stall" || fail "wrong record: $stall"
+# The three begin some milliseconds apart, and the record is made once two have been quiet for long enough.
+grep -q '"open":3,"quiet":[23],"waits_for":{"buildfarm to answer":[23]}' <<< "$stall" || fail "wrong record: $stall"
 grep -q '"client":"tinkworks/grotz/stall-test"' <<< "$stall" || fail "the record doesn't name the client: $stall"
 grep -q '^grotz_stalls_total 1$' <<< "$(get metrics/proxy)" || fail "the stall isn't counted"
 # The server's threads at once. The worker can't answer before it goes on.
