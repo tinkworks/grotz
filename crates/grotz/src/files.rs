@@ -7,17 +7,24 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::{process, thread};
+use std::{env, process, thread};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::error::{Error, Result};
+use crate::secret::random_hex;
 
-/// The lock that is held. Whoever has this mutex isn't interrupted: a signal waits for it.
-static HELD: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// What must not be left behind.
+struct Held {
+    lock: Option<PathBuf>,
+    scratch: Option<PathBuf>,
+}
 
-fn held() -> MutexGuard<'static, Option<PathBuf>> {
+/// Whoever has this mutex isn't interrupted: a signal waits for it.
+static HELD: Mutex<Held> = Mutex::new(Held { lock: None, scratch: None });
+
+fn held() -> MutexGuard<'static, Held> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -28,8 +35,7 @@ pub(crate) fn uninterrupted<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// One change at a time: two at once could lose a revocation. It is a directory beside the file, which `tenant.sh`
-/// makes too, so the two also keep out of each other's way.
+/// One change at a time: two at once could lose a revocation, or an executor. It is a directory beside the file.
 pub(crate) struct Lock(());
 
 impl Lock {
@@ -41,12 +47,12 @@ impl Lock {
         fs::create_dir(&lock).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 let (file, lock) = (file.display(), lock.display());
-                Error::new(format!("another grotz or tenant.sh is changing {file}; if none is running, remove the directory {lock}"))
+                Error::new(format!("another grotz is changing {file}; if none is running, remove the directory {lock}"))
             } else {
                 failed("made", &lock, &e)
             }
         })?;
-        *held = Some(lock);
+        held.lock = Some(lock);
         Ok(Self(()))
     }
 }
@@ -57,11 +63,44 @@ impl Drop for Lock {
     }
 }
 
-fn give_back(held: &mut Option<PathBuf>) {
-    if let Some(lock) = held.take()
+fn give_back(held: &mut Held) {
+    if let Some(lock) = held.lock.take()
         && let Err(e) = fs::remove_dir(&lock)
     {
         eprintln!("{}", failed("removed", &lock, &e));
+    }
+}
+
+/// A directory for files that another program reads or writes, for the owner only. There is one at most.
+pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(crate) fn new() -> Result<Self> {
+        #[expect(clippy::disallowed_methods, reason = "this is no test")]
+        // Not named as an app is, since `fly` may say it in a public log.
+        let dir = env::temp_dir().join(format!("scratch-{}", random_hex::<16>()?));
+        let mut held = held();
+        DirBuilder::new().mode(0o700).create(&dir).map_err(|e| failed("made", &dir, &e))?;
+        held.scratch = Some(dir.clone());
+        Ok(Self(dir))
+    }
+
+    pub(crate) fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        clear(&mut held());
+    }
+}
+
+fn clear(held: &mut Held) {
+    if let Some(dir) = held.scratch.take()
+        && let Err(e) = fs::remove_dir_all(&dir)
+    {
+        eprintln!("{}", failed("removed", &dir, &e));
     }
 }
 
@@ -72,6 +111,7 @@ fn give_back_on_signals() -> Result<()> {
         if let Some(signal) = signals.forever().next() {
             let mut held = held();
             give_back(&mut held);
+            clear(&mut held);
             eprintln!("grotz: interrupted; if it was changing something, run the same command again to finish");
             process::exit(128 + signal);
         }
@@ -107,6 +147,11 @@ pub(crate) fn read_secret(path: &Path) -> Result<Option<String>> {
 /// Replaces the file with `text`, whole or not at all. Only under the [`Lock`].
 pub(crate) fn replace(path: &Path, text: &str) -> Result<()> {
     write_beside(path, text, |new| fs::rename(new, path))
+}
+
+/// Removes the file. Only under the [`Lock`].
+pub(crate) fn remove(path: &Path) -> Result<()> {
+    fs::remove_file(path).map_err(|e| failed("removed", path, &e))
 }
 
 /// Makes the file with `text`, and never over one that is there. Only under the [`Lock`].

@@ -1,10 +1,10 @@
 //! The list file: every tenant, its generation and whether it is revoked. Fly can't give a secret back, so the whole
 //! of `GROTZ_REVOKED` is made from this each time.
 //!
-//! A line is `NAME GENERATION live|revoked [CHANGE]`, as `tenant.sh` writes it, where CHANGE is the command whose
-//! change may not be on the app yet. Before them are lines that `tenant.sh` doesn't have, `marker NAME [next]`: the
-//! markers that the app had when this file was last used with it, and the one that the change under way sets. They are
-//! in this file so that no copy of it has one without the other.
+//! A line is `NAME GENERATION live|revoked [CHANGE]`, where CHANGE is the command whose change may not be on the app yet.
+//! Before them are lines `marker NAME [next]`: the markers that the app had when this file was last used with it, and
+//! those of the changes that weren't finished. They are in this file so that no copy of it has one without the other. A
+//! file from before the markers has none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -37,7 +37,7 @@ impl Marker {
     const PREFIX: &str = "GROTZ_LIST_";
 
     /// The one after all of these, or `None` if there is no higher number.
-    pub(crate) fn after(markers: &Markers, random: &str) -> Option<Self> {
+    pub(crate) fn after(markers: Markers, random: &str) -> Option<Self> {
         let number = markers.last().map_or(Some(1), |last| last.number.checked_add(1))?;
         Some(Self { number, random: random.to_owned() })
     }
@@ -76,7 +76,7 @@ pub(crate) struct Tenants {
     entries: BTreeMap<Tenant, Entry>,
     /// What the app had when this was last used with it.
     on_app: Markers,
-    /// What a change that isn't finished sets there.
+    /// What the changes that aren't finished set there.
     next: Markers,
 }
 
@@ -148,10 +148,23 @@ impl Tenants {
         list
     }
 
-    /// The list before a change that sets `marker` on an app that has the markers `on_app`.
+    /// The list before a change that sets `marker` on an app that shows the markers `on_app`. Those of earlier changes
+    /// that weren't finished stay, as Fly's list can be behind: forgotten, they would pass for another machine's.
     #[must_use]
     pub(crate) fn setting(self, on_app: &Markers, marker: &Marker) -> Self {
-        Self { on_app: on_app.clone(), next: Markers::from([marker.clone()]), ..self }
+        let mut next = self.unseen(on_app);
+        next.insert(marker.clone());
+        Self { on_app: on_app.clone(), next, ..self }
+    }
+
+    /// The markers of changes that weren't finished which aren't among those that the app shows.
+    pub(crate) fn unseen(&self, on_app: &Markers) -> Markers {
+        &self.next - on_app
+    }
+
+    /// Whether nothing is in it. This never writes such a file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.on_app.is_empty() && self.next.is_empty()
     }
 
     /// The list once it is on the app, which has these markers. The app always gets the whole of it, so that finishes
@@ -227,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_of_tenant_sh_is_read_and_written_the_same() {
+    fn a_file_from_before_the_markers_is_read_and_written_the_same() {
         let tenants = Tenants::parse(TEXT).unwrap();
         assert_eq!(tenants.to_string(), TEXT);
         assert_eq!(tenants.revoked().to_string(), "a/b=3,a/b.c,a/c,a/d=1");
@@ -289,8 +302,8 @@ mod tests {
         let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
         let good = names(&["GROTZ_KEY", "GROTZ_LIST_10_ab", "GROTZ_LIST_9_ff", "GROTZ_REVOKED"]);
         let found = Marker::among(&good).unwrap();
-        assert_eq!(Marker::after(&found, "00").unwrap().to_string(), "GROTZ_LIST_11_00", "by number, not by name");
-        assert_eq!(Marker::after(&Markers::new(), "00").unwrap().to_string(), "GROTZ_LIST_1_00");
+        assert_eq!(Marker::after(found, "00").unwrap().to_string(), "GROTZ_LIST_11_00", "by number, not by name");
+        assert_eq!(Marker::after(Markers::new(), "00").unwrap().to_string(), "GROTZ_LIST_1_00");
         for bad in
             ["GROTZ_LIST_", "GROTZ_LIST_1", "GROTZ_LIST_1_", "GROTZ_LIST_01_a", "GROTZ_LIST_+1_a", "GROTZ_LIST_1_G", "GROTZ_LIST_1_a_b"]
         {

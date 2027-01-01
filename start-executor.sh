@@ -19,7 +19,7 @@ fi
 key=${GROTZ_KEY:-}
 [[ ${#key} -ge 32 ]] || { echo "start-executor: GROTZ_KEY (the main machine's key) must be set" >&2; exit 1; }
 # A volume with Valkey's directory was a main machine's (start.sh). The only reason to run here on one is
-# that `pool.sh adopt-main` turned that machine into an executor; anything else is a mistake that would
+# that `grotz pool adopt-main` turned that machine into an executor; anything else is a mistake that would
 # delete a cache.
 if [[ -e /data/redis && ${DROP_MAIN_DATA:-} != yes ]]; then
   echo "start-executor: /data is a main machine's (it has Valkey's data); refusing to run without DROP_MAIN_DATA=yes, which deletes it" >&2

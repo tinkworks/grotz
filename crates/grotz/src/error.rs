@@ -27,6 +27,12 @@ impl Error {
         let said = if self.said.is_empty() { self.why } else { self.said };
         Self { said, why: why.into() }
     }
+
+    /// The same failure, with what it means after all that it says already.
+    pub(crate) fn and(self, why: impl Into<String>) -> Self {
+        let said = if self.said.is_empty() { self.why } else { format!("{}\n{}", self.said, self.why) };
+        Self { said, why: why.into() }
+    }
 }
 
 impl fmt::Display for Error {

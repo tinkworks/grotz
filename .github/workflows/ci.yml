@@ -21,10 +21,8 @@ jobs:
         with:
           persist-credentials: false
       - run: pip install --user --no-deps actionlint-py==1.7.12.25 zizmor==1.33.1
-      - run: shellcheck start.sh start-executor.sh tenant.sh pool.sh wait-idle.sh phase2-trial.sh scripts/*.sh test/*.sh buildfarm/build.sh
+      - run: shellcheck start.sh start-executor.sh wait-idle.sh phase2-trial.sh scripts/*.sh test/*.sh buildfarm/build.sh crates/grotz/tests/cli/fly
       - run: actionlint
-      - run: test/tenant.sh
-      - run: test/pool.sh
       - run: test/wait-idle.sh
       # The TLA+ specs (docs/verification.md): a few seconds, most of them the download of tlala.
       - run: scripts/verify.sh
@@ -54,11 +52,6 @@ jobs:
       - run: cargo nextest run --locked --workspace --cargo-profile ci --profile ci
       # nextest leaves out the example in the crate's documentation.
       - run: cargo test --locked --profile ci --doc --workspace
-      # The test of tenant.sh, which the tool must do the same as.
-      - run: cargo build --locked --profile ci --package grotz
-      - run: test/tenant.sh
-        env:
-          GROTZ: target/ci/grotz
       # Main saves for everyone, after the tests passed.
       - uses: tinkworks/ci-setup/save@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
 

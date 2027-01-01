@@ -10,11 +10,17 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
-use serde_json::Value;
-
+use crate::answers;
 use crate::error::{Error, Result};
 use crate::files::uninterrupted;
 use crate::secret::{Secret, blot};
+
+/// When secrets that are set reach the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum When {
+    Now,
+    NextDeploy,
+}
 
 pub(crate) struct Fly {
     program: OsString,
@@ -25,6 +31,11 @@ pub(crate) struct Fly {
 impl Fly {
     pub(crate) fn new(program: OsString, secrets: Vec<Secret>) -> Self {
         Self { program, secrets }
+    }
+
+    /// Blots this out too from now on.
+    pub(crate) fn hide(&mut self, secret: &Secret) {
+        self.secrets.push(secret.clone());
     }
 
     /// What `fly ARGS...` prints, for reading.
@@ -38,7 +49,7 @@ impl Fly {
     /// The names of `app`'s secrets. An error if they can't be read whole.
     pub(crate) fn secret_names(&self, app: &Secret) -> Result<Vec<String>> {
         let json = self.read(&["secrets", "list", "--app", app.expose(), "--json"])?;
-        names(&json).ok_or_else(|| Error::new("fly's list of the app's secrets can't be read"))
+        answers::names(&json).ok_or_else(|| Error::new("fly's list of the app's secrets can't be read"))
     }
 
     /// Removes secrets of `app`, without restarting its machine.
@@ -48,8 +59,8 @@ impl Fly {
         self.read(&args).map(drop)
     }
 
-    /// Sets secrets of `app` in one call, which restarts its machine.
-    pub(crate) fn set_secrets(&self, app: &Secret, secrets: &[(&str, &Secret)]) -> Result<()> {
+    /// Sets secrets of `app` in one call, which restarts its machine unless they are only staged for its next deploy.
+    pub(crate) fn set_secrets(&self, app: &Secret, when: When, secrets: &[(&str, &Secret)]) -> Result<()> {
         let mut lines = String::new();
         for (name, value) in secrets {
             if value.expose().contains('\n') {
@@ -59,7 +70,9 @@ impl Fly {
         }
         let done = uninterrupted(|| {
             let mut child = Command::new(&self.program)
-                .args(["secrets", "import", "--app", app.expose()])
+                .args(["secrets", "import"])
+                .args((when == When::NextDeploy).then_some("--stage"))
+                .args(["--app", app.expose()])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -88,25 +101,5 @@ impl Fly {
 
     fn not_run(&self, error: &std::io::Error) -> Error {
         Error::new(format!("{} can't be run: {error}", self.program.display()))
-    }
-}
-
-/// The names in `fly secrets list --json`, or `None` if it isn't a list of secrets with names.
-fn names(json: &str) -> Option<Vec<String>> {
-    let secrets: Value = serde_json::from_str(json).ok()?;
-    secrets.as_array()?.iter().map(|secret| secret["name"].as_str().map(str::to_owned)).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::names;
-
-    #[test]
-    fn names_are_read_whole_or_not_at_all() {
-        assert_eq!(names("[]"), Some(vec![]));
-        assert_eq!(names(r#"[{"name":"A","digest":"x"},{"name":"B"}]"#), Some(vec!["A".to_owned(), "B".to_owned()]));
-        for bad in ["", "null", "{}", "No secrets", r#"[{"name":"A"},{"digest":"x"}]"#] {
-            assert_eq!(names(bad), None, "{bad:?}");
-        }
     }
 }

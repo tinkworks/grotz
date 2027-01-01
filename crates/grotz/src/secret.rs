@@ -1,6 +1,10 @@
 //! Text that must not be shown. An app's name is one too: it is half of the address.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+
+use ring::rand::{SecureRandom, SystemRandom};
+
+use crate::error::{Error, Result};
 
 const BLOT: &str = "<redacted>";
 
@@ -23,6 +27,27 @@ impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(BLOT)
     }
+}
+
+/// An app's name, or `None` if `text` can't be one.
+pub(crate) fn app_name(text: &str) -> Option<Secret> {
+    let plain = text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    // One that begins with a dash would be an option to `fly`.
+    (!text.is_empty() && !text.starts_with('-') && plain).then(|| Secret::new(text))
+}
+
+/// Random bytes, in hex.
+pub(crate) fn random_hex<const BYTES: usize>() -> Result<String> {
+    let mut bytes = [0; BYTES];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| Error::new("the system gave no random bytes"))?;
+    Ok(hex(&bytes))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }
 
 /// `text` without any of `secrets`.

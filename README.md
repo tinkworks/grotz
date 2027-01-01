@@ -58,10 +58,11 @@ address and key (nothing to migrate).
 
 A deploy stops the one machine, so it waits until the machine sleeps, which is when nobody has called for
 `IDLE_MINUTES` (`wait-idle.sh`, for at most 60 minutes, then it deploys nothing and fails: run it again).
-Run it with `now` to deploy at once. A call that arrives while the deploy runs can fail, and so can a build
-that starts just then; the `retr` flags below carry a build over a short restart. `tenant.sh deploy` waits
-the same way (`GROTZ_DEPLOY_NOW=1` doesn't). A waiting run holds back a later one, so cancel it before a
-`now` run. A machine that never sleeps (`IDLE_MINUTES=0`, or one left failed) always needs `now`.
+Run it with `now` to deploy at once, the executors too. A call that arrives while the deploy runs can fail, and so
+can a build that starts just then; the `retr` flags below carry a build over a short restart. `grotz pool deploy`
+and `grotz tenant deploy` wait the same way (`GROTZ_DEPLOY_NOW=1` doesn't). A waiting run holds back a later one, so
+cancel it before a `now` run. A machine that never sleeps (`IDLE_MINUTES=0`) always needs `now`. One that failed runs
+no build, so it isn't waited for.
 
 In the project's `.bazelrc`:
 
@@ -144,18 +145,15 @@ grotz tenant remove owner/repo --yes      # revokes the key; `add` later gives a
 grotz tenant list                         # names and states, no keys
 ```
 
-`./tenant.sh` still has the same commands (it needs `openssl` and `jq` too), with the same files, until the
-tool has made its first change on the app. From then on the script changes nothing, on any machine: it can't
-tell an older copy of the list from the newest. So it asks the app before each change, and refuses too if the app
-can't be asked. It goes once the rest of it is in the tool
-([#97](https://github.com/tinkworks/grotz/issues/97)).
-
 The key of a tenant that is new works at once, because it needs nothing on the app. `init-root`,
 `rotate-key`, `remove` and `add` of a removed tenant set a secret, which restarts the machine, so they
 wait until it sleeps, as a deploy does (`GROTZ_DEPLOY_NOW=1` doesn't). If setting it fails, the command
-says that the change is not live; run it again to finish. A key that was revoked never works again.
+says that the change is not live; run it again to finish. A key that was revoked never works again. `remove` sets the
+secret even if the tenant is revoked already: another machine may have added it again. The app always gets the whole
+list, so a change also finishes those of other tenants that had stopped, and first names each tenant whose key that ends.
 
-Two files in `~/.config/grotz`, both mode 600, are all there is to keep, and both belong in your backup:
+Two files in `~/.config/grotz` (or `$GROTZ_CONFIG_DIR`), both mode 600, are all there is to keep, and both belong in
+your backup:
 
 - `root`: never printed, never overwritten. `init-root` won't make a new one for an app that already has
   `GROTZ_ROOT`; copy the old file instead.
@@ -167,14 +165,16 @@ named `GROTZ_LIST_<number>_<random>`, and the file has that name in a `marker` l
 lists the names of the app's secrets. If it finds a marker that the file doesn't know, another machine changed
 tenants, and it refuses. It then says how to make one file of the two that keeps every revocation of both, and how
 to set it. Don't copy one over the other: each may have a removal that the other lacks. It also refuses without the
-file, if the app has a list. The first change that the tool makes on an app without a marker takes the file for the
-newest, and says so.
+file, or with an empty one, if the app has a list. The first change that the tool makes on an app without a marker
+takes the file for the newest, and says so.
 
 Change tenants from one machine at a time. Only commands on the same machine keep each other out: `fly` has no
 command that takes a lease. `grotz` looks at the markers right before and right after it sets the list, so of two
-machines that change tenants at the same moment, at least one says that they clashed, and how to put it right.
+machines that change tenants at the same moment, at least one fails. It says that they clashed, and how to put it right,
+if Fly's list of secrets shows that by then. The list can be a little behind, or the look at it can fail too; then the
+message says so, and the same command, run again, says whether they clashed.
 
-`--dry-run` (for `tenant.sh`, before the subcommand) prints the commands, with the secrets and the shared
+`--dry-run` prints the commands, with the secrets and the shared
 app's name blotted out, and changes nothing.
 
 #### Moving a repository to its key
@@ -199,20 +199,21 @@ One repository at a time, and after the app is deployed from a version that know
 #### Tenants with their own app
 
 Before the pool, a tenant had an app, a volume and a key of its own. `create` no longer makes one. For
-one that exists, named without a slash, these work as before (`deploy` runs from a copy of this
+one that exists, named without a slash, these work as before (`executors` and `deploy` run in a copy of this
 repository):
 
 ```bash
-./tenant.sh show acme             # the app, its URL and the lines for user.bazelrc
-./tenant.sh rotate-key acme       # a new key, which restarts the machine; prints the lines
-./tenant.sh destroy acme --yes    # removes the app and its volume, and its executors
-./tenant.sh executors acme 2      # two executor machines that wake when actions queue
-./tenant.sh deploy acme           # redeploys the tenant, then its executors, with the count kept
+grotz tenant show acme             # the app, its URL and the lines for user.bazelrc
+grotz tenant rotate-key acme       # a new key, which restarts the machine; prints the lines
+grotz tenant destroy acme --yes    # removes the app and its volume, and its executors
+grotz tenant executors acme 2      # two executor machines that wake when actions queue; fewer destroys the others
+grotz tenant deploy acme           # redeploys the tenant, then its executors, with the count kept
 ```
 
 Each tenant's app and key are kept in `$GROTZ_TENANT_DIR` (default `~/.config/grotz/tenants`), one file for
 each, mode 600. Names and keys go to stdout only; what `fly` prints is shown only if a step fails, with
-both blotted out. `destroy` refuses the app that pool tenants use. Set `GROTZ_FLY_ORG` to create executor
+both blotted out. `destroy` refuses the app that pool tenants use, and all of them refuse a tenant whose app, or one of
+whose executors, is in the pool of executors now ("A second machine"). Set `GROTZ_FLY_ORG` to create executor
 apps in an organization.
 
 `executors TENANT COUNT` gives a tenant 0 to `GROTZ_MAX_EXECUTORS` (2) executor machines, each its own app
@@ -225,7 +226,7 @@ the tenant from this copy of the repository, then runs `executors` with the coun
 file. Running it again changes nothing more (it restarts the tenant's machine once for the secrets). If
 the deploy fails, the executors are left alone; if the executors step fails, it exits with an error
 that says the tenant is deployed but its executors are not, and to run `executors TENANT COUNT`. It reads the image id over `fly ssh`, so it
-wakes the tenant's machine, and it needs `jq`. Executor names are kept in the tenant's file.
+wakes the tenant's machine, unless Docker here has the image. Executor names are kept in the tenant's file.
 
 ### Who writes results
 
@@ -550,7 +551,7 @@ To change the key, import a new one with the line above, without `--stage`.
 CAS. The main machine's proxy opens a few extra ports on its private (6PN) address and forwards each
 connection to the same port on loopback inside, where the service listens: `PRIVATE_PORTS=8980,8981,6379`
 (server, worker CAS and Valkey), and only addresses in `PRIVATE_ALLOW` (IPs or CIDRs) are let in; every
-other connection is closed. `pool.sh` sets these only when they changed, because that
+other connection is closed. `grotz pool` sets these only when they changed, because that
 restarts the main machine once more. The executor reaches them by the main machine's private name
 (`<app>.internal`), and its own worker address is given back as `EXECUTOR_NAME`. The main worker is
 registered in Valkey as `127.0.0.1:8981`, the name Buildfarm gives the executor for writing outputs
@@ -564,21 +565,23 @@ unless `MAIN_IMAGE_ID` matches its own image id, since actions don't name the co
 runs its worker outside the network namespace (it must reach this machine), but each action still runs
 in the sandbox's own namespaces, which have no network. `test/executor-role.sh` runs both roles locally.
 
-`pool.sh` keeps one pool of executors for all tenants. Each is its own app, since Fly mounts a volume only in
+`grotz pool` keeps one pool of executors for all tenants. Each is its own app, since Fly mounts a volume only in
 its app, but there is one for each executor, never one for each tenant.
 
 ```bash
-./pool.sh status                     # each executor's machine, image, volume and public addresses
-./pool.sh count 2                    # two executors; fewer needs --yes, as their volumes go too
-./pool.sh deploy                     # the main app from this copy, then every executor on its image
-./pool.sh adopt-executor APP         # an executor made elsewhere joins, with its volume
-./pool.sh adopt-main APP --yes       # a grotz of its own becomes an executor, on its volume
+grotz pool status                     # each executor's machine, image, volume and public addresses
+grotz pool count 2                    # two executors; fewer needs --yes, as their volumes go too
+grotz pool deploy                     # the main app from this copy, then every executor on its image
+grotz pool adopt-executor APP         # an executor made elsewhere joins, with its volume
+grotz pool adopt-main APP --yes       # a grotz of its own becomes an executor, on its volume
 ```
 
-It needs `fly`, `jq` and `openssl`, the main app's name and key in `~/.config/grotz/app` and `key`, and for
+Run all but `status` in a copy of this repository, whose `fly.toml`, `Dockerfile` and `fly-executor.toml.in` they
+deploy. It needs `fly`, the main app's name and key in `~/.config/grotz/app` and `key`, and for
 `deploy` Docker. It keeps the pool in `~/.config/grotz/pool` (mode 600), allows at most
 `GROTZ_MAX_EXECUTORS` (4), and waits until nobody builds before it restarts a machine. After a failure, run the
-same command again: it does what is left. `--dry-run` first reads from Fly and prints what would change.
+same command again: it does what is left. An executor that this `fly` doesn't see isn't destroyed: `count` refuses, and
+with `--yes` forgets it and says so. `--dry-run` first reads from Fly and prints what would change.
 A new executor gets a 40 GB volume, a private flycast address and no public one. `CACHE_BYTES` follows
 from the size of the volume that is there: 85% of it, less the 4 GB for actions.
 
@@ -595,7 +598,9 @@ sed -n 's/^executors=//p' ~/.config/grotz/pool | tr -d '\n' | gh secret set FLY_
 fly tokens create org --expiry 8760h | gh secret set FLY_API_TOKEN --repo "$repo" # for every app of the organization
 ```
 
-Set `FLY_EXECUTORS` again when the pool changes. An executor that was left on an old image would mix two
+Set `FLY_EXECUTORS` again when the pool changes. With executors, `deploy.yml` first builds `grotz` from the commit that it
+deploys, with the toolchain and crates that the commit pins; if that fails, nothing is deployed. Without them it needs only
+`wait-idle.sh`. An executor that was left on an old image would mix two
 compilers' results, so each wake request names the main machine's image, and an executor with another one
 answers 409 and stops. One deployed before this check existed doesn't.
 

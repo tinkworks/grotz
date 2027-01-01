@@ -35,18 +35,18 @@ fn a_new_tenant_needs_nothing_on_the_app() {
 fn the_list_has_a_change_before_the_app_does_and_forgets_the_old_marker_last() {
     let plan = of("marker GROTZ_LIST_1_ab\na/b 1 live\nc/d 4 revoked\n", Change::RotateKey, "a/b").unwrap();
     let old = markers(&["GROTZ_LIST_1_ab"]);
-    let new = NewMarker { marker: "GROTZ_LIST_2_cd".parse().unwrap(), beside: old.clone() };
+    let new = NewMarker { marker: "GROTZ_LIST_2_cd".parse().unwrap(), beside: old.clone(), earlier: Markers::new() };
     let list = |text: &str| Step::WriteTenants(Tenants::parse(text).unwrap());
     assert_eq!(
         plan.steps,
         [
             list("marker GROTZ_LIST_1_ab\nmarker GROTZ_LIST_2_cd next\na/b 2 live rotate-key\nc/d 4 revoked\n"),
             Step::WaitUntilIdle,
-            Step::CheckBefore(old.clone()),
+            Step::CheckBefore(new.clone()),
             Step::SetSecret { name: "GROTZ_REVOKED", value: Secret::new("a/b=2,c/d"), marker: Some(new.clone()) },
             Step::CheckAfter(new),
             list("marker GROTZ_LIST_1_ab\nmarker GROTZ_LIST_2_cd\na/b 2 live\nc/d 4 revoked\n"),
-            Step::RemoveMarkers(old),
+            Step::RemoveMarkers { old, late: Markers::new() },
             list("marker GROTZ_LIST_2_cd\na/b 2 live\nc/d 4 revoked\n"),
         ]
     );
@@ -70,13 +70,16 @@ fn what_is_refused() {
     assert_eq!(of("a/b 2147483647 live\n", Change::RotateKey, "a/b"), Err(Refusal::TooMany));
     // Who isn't in the list is revoked all the same: its first key would work.
     assert_eq!(secrets(&of("", Change::Remove, "a/b").unwrap()), ["a/b"]);
-    assert_eq!(of("a/b 0 revoked\n", Change::Remove, "a/b").unwrap().steps, [] as [Step; 0]);
+    // Who is revoked here already is revoked again: another machine may have added it since.
+    assert_eq!(secrets(&of("a/b 0 revoked\n", Change::Remove, "a/b").unwrap()), ["a/b"]);
 
     let (none, one) = (Markers::new(), markers(&["GROTZ_LIST_1_ab"]));
     let list = |text: &str| Tenants::parse(text);
     assert!(newest(None, false, &none).is_ok());
     assert_eq!(newest(None, true, &none), Err(Refusal::NoFile));
     assert_eq!(newest(None, false, &one), Err(Refusal::NoFile));
+    assert_eq!(newest(list(""), true, &none), Err(Refusal::NoFile), "an empty file");
+    assert_eq!(newest(list(""), false, &none), Ok(Tenants::default()));
     assert!(newest(list("a/b 0 revoked\n"), true, &none).is_ok(), "the first change with markers");
     assert!(matches!(newest(list("a/b 0 revoked\n"), true, &one), Err(Refusal::OlderCopy(_))));
     assert_eq!(newest(list("marker GROTZ_LIST_1_ab\n"), true, &none), Err(Refusal::MarkerLost));
@@ -116,6 +119,8 @@ struct Model {
     /// The keys that the app once took and then didn't.
     ended: BTreeSet<(Tenant, Generation)>,
     names: [Tenant; 2],
+    /// What Fly lists instead of the markers that are there, for so many looks.
+    lag: Option<(Markers, usize)>,
 }
 
 impl Model {
@@ -131,7 +136,13 @@ impl Model {
             made: 0,
             ended: BTreeSet::new(),
             names,
+            lag: None,
         }
+    }
+
+    /// The markers as Fly lists them now.
+    fn listed(&self) -> Markers {
+        self.lag.as_ref().map_or_else(|| self.markers.clone(), |(old, _)| old.clone())
     }
 
     /// The generation whose key the app takes now.
@@ -142,8 +153,9 @@ impl Model {
     /// What a command here would do now, as `tenant::change` asks for it.
     fn plan(&mut self, change: Change, tenant: &Tenant, now: bool) -> Result<Plan, Refusal> {
         self.made += 1;
-        let tenants = newest(self.files[self.here].clone(), self.app.is_some(), &self.markers)?;
-        plan(&tenants, change, tenant, &Given { markers: &self.markers, random: &format!("{:x}", self.made), now })
+        let markers = self.listed();
+        let tenants = newest(self.files[self.here].clone(), self.app.is_some(), &markers)?;
+        plan(&tenants, change, tenant, &Given { markers: &markers, random: &format!("{:x}", self.made), now })
     }
 }
 
@@ -169,7 +181,7 @@ impl World for Model {
                     }
                 }
             }
-            Step::RemoveMarkers(old) => self.markers.retain(|marker| !old.contains(marker)),
+            Step::RemoveMarkers { old, .. } => self.markers.retain(|marker| !old.contains(marker)),
             Step::WaitUntilIdle | Step::CheckBefore(_) | Step::CheckAfter(_) | Step::KeepRoot { .. } => {}
         }
         if self.stop == Stop::After(now) { Err(Error::new("after")) } else { Ok(()) }
@@ -181,9 +193,54 @@ impl World for Model {
         if matches!(self.stop, Stop::Before(at) | Stop::After(at) if at == now) {
             Err(Error::new("check"))
         } else {
-            Ok(self.markers.clone())
+            let listed = self.listed();
+            self.lag = self.lag.take().filter(|(_, looks)| *looks > 1).map(|(old, looks)| (old, looks - 1));
+            Ok(listed)
         }
     }
+}
+
+/// `fly` fails after it has set the list, and Fly's list of secrets is behind for so many looks. The command is run until
+/// it says that it is done, and another one after it: neither ever takes this machine's own markers for another's.
+#[test]
+fn a_marker_that_shows_late_is_no_other_machines() {
+    for looks in 2..=8 {
+        for start in ["a/b 0 live\n", "marker GROTZ_LIST_1_ab\na/b 0 live\n"] {
+            let mut model = Model::new();
+            model.files[0] = Tenants::parse(start);
+            model.markers = model.files[0].as_ref().unwrap().on_app().clone();
+            model.lag = Some((model.markers.clone(), looks));
+            let tenant: Tenant = "a/b".parse().unwrap();
+            let first = model.plan(Change::RotateKey, &tenant, true).unwrap();
+            let set = first.steps.iter().position(|step| matches!(step, Step::SetSecret { .. })).unwrap();
+            model.stop = Stop::After(set);
+            assert_eq!(take(&first.steps, &mut model).unwrap_err().seen, Some(Seen::NotSet), "{start:?} {looks}");
+            model.stop = Stop::Nowhere;
+            for change in [Change::RotateKey, Change::Remove] {
+                let plan = loop {
+                    let plan = model.plan(change, &tenant, true).unwrap_or_else(|refusal| panic!("{start:?} {looks}: {refusal:?}"));
+                    match take(&plan.steps, &mut model) {
+                        Ok(()) => break plan,
+                        Err(at) => assert_eq!(at.seen, Some(Seen::NotSet), "{start:?} {looks} {change:?}: {at:?}"),
+                    }
+                };
+                assert_eq!(model.works(&tenant), plan.generation);
+                assert_eq!(model.markers.len(), 1, "no marker is left behind");
+                assert_eq!(model.files[0].as_ref().unwrap().on_app(), &model.markers);
+            }
+        }
+    }
+}
+
+/// The app always gets the whole list, so a change also finishes those of others that had stopped.
+#[test]
+fn a_change_names_the_others_that_it_finishes() {
+    let text = "a/b 0 live\nc/d 1 revoked remove\ne/f 2 live rotate-key\ng/h 3 live add\ni/j 4 revoked\n";
+    let others = [("c/d", Change::Remove), ("e/f", Change::RotateKey), ("g/h", Change::Add)];
+    let others = others.map(|(tenant, change)| (tenant.parse().unwrap(), change));
+    assert_eq!(of(text, Change::RotateKey, "a/b").unwrap().others, others);
+    assert_eq!(of(text, Change::Remove, "c/d").unwrap().others, others[1..], "but not its own");
+    assert_eq!(of(text, Change::Add, "k/l").unwrap().others, [], "the first key sets nothing");
 }
 
 /// One file of two, made as `tenant::merge` tells a person to.

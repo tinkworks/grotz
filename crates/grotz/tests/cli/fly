@@ -1,0 +1,74 @@
+#!/bin/bash
+# A stand-in for `fly` that keeps its apps in the directory $FAKE, so that nothing leaves this machine. Needs jq.
+#
+# An app is a directory in $FAKE/apps with machine, volumes, ips and secrets, as fly's JSON. Every call is a line in
+# $FAKE/log, and what an import reads follows it. FAKE_FAIL is the beginning of a call that fails, and FAKE_HALF of one
+# that fails once it is done. With a file `lag` in an app, its list of secrets is the one in there. FAKE_BLIND is a secret
+# after whose import the list can't be read, and FAKE_MEANWHILE one that somebody else sets while this waits.
+# shellcheck disable=SC2016 # jq's variables
+set -euo pipefail
+echo "$*" >> "$FAKE/log"
+fails() { [[ -n $2 && "$1 " == "$2 "* ]]; }
+if fails "$*" "${FAKE_FAIL:-}"; then
+  echo "fly: $* failed" >&2
+  exit 1
+fi
+app="" config="" image=""
+args=("$@")
+for ((i = 0; i < $#; i++)); do
+  case ${args[i]} in
+    --app) app=$FAKE/apps/${args[i + 1]} ;;
+    --config) config=${args[i + 1]} ;;
+    --image) image=${args[i + 1]} ;;
+  esac
+done
+# change FILE ARGS...: FILE of the app, through jq.
+change() {
+  local file=$app/$1
+  shift
+  jq "$@" "$file" > "$file.new"
+  mv "$file.new" "$file"
+}
+case "$1 ${2:-}" in
+  'apps list') find "$FAKE/apps" -mindepth 1 -maxdepth 1 -exec basename {} \; | jq -R '{Name: .}' | jq -s . ;;
+  'apps create')
+    mkdir "$FAKE/apps/$3"
+    for file in machine volumes ips secrets; do echo '[]' > "$FAKE/apps/$3/$file"; done ;;
+  'apps destroy') rm -r "${FAKE:?}/apps/$3" ;;
+  'machine list')
+    cat "$app/machine"
+    if [[ -n ${FAKE_MEANWHILE:-} ]]; then change secrets --arg name "$FAKE_MEANWHILE" '. + [{name: $name}]'; fi ;;
+  'machine start' | 'machine wait') ;;
+  'volumes list') cat "$app/volumes" ;;
+  'volumes create') echo "[{\"name\":\"$3\",\"size_gb\":40,\"state\":\"created\"}]" > "$app/volumes" ;;
+  'ips list') cat "$app/ips" ;;
+  'ips allocate-v6') change ips '. + [{"Type":"private_v6","Address":"fdaa:f::1"}]' ;;
+  'ips release') change ips --arg a "$3" 'map(select(.Address != $a))' ;;
+  'secrets list') if [[ -e $app/lag ]]; then cat "$app/lag"; else cat "$app/secrets"; fi ;;
+  'secrets import')
+    while IFS= read -r line; do
+      echo "  stdin: $line" >> "$FAKE/log"
+      change secrets --arg name "${line%%=*}" 'map(select(.name != $name)) + [{name: $name, digest: "abc"}]'
+      if [[ ${line%%=*} == "${FAKE_BLIND:-}" ]]; then echo broken > "$app/lag"; fi
+    done ;;
+  'secrets unset') change secrets --arg names "$*" 'map(select(.name | IN($names | split(" ")[]) | not))' ;;
+  'ssh console') echo "$(printf 'a%.0s' {1..64})  /etc/image-id" ;;
+  deploy*)
+    if [[ -n $image ]]; then
+      cp "$config" "$app/toml"
+      ip=$(jq -r '.[0].private_ip // empty' "$app/machine")
+      env=$(sed -nE 's/^  ([A-Z_]+) = (".*")$/"\1": \2/p' "$config" | paste -sd, -)
+      echo "[{\"id\":\"e\",\"state\":\"stopped\",\"private_ip\":\"${FAKE_IP:-${ip:-fdaa::$(basename "$app")}}\",
+        \"config\":{\"image\":\"$image@sha256:1\",\"env\":{$env}}}]" > "$app/machine"
+    else
+      echo x >> "$FAKE/deploys"
+      change machine --arg image "registry/main:$(($(wc -l < "$FAKE/deploys")))" '.[0].config.image = $image'
+    fi ;;
+  *)
+    echo "the fake fly doesn't know: $*" >&2
+    exit 1 ;;
+esac
+if fails "$*" "${FAKE_HALF:-}"; then
+  echo "fly: $* failed after it was done" >&2
+  exit 1
+fi
