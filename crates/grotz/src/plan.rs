@@ -50,15 +50,15 @@ pub(crate) enum Step {
     WriteTenants(Tenants),
     /// A step that restarts the machine follows, and a build that runs would lose it.
     WaitUntilIdle,
-    /// Go on only if the app has these markers and no others: another command may have changed it, as the lock is
-    /// for this machine only.
-    CheckBefore(Markers),
+    /// Go on only if the app has the markers that this one is to be set beside, and none that the file doesn't know:
+    /// another command may have changed it, as the lock is for this machine only.
+    CheckBefore(NewMarker),
     /// Set a secret of the app, and a marker in the same call, which restarts its machine.
     SetSecret { name: &'static str, value: Secret, marker: Option<NewMarker> },
     /// Go on only if the app shows that this was set, and nothing from another machine.
     CheckAfter(NewMarker),
-    /// Remove the markers of older lists. No machine needs to know.
-    RemoveMarkers(Markers),
+    /// Remove the markers of older lists, and those of `late` that the app has. No machine needs to know.
+    RemoveMarkers { old: Markers, late: Markers },
 }
 
 /// A marker to set, on an app that has those `beside` it.
@@ -66,6 +66,9 @@ pub(crate) enum Step {
 pub(crate) struct NewMarker {
     pub(crate) marker: Marker,
     pub(crate) beside: Markers,
+    /// Those of changes that weren't finished, which the app doesn't show. Fly's list can be behind, so they can still
+    /// appear, and then they are no other machine's.
+    pub(crate) earlier: Markers,
 }
 
 /// What the app's markers say about a `SetSecret`.
@@ -78,8 +81,18 @@ pub(crate) enum Seen {
 }
 
 impl NewMarker {
+    /// The markers that differ from what the app must have before this one is set.
+    pub(crate) fn unexpected<'m>(&'m self, now: &'m Markers) -> impl Iterator<Item = &'m Marker> {
+        now.symmetric_difference(&self.beside).filter(|marker| !self.earlier.contains(marker))
+    }
+
+    /// Those that another machine set.
+    pub(crate) fn others<'m>(&'m self, now: &'m Markers) -> impl Iterator<Item = &'m Marker> {
+        now.iter().filter(|marker| **marker != self.marker && !self.beside.contains(marker) && !self.earlier.contains(marker))
+    }
+
     pub(crate) fn seen(&self, now: &Markers) -> Seen {
-        if now.iter().any(|marker| *marker != self.marker && !self.beside.contains(marker)) {
+        if self.others(now).next().is_some() {
             Seen::Clash
         } else if now.contains(&self.marker) {
             Seen::Set
@@ -100,15 +113,16 @@ impl Step {
             Self::KeepRoot { file, .. } => Some(format!("openssl rand -hex 32 > {}", quoted(&file.display().to_string()))),
             Self::WriteTenants(_) => None,
             Self::WaitUntilIdle => Some("wait-idle.sh '<redacted>'".to_owned()),
-            Self::CheckBefore(expected) => Some(shown_check(expected)),
+            Self::CheckBefore(new) => Some(shown_check(&new.beside)),
             Self::CheckAfter(new) => Some(shown_check(&new.with_beside())),
             Self::SetSecret { name, marker, .. } => {
                 let marker = marker.as_ref().map_or(String::new(), |marker| format!("{}=1\\n", marker.marker.pattern()));
                 Some(format!("printf '{name}=%s\\n{marker}' '<redacted>' | fly secrets import --app '<redacted>'"))
             }
-            Self::RemoveMarkers(markers) => {
-                let names: Vec<String> = markers.iter().map(Marker::pattern).collect();
-                Some(format!("fly secrets unset --stage --app '<redacted>' {}", names.join(" ")))
+            Self::RemoveMarkers { old, late } => {
+                let names: Vec<String> = old.union(late).map(Marker::pattern).collect();
+                let late = if late.is_empty() { "" } else { " # those that the app has" };
+                Some(format!("fly secrets unset --stage --app '<redacted>' {}{late}", names.join(" ")))
             }
         }
     }
@@ -121,7 +135,7 @@ fn shown_check(expected: &Markers) -> String {
 }
 
 /// As one word for a shell.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%=".contains(c);
     if !text.is_empty() && text.chars().all(plain) { text.to_owned() } else { format!("'{}'", text.replace('\'', r"'\''")) }
 }
@@ -132,6 +146,9 @@ pub(crate) struct Plan {
     pub(crate) steps: Vec<Step>,
     /// The generation whose key works then, or `None` if none does.
     pub(crate) generation: Option<Generation>,
+    /// The other tenants whose keys it changes, as the app always gets the whole list: those with a change that had
+    /// stopped.
+    pub(crate) others: Vec<(Tenant, Change)>,
 }
 
 /// Why a change isn't made.
@@ -153,7 +170,8 @@ pub(crate) enum Refusal {
 
 /// The list to change: the file's, if nothing newer is on the app.
 pub(crate) fn newest(file: Option<Tenants>, revoked_is_set: bool, markers: &Markers) -> Result<Tenants, Refusal> {
-    let Some(tenants) = file else {
+    // An empty file is as good as none.
+    let Some(tenants) = file.filter(|tenants| !tenants.is_empty()) else {
         return if revoked_is_set || !markers.is_empty() { Err(Refusal::NoFile) } else { Ok(Tenants::default()) };
     };
     match tenants.fits(markers) {
@@ -180,7 +198,8 @@ pub(crate) struct Given<'a> {
 /// from working. So the list file has each change before the app does, and a change that is not finished is finished
 /// with the same generation. The marker is a new one each time, and the file knows it before the app has it.
 ///
-/// What is so in the file already is still set on the app if the app may have another list.
+/// What is so in the file already is still set on the app if the app may have another list. A removal always is: Fly's
+/// list of markers can be behind, and another machine may just have added the tenant again.
 pub(crate) fn plan(tenants: &Tenants, change: Change, tenant: &Tenant, given: &Given<'_>) -> Result<Plan, Refusal> {
     let entry = tenants.get(tenant);
     let next = |entry: Entry| entry.generation.next().ok_or(Refusal::TooMany);
@@ -190,11 +209,11 @@ pub(crate) fn plan(tenants: &Tenants, change: Change, tenant: &Tenant, given: &G
         (Change::Add, None) => {
             let first = Entry { generation: Generation::FIRST, revoked: false, unfinished: None };
             let steps = vec![Step::WriteTenants(tenants.with(tenant, first))];
-            return Ok(Plan { steps, generation: Some(first.generation) });
+            return Ok(Plan { steps, generation: Some(first.generation), others: Vec::new() });
         }
         (Change::Add, Some(entry)) if entry.revoked => live(next(entry)?),
         (Change::Add, Some(entry)) if entry.unfinished.is_none() && !tenants.is_unfinished() => {
-            return Ok(Plan { steps: Vec::new(), generation: Some(entry.generation) });
+            return Ok(Plan { steps: Vec::new(), generation: Some(entry.generation), others: Vec::new() });
         }
         // Finished, as what it was.
         (Change::Add, Some(entry)) => entry,
@@ -202,31 +221,31 @@ pub(crate) fn plan(tenants: &Tenants, change: Change, tenant: &Tenant, given: &G
         (Change::RotateKey, Some(entry)) if entry.revoked => return Err(Refusal::IsRevoked),
         (Change::RotateKey, Some(entry)) if entry.unfinished == Some(change) => entry,
         (Change::RotateKey, Some(entry)) => live(next(entry)?),
-        (Change::Remove, Some(Entry { revoked: true, unfinished: None, .. })) if !tenants.is_unfinished() => {
-            return Ok(Plan { steps: Vec::new(), generation: None });
-        }
         (Change::Remove, entry) => {
             let generation = entry.map_or(Generation::FIRST, |entry| entry.generation);
             Entry { generation, revoked: true, unfinished: Some(change) }
         }
     };
-    let marker = Marker::after(given.markers, given.random).ok_or(Refusal::TooMany)?;
+    let earlier = tenants.unseen(given.markers);
+    let marker = Marker::after(given.markers | &earlier, given.random).ok_or(Refusal::TooMany)?;
+    let others = tenants.iter().filter(|(other, _)| *other != tenant);
+    let others = others.filter_map(|(other, entry)| Some((other.clone(), entry.unfinished?))).collect();
     let after = tenants.with(tenant, new).setting(given.markers, &marker);
     let revoked = after.revoked();
-    let new = NewMarker { marker: marker.clone(), beside: given.markers.clone() };
+    let new = NewMarker { marker: marker.clone(), beside: given.markers.clone(), earlier: earlier.clone() };
 
     let mut steps = vec![Step::WriteTenants(after.clone())];
     steps.extend((!given.now).then_some(Step::WaitUntilIdle));
-    steps.push(Step::CheckBefore(given.markers.clone()));
+    steps.push(Step::CheckBefore(new.clone()));
     steps.push(Step::SetSecret { name: "GROTZ_REVOKED", value: Secret::new(revoked.to_string()), marker: Some(new.clone()) });
     steps.push(Step::CheckAfter(new.clone()));
-    if !given.markers.is_empty() {
+    if !given.markers.is_empty() || !earlier.is_empty() {
         // The change is live from here on, whatever becomes of the old markers.
-        steps.push(Step::WriteTenants(after.finished(new.with_beside())));
-        steps.push(Step::RemoveMarkers(given.markers.clone()));
+        steps.push(Step::WriteTenants(after.finished(&new.with_beside() | &earlier)));
+        steps.push(Step::RemoveMarkers { old: given.markers.clone(), late: earlier });
     }
     steps.push(Step::WriteTenants(after.finished(Markers::from([marker]))));
-    Ok(Plan { steps, generation: revoked.generation(tenant) })
+    Ok(Plan { steps, generation: revoked.generation(tenant), others })
 }
 
 #[cfg(test)]

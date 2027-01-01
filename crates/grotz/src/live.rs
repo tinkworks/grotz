@@ -2,9 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::files;
-use crate::fly::Fly;
+use crate::fly::{Fly, When};
 use crate::idle;
-use crate::plan::{NewMarker, Seen, Step};
+use crate::plan::{Seen, Step};
 use crate::secret::Secret;
 use crate::settings::Settings;
 use crate::tenants::{Marker, Markers};
@@ -36,17 +36,29 @@ pub(crate) fn take<'s>(steps: &'s [Step], world: &mut impl World) -> Result<(), 
 pub(crate) fn take_one<'s>(step: &'s Step, world: &mut impl World) -> Result<(), Stopped<'s>> {
     let halt = |error, seen| Err(Stopped { step, error, seen });
     match step {
-        Step::CheckBefore(expected) => match world.markers() {
-            Ok(now) if now == *expected => Ok(()),
-            Ok(now) => halt(changed(&now, expected), None),
+        Step::CheckBefore(new) => match world.markers() {
+            Ok(now) if new.unexpected(&now).next().is_none() => Ok(()),
+            Ok(now) => halt(Error::new(format!("another machine is changing the app's list: {}", listed(new.unexpected(&now)))), None),
             Err(error) => halt(error, None),
         },
         Step::CheckAfter(new) => match world.markers().map(|now| (new.seen(&now), now)) {
             Ok((Seen::Set, _)) => Ok(()),
             Ok((Seen::NotSet, _)) => halt(Error::new("fly set the secrets, but doesn't list them yet"), Some(Seen::NotSet)),
-            Ok((Seen::Clash, now)) => halt(clash(new, &now), Some(Seen::Clash)),
+            Ok((Seen::Clash, now)) => {
+                let why = format!("another machine set its list too: {}", listed(new.others(&now)));
+                halt(Error::new(why), Some(Seen::Clash))
+            }
             Err(error) => halt(error, None),
         },
+        // To remove one that isn't there could fail.
+        Step::RemoveMarkers { old, late } if !late.is_empty() => {
+            let now = world.markers().or_else(|error| halt(error, None).map(|()| Markers::new()))?;
+            let old: Markers = old | &(late & &now);
+            if old.is_empty() {
+                return Ok(());
+            }
+            world.step(&Step::RemoveMarkers { old, late: Markers::new() }).or_else(|error| halt(error, None))
+        }
         _ => world.step(step).or_else(|error| {
             // `fly` also fails after it has set a secret, when it can't restart the machine. So look.
             let Step::SetSecret { marker: Some(new), .. } = step else { return halt(error, None) };
@@ -56,14 +68,8 @@ pub(crate) fn take_one<'s>(step: &'s Step, world: &mut impl World) -> Result<(),
     }
 }
 
-fn changed(now: &Markers, expected: &Markers) -> Error {
-    let names: Vec<String> = now.symmetric_difference(expected).map(Marker::to_string).collect();
-    Error::new(format!("another machine is changing the app's list: {}", names.join(" ")))
-}
-
-fn clash(new: &NewMarker, now: &Markers) -> Error {
-    let others = now.iter().filter(|marker| **marker != new.marker && !new.beside.contains(marker));
-    Error::new(format!("another machine set its list too: {}", others.map(Marker::to_string).collect::<Vec<_>>().join(" ")))
+fn listed<'m>(markers: impl Iterator<Item = &'m Marker>) -> String {
+    markers.map(Marker::to_string).collect::<Vec<_>>().join(" ")
 }
 
 /// The files here, and the app on Fly.
@@ -89,9 +95,10 @@ impl World for Live<'_> {
                 // Its name says it all.
                 let nothing = Secret::new("1");
                 let marker = marker.as_deref().map(|name| (name, &nothing));
-                self.fly.set_secrets(&self.app, &[Some((*name, value)), marker].into_iter().flatten().collect::<Vec<_>>())
+                self.fly.set_secrets(&self.app, When::Now, &[Some((*name, value)), marker].into_iter().flatten().collect::<Vec<_>>())
             }
-            Step::RemoveMarkers(markers) => self.fly.unset_secrets(&self.app, &markers.iter().map(Marker::to_string).collect::<Vec<_>>()),
+            // `take_one` has looked which of the others are there.
+            Step::RemoveMarkers { old, .. } => self.fly.unset_secrets(&self.app, &old.iter().map(Marker::to_string).collect::<Vec<_>>()),
         }
     }
 

@@ -1,7 +1,5 @@
-//! Runs the built program with a stand-in for `fly`. What a user sees of each command is in `test/tenant.sh`; here is
-//! what it does when it is stopped, and with its files.
-
-#![expect(clippy::unwrap_used, reason = "these are tests, and clippy only knows that of functions marked as one")]
+//! What `grotz tenant` does when it is stopped, and with its files. It has a smaller stand-in for `fly`, which each test
+//! gives its own part.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -85,7 +83,7 @@ fn stopped_while_it_waits_it_gives_the_lock_back_and_can_be_finished() {
     let mut child = home.command("rotate-key a/b").spawn().unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     assert!(lines.any(|line| line.unwrap().contains("a machine is running")));
-    assert!(err(&home.run("add c/d")).contains("another grotz or tenant.sh is changing"), "the lock is held");
+    assert!(err(&home.run("add c/d")).contains("another grotz is changing"), "the lock is held");
     terminate(&child);
     assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
     assert!(!home.config("revoked.lock").exists());

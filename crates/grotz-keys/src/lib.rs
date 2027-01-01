@@ -221,13 +221,30 @@ mod tests {
 
     const ROOT: &str = "0123456789abcdef0123456789abcdef";
 
-    /// RFC 4231, test case 2: the primitive is HMAC-SHA256.
+    /// RFC 4231, test cases 1, 2 and 6: the primitive is HMAC-SHA256.
     #[test]
     fn hmac_sha256_is_the_one_of_rfc_4231() {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, b"Jefe");
-        let tag = hmac::sign(&key, b"what do ya want for nothing?");
-        let want = [0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e];
-        assert_eq!(tag.as_ref()[..8], want);
+        for (key, message, want) in [
+            (&[0x0b; 20][..], "Hi There", [0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53]),
+            (b"Jefe", "what do ya want for nothing?", [0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e]),
+            // A key longer than a block.
+            (&[0xaa; 131], "Test Using Larger Than Block-Size Key - Hash Key First", [0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f]),
+        ] {
+            let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), message.as_bytes());
+            assert_eq!(tag.as_ref()[..8], want, "{message}");
+        }
+    }
+
+    /// As `printf %s MESSAGE | openssl dgst -sha256 -hmac ROOT` has them, for roots shorter than a block, as long and longer.
+    #[test]
+    fn keys_are_openssls_for_roots_of_any_length() {
+        for (root, key) in [
+            ("throwaway-key-of-32-characters!!".to_owned(), "16dfb8daf98c35b4b3c9512b46728abec737ed7ff51df652ce7396ce75d3a942"),
+            ("k".repeat(64), "431a0d8ac613046036caf4465b8b3890750f0329c8b8c26975cd5b05e13c33ef"),
+            ("L~\"".repeat(40), "b2cb1d44a4951e3a409cd570dc121606353e0ccad23328ee9a363933966aaaba"),
+        ] {
+            assert_eq!(Root::new(&root).unwrap().key(&"a/b".parse().unwrap(), Generation::FIRST).expose(), key);
+        }
     }
 
     /// Computed apart from this code, with Python's `hmac` and `hashlib`. The first is the vector of mek

@@ -1,5 +1,5 @@
-//! Waits until nobody builds on an app, as `wait-idle.sh` does for the deploy workflow: its machine stops by itself
-//! after `IDLE_MINUTES` (fly.toml) without a call, and a build that runs would lose a machine that restarts.
+//! Waits until nobody builds on an app: its machine stops by itself after `IDLE_MINUTES` (fly.toml) without a call, and
+//! a build that runs would lose a machine that restarts. `wait-idle.sh` has the same rules for the deploy workflow.
 
 use std::thread;
 use std::time::Duration;
@@ -31,25 +31,34 @@ pub(crate) fn wait(fly: &Fly, app: &Secret, pause: Duration) -> Result<()> {
             _ => {}
         }
     }
-    Err(Error::new("wait-idle: not idle within 60 minutes, so nothing was changed on the app"))
+    Err(Error::new("wait-idle: not idle within 60 minutes, so nothing was done to that app"))
 }
 
-/// Whether any machine in `fly machine list --json` runs, or is in any state but asleep. `None` if it isn't a list.
+/// The states in which a machine runs nothing and begins nothing by itself (<https://fly.io/docs/machines/machine-states>).
+/// A machine that failed is one: to wait for it would hold up the deploy that repairs it. `created` is not: Fly shows it
+/// for a moment in an update, and then the machine starts.
+const AT_REST: [&str; 8] = ["stopped", "suspended", "archived", "failed", "launch_failed", "destroyed", "replaced", "migrated"];
+
+/// Whether any machine in `fly machine list --json` is in any state but those. `None` if it isn't a list.
 fn awake(json: &str) -> Option<bool> {
     let machines: Value = serde_json::from_str(json).ok()?;
-    Some(machines.as_array()?.iter().any(|m| !matches!(m["state"].as_str(), Some("stopped" | "suspended"))))
+    Some(machines.as_array()?.iter().any(|m| !m["state"].as_str().is_some_and(|state| AT_REST.contains(&state))))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::awake;
+    use super::{AT_REST, awake};
 
     #[test]
-    fn only_a_list_of_sleeping_machines_is_idle() {
+    fn only_a_list_of_machines_at_rest_is_idle() {
         assert_eq!(awake("[]"), Some(false));
         assert_eq!(awake(r#"[{"state":"stopped"},{"state":"suspended"}]"#), Some(false));
-        assert_eq!(awake(r#"[{"state":"stopped"},{"state":"started"}]"#), Some(true));
-        assert_eq!(awake(r#"[{"state":"stopping"}]"#), Some(true));
+        for state in AT_REST {
+            assert_eq!(awake(&format!(r#"[{{"state":"{state}"}}]"#)), Some(false), "{state}");
+        }
+        for state in ["created", "started", "starting", "stopping", "replacing", "updating", "restarting", "unheard-of"] {
+            assert_eq!(awake(&format!(r#"[{{"state":"stopped"}},{{"state":"{state}"}}]"#)), Some(true), "{state}");
+        }
         assert_eq!(awake(r#"[{"id":"no state"}]"#), Some(true));
         for unreadable in ["", "{}", "null", "Error: no"] {
             assert_eq!(awake(unreadable), None, "{unreadable:?}");

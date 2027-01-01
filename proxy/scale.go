@@ -335,7 +335,7 @@ func wake() error {
 	return lines.Err()
 }
 
-var errOtherImage = errors.New("it has another image than this machine: redeploy it (pool.sh deploy)")
+var errOtherImage = errors.New("it has another image than this machine: redeploy it (grotz pool deploy)")
 
 // imageID is the sha256 of an image's /etc/image-id, which names all that can change a result.
 func imageID(path string) (string, error) {

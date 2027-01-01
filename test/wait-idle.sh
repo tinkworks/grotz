@@ -39,12 +39,17 @@ stopped='[{"state":"stopped"}]'
 started='[{"state":"started"}]'
 run 0 1 "$stopped"
 run 0 1 '[]'
-run 0 1 '[{"state":"suspended"}]'
+# A machine that failed runs no build, and a deploy is what repairs it.
+for state in suspended archived failed launch_failed destroyed replaced migrated; do run 0 1 "[{\"state\":\"$state\"}]"; done
+for state in created starting stopping replacing unheard-of; do run 0 2 "[{\"state\":\"$state\"}]" "$stopped"; done
 run 0 3 "$started" '[{"state":"stopping"}]' "$stopped"
 run 0 2 '[{"state":"stopped"},{"state":"started"}]' "$stopped"
 # A failed or unreadable list is not idleness.
 run 0 3 error 'not json' "$stopped"
+run 0 4 '{}' null '' "$stopped"
 # Busy to the end: the first look and two a minute.
 run 1 5 "$started"
+# The executors are deployed after the main app, so it can't say that nothing was deployed.
+[[ $out == *'not idle within 2 minutes, so nothing was done to that app'* ]] || { echo "test/wait-idle.sh: $out" >&2; exit 1; }
 run 1 5 error
 echo "test/wait-idle.sh: ok"

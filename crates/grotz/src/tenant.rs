@@ -1,31 +1,26 @@
 //! The commands for tenants: what they look at, refuse and say. What they change is in `plan`.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
 use std::path::Path;
 
 use grotz_keys::{Generation, Root, Tenant};
-use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::error::{Error, Result};
 use crate::files::{self, Lock};
 use crate::fly::Fly;
 use crate::live::{Live, Stopped, look, take};
 use crate::plan::{self, Change, Given, Refusal, Seen, Step};
-use crate::secret::Secret;
+use crate::pool;
+use crate::say;
+use crate::secret::{Secret, app_name, random_hex};
 use crate::settings::Settings;
 use crate::tenants::{Entry, Tenants};
 
 pub(crate) fn parse(name: &str) -> Result<Tenant> {
     if !name.contains('/') {
-        return Err(Error::new("a tenant is owner/repo; one without a slash has its own app, and tenant.sh still runs that"));
+        return Err(Error::new("a tenant is owner/repo; one without a slash has an app of its own, and can't be added or removed"));
     }
     name.parse().map_err(|e: grotz_keys::Invalid| Error::new(e.to_string()))
-}
-
-/// To stdout, where keys may go. Without a panic if nobody reads it.
-fn say(text: &str) -> Result<()> {
-    io::stdout().write_all(text.as_bytes()).map_err(|e| Error::new(format!("the answer can't be printed: {e}")))
 }
 
 /// The name of the shared app.
@@ -39,10 +34,9 @@ fn read_app(settings: &Settings, dry: bool) -> Result<Secret> {
         }
         None => return Err(Error::new(format!("no app name in {file}"))),
     };
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-        return Err(Error::new(format!("{file} does not hold an app name")));
-    }
-    Ok(Secret::new(name))
+    let app = app_name(&name).ok_or_else(|| Error::new(format!("{file} does not hold an app name")))?;
+    pool::refuse_executors(settings, [&app])?;
+    Ok(app)
 }
 
 /// The root, or `None` if there is no file.
@@ -128,13 +122,17 @@ pub(crate) fn change(settings: &Settings, dry: bool, change: Change, tenant: &Te
     }
     let given = Given { markers: &markers, random: &random_hex::<8>()?, now: settings.now };
     let plan = plan::plan(&tenants, change, tenant, &given).map_err(|refusal| refused(settings, tenant, &refusal))?;
-    if change == Change::Remove {
-        if plan.steps.is_empty() {
-            return say(&format!("grotz: {tenant} is revoked already\n"));
-        }
-        if !known {
-            eprintln!("grotz: {tenant} was not added here; revoking it all the same");
-        }
+    if change == Change::Remove && !known {
+        eprintln!("grotz: {tenant} was not added here; revoking it all the same");
+    }
+    for (other, unfinished) in &plan.others {
+        let key = match unfinished {
+            Change::Remove => "its key stops working".to_owned(),
+            Change::Add | Change::RotateKey => {
+                format!("any older key of it stops working, and 'grotz tenant show {other}' prints the new one")
+            }
+        };
+        eprintln!("grotz: this also finishes '{}', which had stopped: {key}", unfinished.line(other));
     }
     if dry {
         show_steps(&plan.steps)?;
@@ -143,7 +141,7 @@ pub(crate) fn change(settings: &Settings, dry: bool, change: Change, tenant: &Te
         match take(&plan.steps, &mut live) {
             Ok(()) => {}
             // The change is live, and the file says so.
-            Err(Stopped { step: Step::RemoveMarkers(_), error, .. }) => {
+            Err(Stopped { step: Step::RemoveMarkers { .. }, error, .. }) => {
                 let why = "the change is live. Only the marker of the list before it is still on the app; the next change removes it";
                 eprintln!("{}", error.meaning(why));
             }
@@ -164,7 +162,7 @@ fn refused(settings: &Settings, tenant: &Tenant, refusal: &Refusal) -> Error {
         Refusal::IsRevoked => format!("{tenant} is revoked; '{}' gives it a new key", Change::Add.line(tenant)),
         Refusal::TooMany => format!("{tenant}, or the list, has had as many changes as can be counted"),
         Refusal::NoFile => format!(
-            "the app has a list of revoked tenants but there is no {file}; copy that file here first, from the machine where \
+            "the app has a list of revoked tenants but there is no {file}, or nothing in it; copy that file here first, from the machine where \
              tenants were last changed (without it, revoked keys would work again)"
         ),
         Refusal::OlderCopy(marker) => format!(
@@ -185,7 +183,7 @@ fn refused(settings: &Settings, tenant: &Tenant, refusal: &Refusal) -> Error {
 }
 
 /// What to do when this machine's file and another's each may have what the other lacks. A test does what it says
-/// (`plan/tests.rs`, `merged`; `test/tenant.sh`).
+/// (`plan/tests.rs`, `merged`; `tests/cli/tenant.rs`).
 fn merge(settings: &Settings) -> String {
     format!(
         "Keep both machines' files, and make one of them:\n\
@@ -207,6 +205,7 @@ fn stopped(settings: &Settings, change: Change, tenant: &Tenant, at: Stopped<'_>
         Change::RotateKey | Change::Remove => format!("Until then the old key {works}."),
     };
     let finish = format!("It is kept in {file}; run '{line}' again to finish.");
+    let unsaid = "If another machine changed tenants at the same time, that doesn't show yet: it is said then.";
     let why = match (at.step, at.seen) {
         (Step::SetSecret { .. } | Step::CheckAfter(_), Some(Seen::Clash)) => format!(
             "another machine changed tenants at the same time, and the app has only one of the two lists, so a key that was \
@@ -219,18 +218,20 @@ fn stopped(settings: &Settings, change: Change, tenant: &Tenant, at: Stopped<'_>
             old_key("may still work")
         ),
         (Step::SetSecret { .. } | Step::CheckAfter(_), None) | (Step::CheckAfter(_), Some(_)) => format!(
-            "the change may NOT be live: GROTZ_REVOKED may be set or not, and the app's secrets don't show which. {} {finish}",
+            "the change may NOT be live: GROTZ_REVOKED may be set or not, and the app's secrets don't show which. {} {finish} {unsaid}",
             old_key("may still work")
         ),
+        // Not for sure: the list of secrets can be behind.
         (Step::SetSecret { .. }, Some(Seen::NotSet)) => format!(
-            "the change is NOT live: fly failed, and the app doesn't show that GROTZ_REVOKED was set. {} {finish}",
+            "the change is most likely NOT live: fly failed, and the app doesn't show that GROTZ_REVOKED was set, though what it \
+             shows can be a little behind. {} {finish} {unsaid}",
             old_key("still works")
         ),
         (Step::WaitUntilIdle | Step::CheckBefore(_), _) => {
             format!("the change is NOT live: GROTZ_REVOKED was not set. {} {finish}", old_key("still works"))
         }
         // These say it all.
-        (Step::KeepRoot { .. } | Step::WriteTenants(_) | Step::RemoveMarkers(_), _) => return at.error,
+        (Step::KeepRoot { .. } | Step::WriteTenants(_) | Step::RemoveMarkers { .. }, _) => return at.error,
     };
     at.error.meaning(why)
 }
@@ -298,14 +299,4 @@ pub(crate) fn init_root(settings: &Settings, dry: bool) -> Result<()> {
         at.error.meaning(format!("{what}. The root is kept in {root}; run 'grotz tenant init-root' again to finish."))
     })?;
     say(&format!("grotz: GROTZ_ROOT is set from {root}\n"))
-}
-
-/// Random bytes, in hex.
-fn random_hex<const BYTES: usize>() -> Result<String> {
-    let mut bytes = [0; BYTES];
-    SystemRandom::new().fill(&mut bytes).map_err(|_| Error::new("the system gave no random bytes"))?;
-    Ok(bytes.iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    }))
 }
