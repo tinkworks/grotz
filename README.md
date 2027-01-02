@@ -955,6 +955,10 @@ arrives (`[[services]]` in `fly-executor.toml.in`), so no Fly API token is on a 
 An executor takes a wake request only with the key (`GROTZ_KEY`, the main machine's), but Fly starts the
 machine for any connection from the organization's private network, so a machine without the key can
 make it run for its idle wait, never longer.
+An executor that starts while the main machine is down stops again: its worker gives up after about 40 seconds, and
+`start-executor.sh` ends one that hasn't connected after 100. Fly doesn't start it again (`policy = "never"`),
+only the next wake request does. Such a start empties its cache. A worker that has connected and still lists a big
+cache isn't stopped, however long that takes.
 
 An executor is woken for the builds that have an action waiting or running at that moment, and the main
 machine logs which. While one of them has an action open, the main machine asks the executor every 30

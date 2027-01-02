@@ -276,9 +276,14 @@ and whether it has the greeting, so either side can be from before it. Whatever 
 - `AllDeployed`: in the end every executor has the main machine's image, though the deploy waits until each sleeps.
 
 The last four are of a main machine that is replaced, or restarts during a build, finitely often. They assume of
-Buildfarm's worker that it gives up an action whose result it can't write, and that it ends if it doesn't reach Valkey
-as it starts (`.no-startends`). Nobody has tried the second (#140). `WorkServed` also assumes that a start which the
-main machine lets in succeeds in the end: a worker that ends at each start serves nothing. `proxy awake` takes a worker whose metrics it can't read for a busy one, without a limit.
+Buildfarm's worker that it gives up an action whose result it can't write. That a start ends which doesn't reach Valkey
+(`.no-startends`) is half Buildfarm's: its worker gave up by itself after 20 to 40 s with no main machine, with one whose
+ports are open but unread, and with one that went away during the start. But one that lost the network at the moment
+it subscribed was still waiting after 5 minutes (#140), so `start-executor.sh` ends a worker whose own port isn't open
+after 100 s. It opens that port before it lists its cache. `WorkServed` also assumes that a start which the main
+machine lets in succeeds in the end: a worker that ends at each start serves nothing. `proxy awake` takes a worker whose
+metrics it can't read for a busy one, without a limit: if it has opened its own port but fails to list its cache, the
+executor stays on.
 
 | Config | Without the rule |
 | --- | --- |
