@@ -60,13 +60,43 @@ redis() { timeout 60 valkey-cli -h 127.0.0.1 "$@"; }
 #   results would pass for new ones.
 # - If a start failed, the cache may be why, and the next start would fail too.
 # So the marker goes before anything uses the cache, and only an orderly stop puts it back.
-trap 'exit 0' TERM INT
+#
+# One line for each start: when, what became of the cache, and how the machine ended before it (#146). An end that
+# left no word is a crash, of the machine or of this script. Neither file may ever keep the machine from starting.
+starts=/data/starts.log
+last_end=/data/last-end
+noted=
+note_end() { { echo "$1" > "$last_end"; } 2> /dev/null || true; }
+note_start() {
+  { echo "$(date -u +%FT%TZ) cache=$1 before=$2" >> "$starts"; } 2> /dev/null || true
+  noted=yes
+  rm -f "$last_end" || true
+  if [[ $(wc -l < "$starts" 2> /dev/null || echo 0) -gt 2000 ]]; then
+    { tail -n 1000 "$starts" > "$starts.new" && mv "$starts.new" "$starts"; } 2> /dev/null || true
+  fi
+  sync -f /data || true
+}
+# Until the line is written nothing has changed, and the next start finds the same.
+trap 'if [[ -n $noted ]]; then note_end "stopped while it started"; fi; exit 0' TERM INT
 image=$(cat /etc/image-id)
 mark_clean() { echo "$image" > /data/clean && sync -f /data; }
 whole=
-if [[ -f /data/clean && $(cat /data/clean) == "$image" ]]; then
-  whole=yes
-  trap 'mark_clean || true; exit 0' TERM INT # until Buildfarm runs, nothing changes the cache
+before=
+if [[ -f /data/clean && $(cat /data/clean) == "$image" ]]; then whole=yes; fi
+if [[ -e $last_end ]]; then
+  before=$(cat "$last_end" 2> /dev/null || true)
+  # A full volume takes the file and not the words.
+  before=${before:-"an end that couldn't write down why"}
+elif [[ -f /data/clean ]]; then before="orderly stop"
+elif [[ -f $starts ]]; then before="crash, no word of why"
+else before="nothing known"; fi
+if [[ -f /data/clean && -z $whole ]]; then before+=", and another image"; fi
+# Before the cache is emptied, which takes a while: a stop in that time must not hide what came before.
+if [[ -n $whole ]]; then note_start kept "$before"; else note_start emptied "$before"; fi
+echo "start: before this: $before"
+if [[ -n $whole ]]; then
+  # Until Buildfarm runs, nothing changes the cache.
+  trap 'mark_clean || note_end "a stop that couldn'"'"'t save the cache"; exit 0' TERM INT
 fi
 rm -f /data/clean
 sync -f /data
@@ -127,6 +157,7 @@ stop_limit=100 # less than kill_timeout in fly.toml
 until [[ $(redis ping 2>&1) == PONG ]]; do
   if [[ ! -d /proc/$redis_pid || $SECONDS -ge $start_limit ]]; then
     echo "start: Valkey doesn't answer, so the next start is empty"
+    note_end "Valkey didn't answer"
     exit 1
   fi
   sleep 0.05
@@ -207,10 +238,12 @@ stop() {
     exit "$1"
   fi
   echo "start: stopped, but the cache could not be saved, so the next start is empty"
+  note_end "${ended_by:+$ended_by, and }a stop that couldn't save the cache"
   end_children || true
   exit "$1"
 }
 threads_pid=
+ended_by= # what ended by itself, if that is why this stops
 trap 'stop 0' TERM INT
 
 # threads NAME PID: writes down what the threads of a JVM are doing. The image has no jcmd, but a JVM
@@ -288,6 +321,7 @@ until ready; do
   for pid in "$redis_pid" "$server_pid" "$worker_pid"; do
     if [[ ! -d /proc/$pid || $SECONDS -ge $start_limit ]]; then
       echo "start: not ready after $SECONDS s, so the next start is empty"
+      note_end "not ready after $SECONDS s"
       exit 1 # not `stop`, which would keep the cache
     fi
   done
@@ -307,8 +341,19 @@ echo "start: ready after $SECONDS s"
 
 # The proxy ends with 0 when nobody has called for a while; then the machine stops until the next
 # call. Anything else that ends is a failure, and Fly starts the machine again.
-if wait -n -p ended "$redis_pid" "$server_pid" "$worker_pid" "$proxy_pid" && [[ $ended == "$proxy_pid" ]]; then
+status=0
+wait -n -p ended "$redis_pid" "$server_pid" "$worker_pid" "$proxy_pid" || status=$?
+if [[ $status == 0 && ${ended:-} == "$proxy_pid" ]]; then
   stop 0
 fi
-echo "start: something ended that shouldn't have"
+case ${ended:-} in
+  "$redis_pid") ended_by=Valkey ;;
+  "$server_pid") ended_by="Buildfarm's server" ;;
+  "$worker_pid") ended_by="Buildfarm's worker" ;;
+  "$proxy_pid") ended_by="the proxy" ;;
+  *) ended_by=something ;;
+esac
+ended_by+=" ended with $status"
+echo "start: something ended that shouldn't have: $ended_by"
+note_end "$ended_by"
 stop 1
