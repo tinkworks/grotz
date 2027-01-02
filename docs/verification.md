@@ -16,11 +16,12 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 
 | Spec | What it is of | What it claims | State of the code |
 | --- | --- | --- | --- |
-| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | the machine's side of `hold`, `flush`, `durable`, `reopen`, `limit` and `byname` is written (`proxy/drain.go`, `proxy/scale.go`), with one exception (below); the command isn't written ([#95](https://github.com/tinkworks/grotz/issues/95)) |
+| [`BlueGreen`](verification/BlueGreen.tla) | a deploy with two machines, its rerun, a rollback, the clean-up a day later | `OnlyTestedServe`, `SomebodyServes`, `FilesFollow`, `LostAlone`, `OneImage`, `RemovedSafely`, `Ends` | the machine's side of `hold`, `flush`, `durable`, `reopen`, `limit` and `byname` is written (`proxy/drain.go`, `proxy/scale.go`, `proxy/private.go`), with one exception (below); the command isn't written ([#95](https://github.com/tinkworks/grotz/issues/95)) |
 | [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers`, `NotBlamed` | as the code is, with one known flaw: `.lag-gone` ([#108](https://github.com/tinkworks/grotz/issues/108), 10) |
 | [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
 | [`R2Results`](verification/R2Results.tla) | an action's result in R2, its files there, and the days on which both go | `ServedHasFiles`, `KeptHasFiles`, `CheckedWhenServed` | as the code is ([#94](https://github.com/tinkworks/grotz/issues/94)) |
 | [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `CapKept`, `FewestFirst`, `TakeTurns`, `ShareServed`, `ShareAtOnce`, `EveryCallServed`, `HeldWakes` | in review ([#91](https://github.com/tinkworks/grotz/issues/91)) |
+| [`ExecutorLink`](verification/ExecutorLink.tla) | how an executor and the main machine agree on their image: the greeting on the private link, wake requests, a main machine that is replaced in place | `OneImage`, `OwnResults`, `OwnFiles`, `NotBlamed`, `WorkServed`, `UselessStops`, `StartEnds`, `AllDeployed` | as the code is ([#137](https://github.com/tinkworks/grotz/pull/137)): `proxy/private.go`, `proxy/forward.go`, `proxy/scale.go`, `start-executor.sh` |
 
 ## How it is laid out
 
@@ -68,7 +69,7 @@ The rules, and what happens without each (`BlueGreen.no-<rule>.cfg`):
 | `reopen`: a machine told to drain is told to take calls again before it opens | A rollback during the drain opens a blue that refuses every call |
 | `limit`: a drain has a time limit | One call that never ends keeps the deploy from ending |
 | `lease`: one command at a time, wherever it runs | A deploy closes blue while a rollback closes green |
-| `byname`: an executor is given the machine's own private name | The app's name leads to both machines: a result of one compiler is stored as the other's |
+| `byname`: an executor is given the machine's own private name | The app's name leads to both machines. An executor that reaches the other one is refused and stops (`proxy/private.go`, since [#137](https://github.com/tinkworks/grotz/pull/137)), though its own machine has work. The spec doesn't have that check, so there it runs the other machine's action |
 | `proven`: the last proven machine stays until another is proven | Blue goes at once, and a rollback has nothing to go back to |
 | `volumes`: a rerun also removes volumes without a machine | A command killed after it made the volume leaves one that is paid for, for ever |
 
@@ -241,3 +242,47 @@ Not in it: time, so neither how long a call waits (any wait may be too long) nor
 what Buildfarm does with the calls above the cap, which join the end of its queue;
 a restart of the proxy or of Buildfarm; an executor that is asked to wake and never comes; how many slots a machine
 should have; more than two tenants. The quick configs have three or four calls, the slow ones five.
+
+## ExecutorLink
+
+`deploy.yml` replaces the main machine in place, and the executors after it. In between, and when the main machine is
+put back, an executor can have another compiler than the main machine, which actions don't name. So each connection
+of the private link begins with a greeting: the executor says its image, and the main machine passes nothing on unless
+that is its own. The spec has a main machine that gets any image at any moment or restarts with its own; its ports,
+which are open long before anything reads them; the connections to Valkey and to the worker's files; wake requests,
+their 409, and the 5 minutes after it; and a deploy of each executor, at once or when it sleeps. An image is a compiler
+and whether it has the greeting, so either side can be from before it. Whatever has a time limit can reach it at any moment.
+
+- `OneImage`: an executor runs actions only of a main machine with its compiler.
+- `OwnResults`, `OwnFiles`: the main machine has only results and files of its own compiler, also when an action was in
+  hand as it changed.
+- `NotBlamed`: an executor stops for another image only if the main machine had another one since the executor
+  started. So a plain restart never does that, in whatever order the ports open.
+- `WorkServed`: an action that waits for an executor gets one.
+- `UselessStops`, `StartEnds`: an executor that the main machine refuses stops, or is deployed, and no start lasts for ever.
+- `AllDeployed`: in the end every executor has the main machine's image, though the deploy waits until each sleeps.
+
+The last four are of a main machine that is replaced, or restarts during a build, finitely often. They assume of
+Buildfarm's worker that it gives up an action whose result it can't write, and that it ends if it doesn't reach Valkey
+as it starts (`.no-startends`). Nobody has tried the second. `proxy awake` takes a worker whose metrics it can't read for a busy one, without a limit.
+
+| Config | Without the rule |
+| --- | --- |
+| `.before`, `.before-result` | No greeting, as before #137. An executor that is left on the old image runs the new machine's action, and its result is stored there |
+| `.no-valkey`, `.no-valkey-result` | The greeting only on the port of the files: the same. An action that was in hand during the change also reports its result to the new machine |
+| `.no-files`, `.no-files-result` | The greeting only on Valkey's port. Files of the old compiler reach the new machine, but no action and no result passes, and files are named by their contents. So this port's greeting isn't what keeps results apart |
+| `.no-oneprocess` | One process answers the greeting, and another passes the bytes on: the machine is replaced in between |
+| `.no-checkfirst` | Bytes pass before the greeting is checked: the executor takes an action meanwhile |
+| `.no-retry` | Silence means another image. A port that is open before anything reads it then stops an executor with the same image |
+| `.no-conflict` | A wake request isn't refused. An executor from before the greeting, which hears only silence on the link, is asked to stay as long as work waits. It does nothing, and the deploy waits for its sleep for ever |
+| `.no-linkid` | The same with one compiler, if the request doesn't say whether the image has the greeting |
+| `.no-expires` | An executor that refused is never asked again, though it has been deployed since |
+
+`.two` and `.liveness-two` (slow) have two executors.
+
+Not in it: how long anything takes, such as work that waits up to 5 minutes for an executor that refused and was deployed right
+after; two deploys at a time, or one that stops half way and isn't run again (its executors stay refused); an executor
+that is given one machine's own name (`MAIN_IS_ONE_MACHINE`), which goes on after another machine's wake request; an address
+that isn't in `PRIVATE_ALLOW`; a greeting that arrives in pieces; a `proxy forward` that fails; the cache on the
+executor's volume, and what the main machine has in R2; the main machine's own worker, which can take the work too; that
+the image id names all that can change a result.
