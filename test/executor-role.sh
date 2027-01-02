@@ -22,6 +22,10 @@ idle_main=grotz-role-idle-main
 idle=grotz-role-idle
 idle_volume=grotz-role-idle-data
 idle_case=
+# Executors that start without a main machine, or whose worker never comes so far, or is slow (#140).
+alone=grotz-role-alone
+hung=grotz-role-hung
+slow=grotz-role-slow
 port=8091
 work=$(mktemp -d)
 project=$(cd "$(dirname "$0")/project" && pwd)
@@ -32,7 +36,7 @@ cleanup() {
     kill "$idle_case" 2> /dev/null || true
     wait "$idle_case" 2> /dev/null || true
   fi
-  for c in "$small" "$executor" "$main" "$idle" "$idle_main"; do docker rm --force "$c" > /dev/null 2>&1 || true; done
+  for c in "$small" "$executor" "$main" "$idle" "$idle_main" "$alone" "$hung" "$slow"; do docker rm --force "$c" > /dev/null 2>&1 || true; done
   docker network rm "$net" > /dev/null 2>&1 || true
   docker volume rm "$volume" "$old" "$idle_volume" > /dev/null 2>&1 || true
   for base in "$work"/base*; do
@@ -68,6 +72,41 @@ docker run --detach --name "$main" --privileged --network "$net" --tmpfs /data:s
   --publish "127.0.0.1:$port:8080" --stop-timeout 120 "$image" > /dev/null
 log "$main" '^start: ready'
 image_id=$(docker exec "$main" sha256sum /etc/image-id | cut -d' ' -f1)
+
+# Only the main machine's `proxy serve` holds the private link's open ports, not Valkey, the JVMs and the rest
+# (start.sh, which is process 1, keeps them for it).
+holders=$(docker exec "$main" bash -c '
+  ports=$(tr "\0" "\n" < /proc/1/environ | sed -n "s/^PRIVATE_FDS=//p")
+  for port in ${ports//,/ }; do
+    socket=$(readlink "/proc/1/fd/${port#*=}")
+    for p in /proc/[0-9]*; do
+      if [[ $p != /proc/1 && $(readlink "$p"/fd/* 2> /dev/null) == *"$socket"* ]]; then
+        echo "${port%=*} $(tr "\0" " " < "$p/cmdline" | cut -c1-60)"
+      fi
+    done
+  done')
+[[ $(sort <<< "$holders") == $'6379 proxy serve \n8980 proxy serve \n8981 proxy serve ' ]] ||
+  fail "these hold the private link's ports: $holders"
+
+# Without a main machine the worker ends by itself after about 40 s, and the executor with it. A worker that hangs
+# before it has reached the main machine is ended after 100 s, but not one that has, and still lists its cache: its
+# own port is open, its metrics' isn't. These wait beside the other cases, and the last two have only a stand-in
+# for the worker.
+start_alone() {
+  local name=$1 worker=$2
+  docker create --name "$name" --privileged --network "$net" --tmpfs /data:size=1g \
+    --env ROLE=executor --env MAIN_HOST=grotz-role-nobody --env EXECUTOR_NAME="$name" --env "GROTZ_KEY=$key" \
+    --env MAIN_IMAGE_ID="$image_id" --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 "$image" > /dev/null
+  if [[ -n $worker ]]; then
+    printf '#!/bin/sh\nexec %s\n' "$worker" > "$work/java"
+    chmod 755 "$work/java"
+    docker cp --quiet "$work/java" "$name:/usr/local/bin/java"
+  fi
+  docker start "$name" > /dev/null
+}
+start_alone "$alone" ''
+start_alone "$slow" 'proxy forward 127.0.0.1:8982 127.0.0.1:1'
+start_alone "$hung" 'sleep infinity'
 
 # With nothing to do, an executor stops itself in order, so that its machine stops. That takes a minute, the
 # least that the proxy allows (proxy/idle.go), so it runs beside the other cases, with a main machine of its own.
@@ -294,8 +333,17 @@ if ! wait "$idle_case"; then
   fail "the case of the idle executor failed"
 fi
 idle_case=
+# The executors without a main machine (start_alone) have had their time.
+[[ $(timeout 60 docker wait "$alone") == 1 ]] ||
+  { docker logs "$alone" 2>&1 | tail -20 >&2; fail "an executor without a main machine did not end"; }
+[[ $(timeout 110 docker wait "$hung") == 0 ]] || fail "an executor whose worker hangs at its start stays on"
+grep -q "didn't connect to the main machine in 100 s" <<< "$(docker logs "$hung" 2>&1)" ||
+  { docker logs "$hung" 2>&1 | tail -20 >&2; fail "the executor whose worker hangs ended for another reason"; }
+sleep 2 # it began before the one that hung, so it has had longer than that one
+[[ $(docker inspect --format '{{.State.Running}}' "$slow") == true ]] ||
+  { docker logs "$slow" 2>&1 | tail -20 >&2; fail "an executor whose worker is slow to list its cache was ended"; }
 # The executor that was deployed on the replaced main machine's image is still at work.
 [[ $(docker inspect --format '{{.State.Running}}' "$executor") == true ]] ||
   { docker logs "$executor" 2>&1 | tail -20 >&2; fail "the executor with the new image did not stay"; }
 
-echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped for another image that woke it or that it connected to, refused a main machine's volume, waited for the main machine while it restarted ($more errors), stopped itself when idle"
+echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped for another image that woke it or that it connected to, refused a main machine's volume, waited for the main machine while it restarted ($more errors), stopped itself when idle and when it started without a main machine"

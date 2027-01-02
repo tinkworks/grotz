@@ -208,7 +208,7 @@ func TestBazelWithHeldCalls(t *testing.T) {
 	a.after = func(time.Duration) <-chan time.Time { return time.After(200 * time.Millisecond) }
 	calls := a.handler(&httputil.ReverseProxy{
 		Rewrite:   func(r *httputil.ProxyRequest) { r.SetURL(target) },
-		Transport: &http.Transport{Protocols: protocols, DisableCompression: true},
+		Transport: a.transport(&http.Transport{Protocols: protocols, DisableCompression: true}),
 	})
 	var cut, notFound, executes, heldFrames atomic.Int64
 	server := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

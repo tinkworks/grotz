@@ -58,6 +58,7 @@ R2Results.tla	R2Results.ownday.cfg	invariant ServedHasFiles	a result counts from
 R2Results.tla	R2Results.unchecked.cfg	property CheckedWhenServed	files deleted by hand, without Buildfarm's look
 FairSlots.tla	FairSlots.cfg	pass	every rule holds
 FairSlots.tla	FairSlots.liveness.cfg	pass	one slot for each machine
+FairSlots.tla	FairSlots.liveness-callers.cfg	pass	one slot for each machine, and two callers for one action
 FairSlots.tla	FairSlots.stuck.cfg	pass	slots that never come free don't keep a tenant from its share
 FairSlots.tla	FairSlots.noshare.cfg	property ShareServed	without the even share above the cap
 FairSlots.tla	FairSlots.arrival.cfg	property TakeTurns	the rule before: a tie goes to the call that came first
@@ -67,8 +68,9 @@ FairSlots.tla	FairSlots.leak.cfg	invariant OneSlotEach	a call that leaves as it 
 FairSlots.tla	FairSlots.nohandover.cfg	invariant OneSlotEach	a slot isn't handed to others for the same action
 FairSlots.tla	FairSlots.nowake.cfg	property HeldWakes	the scaler doesn't count held calls
 FairSlots.tla	FairSlots.overcap.cfg	property CapKept	one slot too many with two machines
-FairSlots.tla	FairSlots.resume.cfg	property CapAlways	known limit: WaitExecution goes above the cap
-FairSlots.tla	FairSlots.twice.cfg	invariant OneSlotPerAction	known limit: one action takes two slots
+FairSlots.tla	FairSlots.cancelled.cfg	invariant NoMoreThanItsSlots	as it was: the slot is free when the caller leaves, not when the action ends
+FairSlots.tla	FairSlots.resume.cfg	property CapKept	as it was: a broken call comes back above the cap
+FairSlots.tla	FairSlots.twice.cfg	invariant OneSlotPerAction	a caller that comes back isn't matched with its action's slot
 FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop hold up their own tenant
 ExecutorLink.tla	ExecutorLink.cfg	pass	every rule holds: one executor; images from before the greeting, with it, and with another compiler
 ExecutorLink.tla	ExecutorLink.two.cfg	pass	the same with two executors
@@ -85,4 +87,4 @@ ExecutorLink.tla	ExecutorLink.no-retry.cfg	invariant NotBlamed	silence means ano
 ExecutorLink.tla	ExecutorLink.no-conflict.cfg	property WorkServed	a wake request isn't refused: an executor from before the greeting stays awake
 ExecutorLink.tla	ExecutorLink.no-linkid.cfg	property WorkServed	the same, if the request names only the compiler
 ExecutorLink.tla	ExecutorLink.no-expires.cfg	property WorkServed	an executor that refused is never asked again
-ExecutorLink.tla	ExecutorLink.no-startends.cfg	property StartEnds	assumption: a worker that doesn't reach Valkey as it starts ends
+ExecutorLink.tla	ExecutorLink.no-startends.cfg	property StartEnds	a worker that doesn't reach Valkey as it starts waits for ever

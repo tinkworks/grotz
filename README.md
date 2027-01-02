@@ -757,6 +757,18 @@ Without all four settings nothing changes. The owner does this once:
 
 Only one process gets these, `proxy results`, as a user of its own outside the proxy's network namespace.
 
+## How often it crashed
+
+`/data/starts.log` has a line for each start: whether the cache was kept or emptied, and how the machine ended
+before it. It stays over deploys. `crash, no word of why` means that the machine or its start script went away
+without a stop, as when the host fails. Where a part of grotz ended by itself, the line names it and its status:
+137 is a kill, often for memory.
+
+```bash
+fly ssh console --app "$app" -C "grep -c before=crash /data/starts.log"   # how many crashes
+fly ssh console --app "$app" -C "grep cache=emptied /data/starts.log"     # every time the cache was lost, and why
+```
+
 ## When calls stand still
 
 The proxy watches every call but `Execute` and `WaitExecution`, which are silent while an action runs. It
@@ -779,7 +791,10 @@ curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/proxy"    # count
 Each names up to 100 calls: method, client, target, bytes each way, seconds since the last byte
 (`quiet_seconds`), the longest time without one (`longest_seconds`), and `waits_for`, the side it waits for.
 In `slow` and `cut` that is the side it waited for in its longest silence, and it is missing if the call was
-never seen silent (the proxy looks every 5 s):
+never seen silent (the proxy looks every 5 s). Of a `ByteStream.Write` there is also `write`: the blob's size and a
+short hash of the upload id (both from the resource name), how far the messages that the proxy has read got
+(`write_offset`, `data`, `finish_write`, `client_ended`; `parse: unknown` if it couldn't read them), and how many
+other open calls upload under that id. The values of `waits_for`:
 
 - `the client to send`, `the client to read the answer`: look at the client or the network. If many uploads
   wait for Buildfarm at the same time, `the client to send` can also mean that they have filled their
@@ -945,6 +960,10 @@ arrives (`[[services]]` in `fly-executor.toml.in`), so no Fly API token is on a 
 An executor takes a wake request only with the key (`GROTZ_KEY`, the main machine's), but Fly starts the
 machine for any connection from the organization's private network, so a machine without the key can
 make it run for its idle wait, never longer.
+An executor that starts while the main machine is down stops again: its worker gives up after about 40 seconds, and
+`start-executor.sh` ends one that hasn't connected after 100. Fly doesn't start it again (`policy = "never"`),
+only the next wake request does. Such a start empties its cache. A worker that has connected and still lists a big
+cache isn't stopped, however long that takes.
 
 An executor is woken for the builds that have an action waiting or running at that moment, and the main
 machine logs which. While one of them has an action open, the main machine asks the executor every 30
@@ -977,21 +996,26 @@ until an action of the others ends. All calls with the old shared key are one te
   the tenants that wait or have one, at least 1), every tenant gets its share at once, above the limit, until a
   slot comes free again. Those calls wait in Buildfarm's queue, behind what is there.
 - Calls for an action that is running already take no slot: Buildfarm runs it once for all of them.
+- Buildfarm goes on with the actions of a cancelled build, and starts those in its queue. So they keep their slots until
+  they end, 65 minutes at most, and the machine doesn't sleep meanwhile. A build that comes back after a broken
+  connection finds its actions in the slots they had.
 - Held calls wake executors as queued ones do. A new executor gets work once Buildfarm counts it, up to 30 s
   after it has started.
 - `held_ms` in the history is how long a call was held, 0 if it wasn't, and null without `GROTZ_FAIR`; `queue_ms`
-  doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken` and
-  `grotz_held_calls`.
+  doesn't include it. `/metrics/proxy` has `grotz_execute_slots`, `grotz_execute_slots_taken`, `grotz_held_calls`, and
+  `grotz_stranded_calls` for the actions whose callers have gone.
 - `GROTZ_FAIR_SLOTS` replaces the 24, for machines of another size.
 
 Known limits:
 
-- A slot is free when its call ends. Buildfarm goes on with the actions of a cancelled build, so a tenant that
-  cancels and starts again can have one more share at work for each build it cancelled, until those actions end.
-- When all connections break at once, Bazel asks for the actions that run already, and those calls are never
-  held. Others may have got their slots, so for a while more than the limit is forwarded.
+- Nothing stops the actions of a cancelled build. The tenant's next build waits for them if they have its whole share.
+  A cancelled action that no machine can run keeps its slot, and the machine awake, for the whole 65 minutes. As it is
+  queued all that time, one more executor is woken every 30 s until all are awake. And `wait-idle.sh` gives up after
+  60 minutes, so a deploy that waits for the machine to sleep can fail.
+- After a restart the proxy doesn't know which actions Buildfarm still has. Each counts again once somebody asks for
+  it, and until then more than the limit can be at work.
 - A call that breaks off while it is held goes to the back of its tenant's line.
-- A call whose client takes nothing of its answer for 30 seconds is ended, so that it gives its slot back.
+- A call whose client takes nothing of its answer for 30 seconds is ended, as if the client had gone.
 - If a tenant's own calls keep its whole share without working, its other calls wait for them. That goes for all
   who use the old shared key together.
 - The even share bounds how many actions of a tenant Buildfarm has, not how long they take. Behind actions of an

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Two tenants on one machine with GROTZ_FAIR=1 and 4 slots: one alone gets all four, and a small build
 # that comes after another tenant's large one is done before it. First in, first out, it would be last.
+# And the actions of a cancelled build, which Buildfarm goes on with, keep their slots.
 # It compares order and slots, not seconds, so the number of cores doesn't matter.
 # Needs Docker, bazelisk (as `bazel`), openssl and the tenants' keys of #70.
 #
@@ -35,7 +36,7 @@ fail() {
   exit 1
 }
 
-# targets TENANT PACKAGE SET COUNT: COUNT actions of 5 s each, as //PACKAGE:SET.
+# targets TENANT PACKAGE SET COUNT [SECONDS]: COUNT actions of 5 s or SECONDS each, as //PACKAGE:SET.
 targets() {
   local i
   for ((i = 0; i < $4; i++)); do
@@ -43,7 +44,7 @@ targets() {
 genrule(
     name = "$3_$i",
     outs = ["$3_$i.txt"],
-    cmd = "sleep 5; echo $1 $3 $i > \$@",
+    cmd = "sleep ${5:-5}; echo $1 $3 $i > \$@",
     exec_properties = {"grotz-tenant": "$1"},
 )
 BZ
@@ -51,7 +52,7 @@ BZ
   printf 'filegroup(name = "%s", srcs = [%s])\n' "$3" "$(for ((i = 0; i < $4; i++)); do printf '":%s_%d",' "$3" "$i"; done)"
 }
 mkdir -p "$project/fair_a" "$project/fair_b"
-{ targets fair/a a warm 1; targets fair/a a large 24; } > "$project/fair_a/BUILD.bazel"
+{ targets fair/a a warm 1; targets fair/a a large 24; targets fair/a a cancelled 4 8.5; targets fair/a a next 4 8.5; } > "$project/fair_a/BUILD.bazel"
 { targets fair/b b warm 1; targets fair/b b small 6; } > "$project/fair_b/BUILD.bazel"
 
 GROTZ_KEY=$(openssl rand -hex 32)
@@ -108,4 +109,34 @@ kill -0 "$large" 2> /dev/null || fail "the small build waited for the large one 
 wait_held
 wait "$large" || fail "the large build failed"
 
-echo "ok: a tenant alone had every slot, before and after a small build that overtook its large one"
+# at_work: how many actions of the two last builds run. Only the sleep itself has that argument.
+at_work() {
+  docker exec "$name" sh -c 'cat /proc/[0-9]*/cmdline 2> /dev/null' | tr '\0' '\n' | grep -cx '8\.5' || true
+}
+# With job control, the build is a process group of its own, and Ctrl-C reaches Bazel.
+set -m
+build a cancelled &
+cancelled=$!
+set +m
+for _ in {1..120}; do
+  n=$(at_work)
+  if ((n == 4)); then break; fi
+  sleep 0.25
+done
+((n == 4)) || fail "$n actions of 4 run"
+kill -INT -- "-$cancelled"
+if wait "$cancelled"; then fail "the build wasn't cancelled"; fi
+n=$(at_work)
+((n == 4)) || fail "$n actions of the cancelled build still run, not all 4"
+build a next &
+next=$!
+most=0
+while kill -0 "$next" 2> /dev/null; do
+  n=$(at_work)
+  if ((n > most)); then most=$n; fi
+  sleep 0.1
+done
+wait "$next" || fail "the build after the cancelled one failed"
+((most == 4)) || fail "$most actions ran at once on 4 slots"
+
+echo "ok: a tenant alone had every slot, before and after a small build that overtook its large one; a cancelled build kept its slots"

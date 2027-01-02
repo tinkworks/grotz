@@ -10,6 +10,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +71,8 @@ type openCall struct {
 	bodyDone atomic.Bool
 	writing  atomic.Bool // waits in a write to the client
 
+	upload *uploadState // of a Write; nil for other calls
+
 	// The longest silence that look has seen, and the side the call waited for then. Under watcher.mu.
 	silence time.Duration
 	side    string
@@ -113,6 +119,12 @@ func (b *watchedBody) Read(p []byte) (int, error) {
 	b.call.reading.Store(true)
 	n, err := b.ReadCloser.Read(p)
 	b.call.reading.Store(false)
+	if u := b.call.upload; u != nil {
+		u.mu.Lock()
+		u.feed(p[:max(n, 0)])
+		u.ended = u.ended || err == io.EOF // a reset is another error
+		u.mu.Unlock()
+	}
 	if n > 0 {
 		b.call.in.Add(int64(n))
 		b.call.moved(time.Now(), false)
@@ -150,6 +162,269 @@ func (w *watchedWriter) FlushError() error {
 
 func (w *watchedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// What of a WriteRequest the parser is reading.
+const (
+	atFrame  = iota // the 5 bytes before a gRPC message
+	atTag           // a field's number and wire type
+	atVarint        // write_offset or finish_write
+	atLength        // of resource_name or data
+	atName
+	atData
+	atSkip // a name that isn't kept
+)
+
+const (
+	maxName    = 1 << 10 // a longer resource name is not looked into
+	maxRequest = 64 << 20
+)
+
+// uploadState is what the bytes of a Write have said as they passed. Data is counted and skipped, never
+// kept. The transport's goroutine writes it and the records read it, under mu.
+type uploadState struct {
+	mu    sync.Mutex
+	ended bool // the client has ended its stream
+	lost  bool // something unexpected came: what follows is not read
+
+	at         int
+	field      uint64
+	left       uint64 // bytes of the message that are still to come
+	need       uint64 // of the name or the data
+	value      uint64 // of the varint that is being read
+	shift      uint
+	frame      [5]byte
+	framed     int
+	name       []byte
+	hasOffset  bool // this message has named one
+	seenOffset bool // offset is set
+
+	id                   string // a short hash of the upload id
+	size                 int64  // from the resource name; only with id
+	named, compressed    bool
+	offset, dataReceived uint64
+	finished             bool
+}
+
+// feed reads the next bytes of the request, cut anywhere.
+func (u *uploadState) feed(p []byte) {
+	for len(p) > 0 && !u.lost {
+		switch u.at {
+		case atFrame:
+			n := copy(u.frame[u.framed:], p)
+			u.framed, p = u.framed+n, p[n:]
+			if u.framed < len(u.frame) {
+				return
+			}
+			size := binary.BigEndian.Uint32(u.frame[1:])
+			if u.frame[0] != 0 || size > maxRequest { // compressed, or not gRPC at all
+				u.lost = true
+				return
+			}
+			u.framed, u.left, u.at, u.hasOffset = 0, uint64(size), atTag, false
+			u.next()
+		case atTag, atVarint, atLength:
+			b := p[0]
+			p = p[1:]
+			if u.shift > 63 {
+				u.lost = true
+				return
+			}
+			u.left--
+			u.value |= uint64(b&0x7f) << u.shift
+			u.shift += 7
+			if b >= 0x80 {
+				u.lost = u.left == 0 // a number that goes past its message
+				continue
+			}
+			value := u.value
+			u.value, u.shift = 0, 0
+			u.take(value)
+		case atName, atData, atSkip:
+			n := min(u.need, uint64(len(p)))
+			switch u.at {
+			case atData:
+				u.dataReceived += n
+			case atName:
+				u.name = append(u.name, p[:n]...)
+			}
+			p, u.need, u.left = p[n:], u.need-n, u.left-n
+			if u.need == 0 {
+				u.endBytes()
+			}
+		}
+	}
+}
+
+// take acts on a whole varint.
+func (u *uploadState) take(value uint64) {
+	switch u.at {
+	case atTag:
+		u.field = value >> 3
+		switch {
+		case (u.field == 2 || u.field == 3) && value&7 == 0:
+			u.at = atVarint
+		case (u.field == 1 || u.field == 10) && value&7 == 2:
+			u.at = atLength
+		default:
+			u.lost = true
+			return
+		}
+		if u.left == 0 { // a tag without its value
+			u.lost = true
+		}
+	case atVarint:
+		if u.field == 2 {
+			u.offset, u.hasOffset, u.seenOffset = value, true, true
+		} else {
+			u.finished = u.finished || value != 0
+		}
+		u.at = atTag
+		u.next()
+	case atLength:
+		if value > u.left {
+			u.lost = true
+			return
+		}
+		u.need = value
+		switch {
+		case u.field == 10:
+			u.at = atData
+			if !u.hasOffset { // a message leaves out an offset of 0
+				u.offset, u.seenOffset = 0, true
+			}
+		case !u.named && value <= maxName:
+			u.at, u.name = atName, make([]byte, 0, value)
+		default: // a later name, or one too long
+			u.at, u.named = atSkip, true
+		}
+		if u.need == 0 {
+			u.endBytes()
+		}
+	}
+}
+
+// endBytes is the end of a resource name or of data.
+func (u *uploadState) endBytes() {
+	if u.at == atName && !u.named && len(u.name) > 0 {
+		u.named = true
+		u.id, u.size, u.compressed = parseUpload(string(u.name))
+		u.name = nil
+	}
+	u.at = atTag
+	u.next()
+}
+
+// next goes on to the next message if this one has no more bytes.
+func (u *uploadState) next() {
+	if u.left > 0 {
+		return
+	}
+	if !u.hasOffset {
+		u.offset, u.seenOffset = 0, true
+	}
+	u.at = atFrame
+}
+
+// parseUpload reads INSTANCE/uploads/ID/blobs/HASH/SIZE and INSTANCE/uploads/ID/compressed-blobs/NAME/HASH/SIZE.
+// A hash function's name may come before the hash, and more parts after the size. The records get none of the
+// client's text: only a hash of the id, and the size as a number. The id is empty if the name isn't one of these.
+func parseUpload(name string) (id string, size int64, compressed bool) {
+	parts := strings.Split(name, "/")
+	i := slices.Index(parts, "uploads")
+	if i < 0 || len(parts) < i+5 || parts[i+1] == "" {
+		return "", 0, false
+	}
+	upload, rest := parts[i+1], parts[i+2:]
+	switch rest[0] {
+	case "blobs":
+		rest = rest[1:]
+	case "compressed-blobs":
+		compressed, rest = true, rest[2:]
+	default:
+		return "", 0, false
+	}
+	if len(rest) > 2 && !isHex(rest[0]) {
+		rest = rest[1:]
+	}
+	if len(rest) < 2 || !isHex(rest[0]) {
+		return "", 0, false
+	}
+	size, err := strconv.ParseInt(rest[1], 10, 64)
+	if err != nil || size < 0 {
+		return "", 0, false
+	}
+	sum := sha256.Sum256([]byte(upload))
+	return hex.EncodeToString(sum[:6]), size, compressed
+}
+
+// isHex says whether s can be a hash.
+func isHex(s string) bool {
+	return len(s) >= 32 && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+// writeRecord is what a record has of a Write.
+type writeRecord struct {
+	Parse       string  `json:"parse,omitempty"`  // "unknown": the messages couldn't be read
+	Upload      string  `json:"upload,omitempty"` // a short hash of the upload id
+	Size        *int64  `json:"size,omitempty"`   // from the resource name, before compression
+	Compressed  bool    `json:"compressed,omitempty"`
+	WriteOffset *uint64 `json:"write_offset,omitempty"` // of the last message
+	Data        *uint64 `json:"data,omitempty"`         // bytes of data that have passed
+	FinishWrite *bool   `json:"finish_write,omitempty"`
+	ClientEnded bool    `json:"client_ended"`
+	SameUpload  *int    `json:"same_upload,omitempty"` // other open calls with this upload id
+}
+
+func (u *uploadState) record() *writeRecord {
+	if u == nil {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	r := &writeRecord{ClientEnded: u.ended, Upload: u.id}
+	if u.id != "" {
+		size := u.size
+		r.Size, r.Compressed = &size, u.compressed
+	}
+	if u.lost {
+		r.Parse = "unknown"
+		return r
+	}
+	data, finished := u.dataReceived, u.finished
+	r.Data, r.FinishWrite = &data, &finished
+	if u.seenOffset {
+		offset := u.offset
+		r.WriteOffset = &offset
+	}
+	return r
+}
+
+// countSame says in each Write's record how many other open calls have its upload id. A scan, so
+// there is no index of ids that could keep one after its call.
+func (w *watcher) countSame(calls []callRecord) {
+	if !slices.ContainsFunc(calls, func(c callRecord) bool { return c.Write != nil && c.Write.Upload != "" }) {
+		return
+	}
+	ids := map[string]int{}
+	w.mu.Lock()
+	for call := range w.open {
+		if u := call.upload; u != nil {
+			u.mu.Lock()
+			ids[u.id]++
+			u.mu.Unlock()
+		}
+	}
+	for _, c := range calls {
+		if c.Write != nil && c.Write.Upload != "" {
+			same := ids[c.Write.Upload]
+			if _, open := w.open[c.call]; open { // it may have ended since it was recorded
+				same--
+			}
+			c.Write.SameUpload = &same
+		}
+	}
+	w.mu.Unlock()
+}
+
 // callRecord is one call in a record.
 type callRecord struct {
 	Method         string  `json:"method"`
@@ -164,7 +439,10 @@ type callRecord struct {
 	LongestSeconds float64 `json:"longest_seconds"` // the longest it ever went without one
 	// Which side it waits for. Of a call that has ended: waited for in its longest silence, and
 	// missing if look never saw it silent.
-	WaitsFor string `json:"waits_for,omitempty"`
+	WaitsFor string       `json:"waits_for,omitempty"`
+	Write    *writeRecord `json:"write,omitempty"` // only of a ByteStream.Write
+
+	call *openCall
 }
 
 func (c *openCall) record(now time.Time) callRecord {
@@ -175,6 +453,8 @@ func (c *openCall) record(now time.Time) callRecord {
 		QuietSeconds:   seconds(c.quiet(now)),
 		LongestSeconds: seconds(max(time.Duration(c.longest.Load()), c.quiet(now))),
 		WaitsFor:       c.waitsFor(),
+		Write:          c.upload.record(),
+		call:           c,
 	}
 }
 
@@ -242,6 +522,9 @@ func (w *watcher) serve(next http.Handler, rw http.ResponseWriter, r *http.Reque
 		about:  decodeMetadata(r.Header.Get(metadataHeader)),
 	}
 	call.last.Store(call.start.UnixNano())
+	if r.URL.Path == writePath {
+		call.upload = &uploadState{ended: r.Body == nil || r.Body == http.NoBody}
+	}
 	if r.Body == nil || r.Body == http.NoBody {
 		call.bodyDone.Store(true)
 	} else {
@@ -279,7 +562,9 @@ func (w *watcher) ended(call *openCall, cut bool, now time.Time) {
 	w.mu.Lock()
 	r.WaitsFor = call.side
 	w.mu.Unlock()
-	w.write(eventRecord{At: now.UTC(), Event: event, Calls: []callRecord{r}})
+	calls := []callRecord{r}
+	w.countSame(calls)
+	w.write(eventRecord{At: now.UTC(), Event: event, Calls: calls})
 }
 
 // run looks at the open calls until ctx ends.
@@ -348,6 +633,7 @@ func (w *watcher) look(now time.Time) {
 	total := len(quiet)
 	slices.SortFunc(quiet, func(a, b callRecord) int { return int(b.QuietSeconds*1000) - int(a.QuietSeconds*1000) })
 	quiet = quiet[:min(total, maxListed)]
+	w.countSame(quiet)
 	w.write(eventRecord{At: now.UTC(), Event: event, Open: len(open), Quiet: total, WaitsFor: waits, Calls: quiet})
 	// The log says no more than how many: names of targets stay on the volume.
 	log.Printf("watch: %s: %d of %d open calls had no byte for %.0f s; waiting for %v", event, total, len(open), quietAfter.Seconds(), waits)
