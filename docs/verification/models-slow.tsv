@@ -2,3 +2,4 @@
 # spec	config	result	note
 FairSlots.tla	FairSlots.five.cfg	pass	FairSlots.cfg with five calls
 FairSlots.tla	FairSlots.liveness-five.cfg	pass	FairSlots.liveness.cfg with five calls: minutes
+ExecutorLink.tla	ExecutorLink.liveness-two.cfg	pass	ExecutorLink.liveness.cfg with two executors

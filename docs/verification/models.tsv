@@ -70,3 +70,19 @@ FairSlots.tla	FairSlots.overcap.cfg	property CapKept	one slot too many with two 
 FairSlots.tla	FairSlots.resume.cfg	property CapAlways	known limit: WaitExecution goes above the cap
 FairSlots.tla	FairSlots.twice.cfg	invariant OneSlotPerAction	known limit: one action takes two slots
 FairSlots.tla	FairSlots.relay.cfg	property NobodyWaitsForEver	known limit: calls for one action that never stop hold up their own tenant
+ExecutorLink.tla	ExecutorLink.cfg	pass	every rule holds: one executor; images from before the greeting, with it, and with another compiler
+ExecutorLink.tla	ExecutorLink.two.cfg	pass	the same with two executors
+ExecutorLink.tla	ExecutorLink.liveness.cfg	pass	work gets an executor, and a useless one stops
+ExecutorLink.tla	ExecutorLink.before.cfg	invariant OneImage	no greeting, as before #137: an old executor runs the new machine's action
+ExecutorLink.tla	ExecutorLink.before-result.cfg	invariant OwnResults	the same: its result is stored there
+ExecutorLink.tla	ExecutorLink.no-valkey.cfg	invariant OneImage	a greeting only on the port of the worker's files
+ExecutorLink.tla	ExecutorLink.no-valkey-result.cfg	invariant OwnResults	the same, with an action that was in hand as the machine changed
+ExecutorLink.tla	ExecutorLink.no-files.cfg	invariant OwnFiles	a greeting only on Valkey's port: files pass
+ExecutorLink.tla	ExecutorLink.no-files-result.cfg	pass	the same: actions and results don't
+ExecutorLink.tla	ExecutorLink.no-oneprocess.cfg	invariant OneImage	one process answers, and another passes on
+ExecutorLink.tla	ExecutorLink.no-checkfirst.cfg	invariant OneImage	bytes pass before the check
+ExecutorLink.tla	ExecutorLink.no-retry.cfg	invariant NotBlamed	silence means another image
+ExecutorLink.tla	ExecutorLink.no-conflict.cfg	property WorkServed	a wake request isn't refused: an executor from before the greeting stays awake
+ExecutorLink.tla	ExecutorLink.no-linkid.cfg	property WorkServed	the same, if the request names only the compiler
+ExecutorLink.tla	ExecutorLink.no-expires.cfg	property WorkServed	an executor that refused is never asked again
+ExecutorLink.tla	ExecutorLink.no-startends.cfg	property StartEnds	assumption: a worker that doesn't reach Valkey as it starts ends
