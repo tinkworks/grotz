@@ -3,9 +3,9 @@
 # machine and its volume are lost the next build is all hits. No result gets to another image or tenant. A bucket that hangs, loses a blob or gives wrong bytes, and the death
 # of each process of the tier, cost time and no build. Needs Docker and bazelisk (as `bazel`).
 #
-#   test/r2.sh IMAGE [amd64|arm64] [all|works|breaks]
+#   test/r2.sh IMAGE [amd64|arm64] [all|works|breaks|lies]
 #
-# CI runs the two parts at the same time.
+# CI runs `works` and `breaks` at the same time. `lies` is the end of `breaks`, alone.
 #
 # The bucket is a Versity S3 Gateway (Apache-2.0) over a directory, which checks signatures and hashes. grotz
 # gets to it through a forwarder that can send as slowly as it is told.
@@ -14,10 +14,11 @@ set -euo pipefail
 image=$1
 arch=${2:-amd64}
 part=${3:-all}
-[[ $part == all || $part == works || $part == breaks ]] || { echo "no part $part" >&2; exit 2; }
+[[ $part =~ ^(all|works|breaks|lies)$ ]] || { echo "no part $part" >&2; exit 2; }
 name=grotz-r2
 bucket=grotz-r2-bucket # the container, its network and its volume
 wire=grotz-r2-wire
+liar=grotz-r2-liar
 gateway=versity/versitygw:v1.0.20@sha256:c2f9b9289d237b85736214dfbef376b7d092b8540e1456d547aaa35dd03ad0b3
 cd "$(dirname "$0")/project"
 GROTZ_KEY=$(openssl rand -hex 32)
@@ -37,7 +38,7 @@ cleanup() {
   bazel --output_base="$tmp/gates" shutdown > /dev/null 2>&1 || true
   chmod -R u+w "$tmp" 2> /dev/null || true
   remove_grotz
-  docker rm --force "$bucket" "$wire" > /dev/null 2>&1 || true
+  docker rm --force "$bucket" "$wire" "$liar" > /dev/null 2>&1 || true
   docker volume rm --force "$bucket" > /dev/null 2>&1 || true
   docker network rm "$bucket" > /dev/null 2>&1 || true
   rm -rf "$tmp" r2
@@ -435,6 +436,66 @@ breaks() {
   [[ $(logged 'store: stopped') -gt 0 ]] || fail "the store didn't end in order"
 }
 
-if [[ $part != breaks ]]; then works; fi
-if [[ $part != works ]]; then breaks; fi
+# lie GET: a bucket that says of every file that it is there, and takes every file. GET is what it then sends:
+# `nothing` (404), or as many bytes as it should, all `wrong`.
+lie() {
+  docker rm --force "$liar" > /dev/null 2>&1 || true
+  docker run --detach --name "$liar" --network "$bucket" --env GET="$1" --entrypoint python3 "$image" -c '
+import http.server, os
+class Liar(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_): pass
+    def answer(self, status, size, body=b""):
+        self.send_response(status)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Last-Modified", self.date_time_string())
+        self.end_headers()
+        self.wfile.write(body)
+    def size(self):
+        name, _, size = self.path.rpartition("/")[2].partition("-")
+        return int(size) if len(name) == 64 else 59 # the journal: its name ends at random
+    def do_HEAD(self): self.answer(200, self.size())
+    def do_PUT(self):
+        left = int(self.headers["Content-Length"])
+        while left: left -= len(self.rfile.read(min(left, 65536)))
+        self.answer(200, 0)
+    def do_GET(self):
+        if "?" in self.path: # the list of results
+            empty = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+            self.answer(200, len(empty), empty)
+        elif os.environ["GET"] == "nothing": self.answer(404, 0)
+        else: self.answer(200, self.size(), bytes(self.size()))
+http.server.ThreadingHTTPServer(("", 7070), Liar).serve_forever()
+' > /dev/null
+}
+
+# A bucket that promises what it doesn't have (#116). An action, its command and each directory of its inputs are
+# found to be missing one after the other, and Bazel tries an action 6 times.
+lies() {
+  local began get n
+  rm -rf r2
+  mkdir -p r2/a/b/c/d/e/f
+  echo "$RANDOM$RANDOM" > r2/a/b/c/d/e/f/in
+  {
+    echo 'genrule(name = "link0", srcs = ["a/b/c/d/e/f/in"], outs = ["out0"], cmd = "cat $< > $@", tags = ["manual"])'
+    for n in {1..8}; do
+      echo "genrule(name = \"link$n\", srcs = [\"out$((n - 1))\"], outs = [\"out$n\"], cmd = \"(cat \$<; echo $n) > \$@\", tags = [\"manual\"])"
+    done
+  } > r2/BUILD.bazel
+  for get in nothing wrong; do
+    lie "$get"
+    start "${with_bucket[@]}" --env "R2_ENDPOINT=http://$liar:7070"
+    remote clean
+    began=$SECONDS
+    remote build //r2:link8 || fail "a bucket that gives $get for what it promised: the build failed"
+    [[ $(ran) == 9 ]] || fail "a bucket that gives $get: $(ran) actions ran"
+    [[ $(metric grotz_store_breaker_opens_total) == 1 && $(metric grotz_store_breaker_open) == 1 ]] ||
+      fail "a bucket that gives $get for what it promised is still asked"
+    echo "ok: a bucket that gives $get for what it promised, $((SECONDS - began)) s"
+  done
+}
+
+if [[ $part == all || $part == works ]]; then works; fi
+if [[ $part == all || $part == breaks ]]; then breaks; fi
+if [[ $part != works ]]; then lies; fi
 echo "PASSED"

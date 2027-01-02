@@ -262,10 +262,12 @@ type store struct {
 	breaker *breaker
 	meter   *meter
 	suspect atomic.Pointer[digest] // the last blob that couldn't be read, which shows when that has changed
+	untrue  atomic.Bool            // the breaker opened because of broken promises: an answer alone shows nothing
 	journal *journal
 	checked chan struct{} // closed when the journal is known to fit the bucket, or nothing is known of it
 	results *resultStore  // nil: it keeps none
 	present *memory       // a HEAD or a PUT has just said that it is there
+	told    *promises     // what missing said is there, for as long as an action can wait for its reads
 	bad     *memory       // it couldn't be read, whatever a HEAD says
 	heads   chan struct{}
 	small   chan struct{} // a place for each blob of up to smallRead that is held whole
@@ -305,6 +307,7 @@ func newStore(bucket *s3Bucket, dir, journalPath string) *store {
 		journal: openJournal(journalPath, bucket.Endpoint+"/"+bucket.Bucket),
 		// Short, so that an object that is deleted is not called present for long.
 		present: newMemory(30*time.Second, 200_000),
+		told:    newPromises(promiseLife, 200_000),
 		bad:     newMemory(time.Minute, 50_000),
 		heads:   make(chan struct{}, 128),
 		small:   make(chan struct{}, 128), // at most 32 MiB
@@ -430,6 +433,13 @@ func (s *store) missing(ctx context.Context, digests []digest) []bool {
 		for _, i := range ask {
 			missing[i] = true
 		}
+		return missing
+	}
+	broken := s.breaker.brokenSoFar()
+	for _, i := range ask {
+		if !missing[i] {
+			s.told.add(digests[i], broken)
+		}
 	}
 	return missing
 }
@@ -493,11 +503,17 @@ var errLeft = errors.New("the caller left")
 // open returns a blob from an offset on. The reader never gives out the last byte of a blob whose hash is
 // wrong; of one that is held whole, not even the first. An error is a miss.
 func (s *store) open(ctx context.Context, d digest, offset int64) (io.ReadCloser, error) {
-	if d.size <= 0 || d.size > maxBlob || offset < 0 || offset > d.size || s.bad.has(d) {
+	if d.size <= 0 || d.size > maxBlob || offset < 0 || offset > d.size {
 		s.count.misses.Add(1)
 		return nil, errNoObject
 	}
+	if s.bad.has(d) {
+		s.count.misses.Add(1)
+		s.promiseBroken(d, false)
+		return nil, errNoObject
+	}
 	if s.breaker.isOpen() {
+		s.promiseBroken(d, false)
 		// Remembered like any failed read: the breaker can close before the build asks again.
 		return nil, s.unreadable(ctx, d, errors.New("the bucket isn't asked now"), 0)
 	}
@@ -575,13 +591,14 @@ func (s *store) readWhole(d digest, modified time.Time) {
 // long the bucket took. A caller that leaves says nothing of the bucket, unless it had waited for long: then
 // the next one would fare the same.
 func (s *store) unreadable(ctx context.Context, d digest, err error, waited time.Duration) error {
+	corrupt, gone := errors.Is(err, errCorrupt), errors.Is(err, errNoObject)
 	switch {
-	case errors.Is(err, errCorrupt):
+	case corrupt:
 		s.count.corrupt.Add(1)
 		// Not deleted: another reader of the same object could come to this later, and would delete the
 		// good copy that has replaced it. That copy is what ends it, since the journal forgets this one.
 		log.Printf("store: %s is corrupt in the bucket; it is missing until it is copied again", d.key())
-	case errors.Is(err, errNoObject):
+	case gone:
 		s.count.misses.Add(1)
 	case (errors.Is(err, errLeft) || errors.Is(ctx.Err(), context.Canceled)) && waited < s.patience:
 		return err
@@ -591,22 +608,37 @@ func (s *store) unreadable(ctx context.Context, d digest, err error, waited time
 			s.suspect.Store(&d)
 		}
 	}
-	if !errors.Is(err, errNoObject) {
+	first := s.avoid(d)
+	switch {
+	case (gone || corrupt) && s.promiseBroken(d, first):
+	case gone, corrupt && !first: // one damaged object that many read at once is one failure
+	default:
 		s.meter.failed(waited >= s.readLimit)
 	}
-	s.avoid(d)
-	if errors.Is(err, errCorrupt) {
+	if corrupt {
 		s.journal.forget(d.hash)
-	} else if errors.Is(err, errNoObject) {
+	} else if gone {
 		s.forgetCopy(d)
 	}
 	return err
 }
 
-// avoid makes a blob missing for a while, so that the next question about it has Bazel upload it.
-func (s *store) avoid(d digest) {
-	s.bad.add(d)
+// promiseBroken is for a read that failed: if a build was told that the blob is there, that is the bucket's
+// failure, and else this says false. first is whether the blob has only now been found to be missing or wrong.
+func (s *store) promiseBroken(d digest, first bool) bool {
+	then, ok := s.told.get(d)
+	if ok && s.breaker.broken(then, first) {
+		s.untrue.Store(true)
+		s.present.forget() // what else it promised is worth no more
+	}
+	return ok
+}
+
+// avoid makes a blob missing for a while, so that the next question about it has Bazel upload it. It says
+// whether it wasn't already.
+func (s *store) avoid(d digest) bool {
 	s.present.drop(d)
+	return s.bad.add(d)
 }
 
 // blobReader is a blob on its way, of which no more than a part is in memory.
@@ -736,7 +768,7 @@ func (r *resumed) connect() error {
 		}
 		cancel()
 		if errors.Is(err, errCorrupt) || errors.Is(err, errNoObject) {
-			r.s.breaker.ok(callGet)
+			r.s.breaker.answered(callGet)
 			return err
 		}
 		if r.tooSlow() {
@@ -1222,10 +1254,9 @@ func (s *store) scanOnce() (found int, err error) {
 // emptied the bucket, or its lifecycle rule did while the machine slept, and everything must be copied
 // again. It costs a HEAD at each start and a PUT a day, and opens the first connection.
 func (s *store) checkJournal() {
-	key := "cas/journal-" + s.journal.id()
 	ctx, cancel := context.WithTimeout(s.noScan, s.idleLimit)
 	defer cancel()
-	object, err := s.bucket.Head(ctx, key)
+	object, err := s.bucket.Head(ctx, s.journalObject())
 	switch {
 	case err == nil && time.Since(object.Modified) < 24*time.Hour:
 		return
@@ -1237,10 +1268,17 @@ func (s *store) checkJournal() {
 		s.journal.reset()
 		s.wantScan()
 	}
-	text := "This tells grotz that the bucket still has what it copied.\n"
-	if err := s.bucket.Put(ctx, key, strings.NewReader(text), int64(len(text)), sha256.Sum256([]byte(text))); err != nil {
+	if err := s.putJournalObject(ctx); err != nil {
 		log.Printf("store: %v", err)
 	}
+}
+
+const journalText = "This tells grotz that the bucket still has what it copied.\n"
+
+func (s *store) journalObject() string { return "cas/journal-" + s.journal.id() }
+
+func (s *store) putJournalObject(ctx context.Context) error {
+	return s.bucket.Put(ctx, s.journalObject(), strings.NewReader(journalText), int64(len(journalText)), sha256.Sum256([]byte(journalText)))
 }
 
 // --- What is remembered
@@ -1257,11 +1295,13 @@ func newMemory(life time.Duration, most int) *memory {
 	return &memory{life: life, most: most, until: map[digest]time.Time{}}
 }
 
-func (m *memory) add(d digest) {
+// add says whether the digest is new.
+func (m *memory) add(d digest) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now()
+	old, ok := m.until[d]
 	if len(m.until) >= m.most {
-		now := time.Now()
 		for d, until := range m.until {
 			if now.After(until) {
 				delete(m.until, d)
@@ -1271,7 +1311,8 @@ func (m *memory) add(d digest) {
 			clear(m.until) // forgetting costs a question, and looking through it each time costs more
 		}
 	}
-	m.until[d] = time.Now().Add(m.life)
+	m.until[d] = now.Add(m.life)
+	return !ok || !now.Before(old)
 }
 
 func (m *memory) has(d digest) bool {
@@ -1285,6 +1326,66 @@ func (m *memory) drop(d digest) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.until, d)
+}
+
+func (m *memory) forget() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.until)
+}
+
+// promises remembers what builds were told is there, and for each how many promises had been broken by then. When
+// it is full it forgets, and then it can't say that a blob wasn't promised.
+type promises struct {
+	life time.Duration
+	most int
+
+	mu     sync.Mutex
+	told   map[digest]promise
+	forgot time.Time
+}
+
+type promise struct {
+	broken int
+	until  time.Time
+}
+
+const (
+	// Longer than an action waits in the queue.
+	promiseLife = 30 * time.Minute
+	// For promises.get: it can have been promised at any time.
+	promiseUnknown = -1
+)
+
+func newPromises(life time.Duration, most int) *promises {
+	return &promises{life: life, most: most, told: map[digest]promise{}}
+}
+
+func (p *promises) add(d digest, broken int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if len(p.told) >= p.most {
+		for d, old := range p.told {
+			if now.After(old.until) {
+				delete(p.told, d)
+			}
+		}
+		if len(p.told) >= p.most*3/4 {
+			clear(p.told)
+			p.forgot = now
+		}
+	}
+	p.told[d] = promise{broken, now.Add(p.life)}
+}
+
+func (p *promises) get(d digest) (broken int, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if old, ok := p.told[d]; ok && time.Now().Before(old.until) {
+		return old.broken, true
+	}
+	return promiseUnknown, time.Since(p.forgot) < p.life
 }
 
 // journal remembers, over restarts, which blobs were copied and on what day, so that a file is copied
@@ -1475,8 +1576,14 @@ func (j *journal) close() {
 }
 
 // probe says whether the bucket can be used again. After a read that failed or was slow, an answer alone says
-// little: some of that blob must come in good time.
+// little: some of that blob must come in good time. After broken promises, a small object must be as it was stored.
 func (s *store) probe(ctx context.Context) error {
+	if s.untrue.Load() {
+		if err := s.probePromise(ctx); err != nil {
+			return err
+		}
+		s.untrue.Store(false)
+	}
 	d := s.suspect.Load()
 	if d == nil {
 		ctx, cancel := context.WithTimeout(ctx, s.headLimit)
@@ -1499,6 +1606,43 @@ func (s *store) probe(ctx context.Context) error {
 		s.suspect.CompareAndSwap(d, nil)
 	}
 	return err
+}
+
+// probePromise reads the journal's object. A bucket that promises it and doesn't have it, or has it wrong, gets
+// it once more, so that one damaged object doesn't keep a good bucket out. If the bucket says itself that it isn't
+// there, that is honest, and it isn't stored: checkJournal must see that the bucket was emptied.
+func (s *store) probePromise(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, s.idleLimit)
+	defer cancel()
+	read := func() error {
+		body, _, err := s.bucket.Get(ctx, s.journalObject(), 0)
+		if err != nil {
+			return err
+		}
+		defer body.Close()
+		got, err := io.ReadAll(io.LimitReader(body, int64(len(journalText))+1))
+		if err == nil && string(got) != journalText {
+			err = errBroken
+		}
+		return err
+	}
+	err := read()
+	if !errors.Is(err, errNoObject) && !errors.Is(err, errBroken) {
+		return err
+	}
+	if _, err := s.bucket.Head(ctx, s.journalObject()); errors.Is(err, errNoObject) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := s.putJournalObject(ctx); err != nil {
+		return err
+	}
+	if err := read(); errors.Is(err, errNoObject) {
+		return errBroken // run takes "not there" for a good answer
+	} else {
+		return err
+	}
 }
 
 // meter adds up how much time builds lose to a slow bucket, over all calls that they wait for. Each call
@@ -1712,6 +1856,17 @@ func (m *meter) promise(size int64) bool {
 // breaker stops all calls to the bucket after a few failures in a row, or when they have cost too much time
 // (meter), and lets them go on when a probe does well. Each time that it opens again it stays open for
 // longer, until the bucket has done well for a good stretch: every round costs the builds something.
+//
+// A bucket can also answer well and not have what it promised, or have it wrong (broken). Bazel begins an action
+// again 5 times, and each time can find only one file more: an action, its command, and one directory below the
+// other. So that no action fails, whatever else is read meanwhile, each try that fails on a promise must count,
+// or end with the next question finding the breaker open:
+//
+//   - A broken promise counts if no other has since it was made. So many bad files that one question promised count
+//     once, and a try that isn't counted had another counted while it ran.
+//   - The third in promiseMemory opens the breaker, and so does each one after it. Good reads change nothing: they
+//     say nothing of the files that an action still has to find.
+//   - Then it stays open until no promise was found broken for quiet, which is longer than Bazel's longest pause.
 type breaker struct {
 	probe     func(context.Context) error
 	first     time.Duration // before the first probe, and four times as long with each round
@@ -1730,6 +1885,11 @@ type breaker struct {
 	putRounds int
 	since     time.Time // when calls were let go again
 	reads     int       // good ones since then
+	// The last broken promises that counted, the oldest first, and how many there were in all. A HEAD that works
+	// says nothing here: it is what promised them.
+	broke     [3]time.Time
+	brokeAll  int
+	lastBroke time.Time // a read of something promised that failed, counted or not
 	going     context.Context
 	stop      context.CancelFunc // ends the reads under way
 }
@@ -1737,7 +1897,12 @@ type breaker struct {
 const (
 	breakerFailures = 5
 	stretchReads    = 20
+	// Three tries of an action can each wait in the queue for promiseLife.
+	promiseMemory = 3 * promiseLife
+	quiet         = 3 * time.Second
 )
+
+var errBroken = errors.New("it doesn't have what it says it has")
 
 const (
 	callHead = iota
@@ -1795,6 +1960,48 @@ func (b *breaker) ok(call int) {
 	}
 }
 
+// answered is for a call that got an answer, and not a good one.
+func (b *breaker) answered(call int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failures[call] = 0
+}
+
+// broken is for a promise that wasn't kept, made when then promises had been broken, or promiseUnknown. first is
+// whether the blob wasn't known to be bad. It says whether the breaker is open now because of that.
+func (b *breaker) broken(then int, first bool) bool {
+	b.mu.Lock()
+	b.lastBroke = time.Now()
+	select {
+	case <-b.closed:
+	default: // the read wasn't tried, or was ended
+		enough := b.distrusted()
+		b.mu.Unlock()
+		return enough
+	}
+	if !b.distrusted() && (!first || then != promiseUnknown && then != b.brokeAll) {
+		b.mu.Unlock()
+		return false
+	}
+	b.brokeAll++
+	b.broke = [3]time.Time{b.broke[1], b.broke[2], b.lastBroke}
+	enough := b.distrusted()
+	b.mu.Unlock()
+	if enough {
+		b.open(callGet, errBroken)
+	}
+	return enough
+}
+
+// distrusted says whether any broken promise is now one too many. It needs b.mu.
+func (b *breaker) distrusted() bool { return time.Since(b.broke[0]) < promiseMemory }
+
+func (b *breaker) brokenSoFar() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.brokeAll
+}
+
 func (b *breaker) fail(call int, err error) {
 	b.mu.Lock()
 	b.failures[call]++
@@ -1834,6 +2041,7 @@ func (b *breaker) open(call int, err error) {
 		b.rounds++
 	}
 	b.closed = make(chan struct{})
+	b.lastBroke = time.Now() // the reads that this ends can have been promised too
 	b.stop()
 	b.opens.Add(1)
 	log.Printf("store: the bucket doesn't answer as it should, so builds go on without it: %v", err)
@@ -1871,6 +2079,16 @@ func (b *breaker) run(ctx context.Context) {
 			delay = min(2*next, b.most)
 		}
 		b.mu.Lock()
+		for b.distrusted() && time.Since(b.lastBroke) < quiet {
+			left := quiet - time.Since(b.lastBroke)
+			b.mu.Unlock()
+			select {
+			case <-time.After(left):
+			case <-ctx.Done():
+				return
+			}
+			b.mu.Lock()
+		}
 		clear(b.failures[:])
 		b.going, b.stop = context.WithCancel(context.Background())
 		b.since, b.reads = time.Now(), 0

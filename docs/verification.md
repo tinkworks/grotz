@@ -175,7 +175,9 @@ machine crashes, objects expire or go bad, and R2 is up, down, or answers a HEAD
 | `.breaker` | So is one whose read the open breaker ended before R2 was asked |
 
 Not in it: time. That the day's margin outlasts a build, and that a client asks again within the minute
-in which a failed file is remembered, are assumed. Nor are there several clients at once, files of different sizes,
+in which a failed file is remembered, are assumed. So is that the client may begin again as often as it has to, so `Finishes` doesn't say that a
+build with Bazel's 6 tries passes. That a bucket which promises what it doesn't have is shut out in time is only
+tested, for waits in the queue of up to 5 minutes (`TestStorePromisesInTheQueue`), and not for promises older than 30 minutes. Nor are there several clients at once, files of different sizes,
 parts of a file, when the breaker opens and closes, or results (`R2Results` has those). The disk loses files at most twice, as a build that
 loses them for ever can't end.
 
