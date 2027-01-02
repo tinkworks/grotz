@@ -779,7 +779,10 @@ curl -fsS -H "x-grotz-key: $key" "https://$app.fly.dev/metrics/proxy"    # count
 Each names up to 100 calls: method, client, target, bytes each way, seconds since the last byte
 (`quiet_seconds`), the longest time without one (`longest_seconds`), and `waits_for`, the side it waits for.
 In `slow` and `cut` that is the side it waited for in its longest silence, and it is missing if the call was
-never seen silent (the proxy looks every 5 s):
+never seen silent (the proxy looks every 5 s). Of a `ByteStream.Write` there is also `write`: the blob's size and a
+short hash of the upload id (both from the resource name), how far the messages that the proxy has read got
+(`write_offset`, `data`, `finish_write`, `client_ended`; `parse: unknown` if it couldn't read them), and how many
+other open calls upload under that id. The values of `waits_for`:
 
 - `the client to send`, `the client to read the answer`: look at the client or the network. If many uploads
   wait for Buildfarm at the same time, `the client to send` can also mean that they have filled their
