@@ -398,9 +398,9 @@ func (u *uploadState) record() *writeRecord {
 	return r
 }
 
-// countSame says in each Write's record how many other open calls have its upload id. self is 1 if the
-// recorded calls are still open. A scan, so there is no index of ids that could keep one after its call.
-func (w *watcher) countSame(calls []callRecord, self int) {
+// countSame says in each Write's record how many other open calls have its upload id. A scan, so
+// there is no index of ids that could keep one after its call.
+func (w *watcher) countSame(calls []callRecord) {
 	if !slices.ContainsFunc(calls, func(c callRecord) bool { return c.Write != nil && c.Write.Upload != "" }) {
 		return
 	}
@@ -413,13 +413,16 @@ func (w *watcher) countSame(calls []callRecord, self int) {
 			u.mu.Unlock()
 		}
 	}
-	w.mu.Unlock()
 	for _, c := range calls {
 		if c.Write != nil && c.Write.Upload != "" {
-			same := max(ids[c.Write.Upload]-self, 0)
+			same := ids[c.Write.Upload]
+			if _, open := w.open[c.call]; open { // it may have ended since it was recorded
+				same--
+			}
 			c.Write.SameUpload = &same
 		}
 	}
+	w.mu.Unlock()
 }
 
 // callRecord is one call in a record.
@@ -438,6 +441,8 @@ type callRecord struct {
 	// missing if look never saw it silent.
 	WaitsFor string       `json:"waits_for,omitempty"`
 	Write    *writeRecord `json:"write,omitempty"` // only of a ByteStream.Write
+
+	call *openCall
 }
 
 func (c *openCall) record(now time.Time) callRecord {
@@ -449,6 +454,7 @@ func (c *openCall) record(now time.Time) callRecord {
 		LongestSeconds: seconds(max(time.Duration(c.longest.Load()), c.quiet(now))),
 		WaitsFor:       c.waitsFor(),
 		Write:          c.upload.record(),
+		call:           c,
 	}
 }
 
@@ -557,7 +563,7 @@ func (w *watcher) ended(call *openCall, cut bool, now time.Time) {
 	r.WaitsFor = call.side
 	w.mu.Unlock()
 	calls := []callRecord{r}
-	w.countSame(calls, 0)
+	w.countSame(calls)
 	w.write(eventRecord{At: now.UTC(), Event: event, Calls: calls})
 }
 
@@ -627,7 +633,7 @@ func (w *watcher) look(now time.Time) {
 	total := len(quiet)
 	slices.SortFunc(quiet, func(a, b callRecord) int { return int(b.QuietSeconds*1000) - int(a.QuietSeconds*1000) })
 	quiet = quiet[:min(total, maxListed)]
-	w.countSame(quiet, 1)
+	w.countSame(quiet)
 	w.write(eventRecord{At: now.UTC(), Event: event, Open: len(open), Quiet: total, WaitsFor: waits, Calls: quiet})
 	// The log says no more than how many: names of targets stay on the volume.
 	log.Printf("watch: %s: %d of %d open calls had no byte for %.0f s; waiting for %v", event, total, len(open), quietAfter.Seconds(), waits)

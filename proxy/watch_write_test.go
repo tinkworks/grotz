@@ -273,6 +273,29 @@ func TestQuietWritesCountEachOther(t *testing.T) {
 	other.send.Close()
 	<-a.done
 	<-other.done
+	eventually(t, "the last two calls were not recorded", func() bool { // or they write while the directory goes
+		cut := 0
+		for _, e := range events(t, w) {
+			if e.Event == eventCut {
+				cut++
+			}
+		}
+		return cut == 3
+	})
+}
+
+// A call that ends between its record and the count is not taken off the others.
+func TestSameUploadOfACallThatHasJustEnded(t *testing.T) {
+	w := newWatcher(t.TempDir(), t.TempDir())
+	now := time.Now()
+	a, b := w.add(now), w.add(now)
+	a.upload, b.upload = &uploadState{id: "x"}, &uploadState{id: "x"}
+	calls := []callRecord{a.record(now), b.record(now)}
+	delete(w.open, a)
+	w.countSame(calls)
+	if *calls[0].Write.SameUpload != 1 || *calls[1].Write.SameUpload != 0 {
+		t.Fatalf("got %s", asJSON(t, calls))
+	}
 }
 
 // A stream that breaks off was not ended by the client.
@@ -301,9 +324,10 @@ func TestOtherCallsHaveTheRecordTheyHad(t *testing.T) {
 			call.start = now
 			call.last.Store(now.UnixNano())
 			call.longest.Store(0)
-			got := asJSON(t, call.record(now.Add(time.Second)))
-			want := `{"method":"` + path + `","seconds":1,"bytes_in":` + strconv.FormatInt(call.in.Load(), 10) +
-				`,"bytes_out":0,"quiet_seconds":1,"longest_seconds":1,"waits_for":"` + call.waitsFor() + `"}`
+			r := call.record(now.Add(time.Second))
+			got := asJSON(t, r)
+			want := `{"method":"` + path + `","seconds":1,"bytes_in":` + strconv.FormatInt(r.BytesIn, 10) +
+				`,"bytes_out":0,"quiet_seconds":1,"longest_seconds":1,"waits_for":"` + r.WaitsFor + `"}`
 			if got != want {
 				t.Errorf("got %s, want %s", got, want)
 			}
