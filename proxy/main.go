@@ -303,7 +303,7 @@ func serve() error {
 	transport := newTransport()
 	change := startHandover(transport)
 	// What a tenant may not do is refused before it waits for a slot.
-	forward := fair.handler(change.handler(newBuildfarmProxy(buildfarmServer, transport)))
+	forward := fair.handler(change.handler(newBuildfarmProxy(buildfarmServer, fair.transport(transport))))
 	// Inside the namespaces, so that it only sees what a tenant may do.
 	keeper := newResultKeeper(forward, transport, buildfarmServer)
 	if keeper != nil {
@@ -395,6 +395,9 @@ func serve() error {
 				defer cancel()
 				_ = server.Shutdown(ctx)
 				return
+			}
+			if fair.busy() {
+				lastUsed.Store(time.Now().UnixNano()) // a cancelled build's actions still run
 			}
 			quiet := min(time.Since(time.Unix(0, lastUsed.Load())), time.Since(change.askedAt()))
 			if idle > 0 && active.Load() == 0 && quiet > idle {

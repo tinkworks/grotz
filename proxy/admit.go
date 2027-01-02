@@ -12,17 +12,18 @@ package main
 // calls has waited for turnPatience, every tenant gets its share at once, above the limit, until a slot is
 // free again. Those calls wait in Buildfarm's queue behind all that it has, so they take nothing from it.
 //
+// Buildfarm goes on with an action whose caller has gone, so the action keeps its slot, and the proxy stays on
+// the line for it, until it ends (admit_stream.go, #106).
+//
 // To Bazel a held call looks like one in Buildfarm's queue: it gets an Operation in the stage QUEUED now
 // and then. Bazel takes the name of the last Operation it saw for the call's, so the name may change once
 // Buildfarm answers. If the call breaks off before that, Bazel asks for the made-up name with
 // WaitExecution, gets NOT_FOUND and calls Execute again (its GrpcRemoteExecutor, 9.3.3).
 //
 // Known limits:
-//   - A slot is free when its call ends, not when its action does. Buildfarm goes on with an action whose
-//     caller has gone, so a tenant that cancels a build and starts another can have one more share at work
-//     for each build it cancelled, until those actions end.
-//   - When many connections break at once, their slots go to held calls. Then Bazel comes back with
-//     WaitExecution, which is never held, and more than the limit is forwarded until enough calls end.
+//   - Nothing stops the actions of a cancelled build, so its tenant waits for them like for any others.
+//   - What the proxy knows is gone when it starts again. Actions that Buildfarm still has then are counted once
+//     somebody asks for them, and a WaitExecution, which is never held, can go above the limit.
 //   - A call that breaks off while it is held has lost its place, and goes to the back of its tenant's line.
 //   - A tenant whose own calls keep all of its share without working waits for them like before.
 
@@ -30,11 +31,13 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -65,18 +68,26 @@ const (
 	// A call that has waited this long for its turn, with its tenant below its even share, waits no more. On a
 	// machine with enough to do, slots come free all the time, and the line keeps its order.
 	turnPatience = 30 * time.Second
+	// An action without a caller keeps its slot, and the machine awake, no longer than this. None runs for more
+	// than an hour (maximumActionTimeout in buildfarm.yml), but one that no machine can run waits for ever.
+	strandedPatience = 65 * time.Minute
 )
 
 // ticket is an Execute or WaitExecution call, from its arrival to its end.
 type ticket struct {
 	tenant string
-	// work names what Buildfarm does for the call. Calls for the same work take one slot together.
+	// work names what Buildfarm does for the call, never "". Calls for the same work take one slot together.
 	work      string
 	number    uint64        // in order of arrival
 	since     time.Time     // its arrival
 	ready     chan struct{} // closed when the call may be forwarded
 	forwarded bool
 	charged   bool // it takes a slot
+
+	hangUp    context.CancelFunc // ends its stream from Buildfarm; nil while there is none
+	operation string             // the name that Buildfarm gave the action, once it has
+	stranded  bool               // the caller has gone, and the stream goes on
+	limit     *time.Timer        // of a stranded one
 }
 
 // share is what one tenant has.
@@ -99,11 +110,14 @@ type admission struct {
 	turns    uint64
 	lastTurn map[string]uint64    // of each tenant ever served; kept when its share goes, or it would count as new
 	working  map[string][]*ticket // the forwarded calls for each work
+	names    map[string]string    // the work of each operation that one of those calls has the name of
+	stranded int
 
 	closed  chan struct{}
 	closing sync.Once
 
-	patience time.Duration // answerPatience
+	patience         time.Duration // answerPatience
+	strandedPatience time.Duration
 
 	now   func() time.Time                       // tests change these two
 	after func(d time.Duration) <-chan time.Time // the time between keepalives
@@ -116,8 +130,8 @@ func newAdmission(fair, slots string, held *atomic.Int64) (*admission, error) {
 	}
 	a := &admission{
 		slots: slotsPerMachine, held: held, machines: 1,
-		shares: map[string]*share{}, lastTurn: map[string]uint64{}, working: map[string][]*ticket{},
-		closed: make(chan struct{}), patience: answerPatience, now: time.Now, after: time.After,
+		shares: map[string]*share{}, lastTurn: map[string]uint64{}, working: map[string][]*ticket{}, names: map[string]string{},
+		closed: make(chan struct{}), patience: answerPatience, strandedPatience: strandedPatience, now: time.Now, after: time.After,
 	}
 	if slots != "" {
 		n, err := strconv.Atoi(slots)
@@ -155,12 +169,12 @@ func (a *admission) setMachines(n int) {
 	a.dispatch()
 }
 
-// arrive takes a call in. It may be ready at once; if not, it waits for its turn.
+// arrive takes a call in. It may be ready at once; if not, it waits for its turn. Without work it is like no other.
 func (a *admission) arrive(tenant, work string) *ticket {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	t := a.ticket(tenant, work)
-	if work != "" && len(a.working[work]) > 0 {
+	if len(a.working[t.work]) > 0 {
 		a.forward(t, false)
 		return t
 	}
@@ -172,10 +186,14 @@ func (a *admission) arrive(tenant, work string) *ticket {
 }
 
 // resume takes in a call for work that Buildfarm already has, whatever is forwarded: after a broken
-// connection Bazel waits for its action with WaitExecution, and the action still has its slot.
+// connection Bazel waits for its action with WaitExecution, and the action still has its slot. work is
+// operationWork of the name it asks for.
 func (a *admission) resume(tenant, work string) *ticket {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if action, ok := a.names[work]; ok {
+		work = action
+	}
 	t := a.ticket(tenant, work)
 	a.forward(t, len(a.working[work]) == 0)
 	return t
@@ -184,13 +202,54 @@ func (a *admission) resume(tenant, work string) *ticket {
 // ticket makes one. The caller has a.mu, as for the methods below.
 func (a *admission) ticket(tenant, work string) *ticket {
 	a.arrived++
+	if work == "" {
+		work = fmt.Sprint("call ", a.arrived)
+	}
 	return &ticket{tenant: tenant, work: work, number: a.arrived, since: a.now(), ready: make(chan struct{})}
 }
 
-// leave ends a call, forwarded or not.
+// leave is for a call whose caller has gone, answered or not. If Buildfarm still works for it and no other call
+// is known to be on the line for that, its stream stays.
 func (a *admission) leave(t *ticket) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if t.hangUp != nil && a.twin(t) == nil {
+		t.stranded = true
+		a.stranded++
+		hangUp := t.hangUp
+		t.limit = time.AfterFunc(a.strandedPatience, func() {
+			log.Printf("an action without a caller kept its slot for %v; giving it back", a.strandedPatience)
+			hangUp()
+		})
+		return
+	}
+	a.remove(t)
+}
+
+// twin is another call with a stream from the same operation, or nil. The caller has a.mu.
+func (a *admission) twin(t *ticket) *ticket {
+	if t.operation == "" {
+		return nil
+	}
+	for _, o := range a.working[t.work] {
+		if o != t && o.hangUp != nil && o.operation == t.operation {
+			return o
+		}
+	}
+	return nil
+}
+
+// remove takes a call out, with its stream. The caller has a.mu.
+func (a *admission) remove(t *ticket) {
+	if t.hangUp != nil {
+		t.hangUp()
+		t.hangUp = nil
+	}
+	if t.stranded {
+		t.stranded = false
+		t.limit.Stop()
+		a.stranded--
+	}
 	s := a.share(t.tenant)
 	if !t.forwarded {
 		for i, w := range s.waiting {
@@ -200,12 +259,17 @@ func (a *admission) leave(t *ticket) {
 				break
 			}
 		}
-	} else if t.work != "" {
+	} else {
 		var others []*ticket
+		known := false
 		for _, o := range a.working[t.work] {
 			if o != t {
 				others = append(others, o)
+				known = known || o.operation == t.operation
 			}
+		}
+		if name := operationWork(t.operation); !known && a.names[name] == t.work {
+			delete(a.names, name)
 		}
 		if len(others) > 0 {
 			a.working[t.work] = others
@@ -248,9 +312,7 @@ func (a *admission) forward(t *ticket, charged bool) {
 	if charged {
 		a.charge(t)
 	}
-	if t.work != "" {
-		a.working[t.work] = append(a.working[t.work], t)
-	}
+	a.working[t.work] = append(a.working[t.work], t)
 	close(t.ready)
 }
 
@@ -311,9 +373,6 @@ func (a *admission) overdue() {
 // callers want only once (mergeExecutions, on by default), and answers from the result for a minute after,
 // so they take nobody's slot, and would only wait behind slow compiles for an answer that is there.
 func (a *admission) join(work string) {
-	if work == "" {
-		return
-	}
 	for _, s := range a.shares {
 		kept := s.waiting[:0:0]
 		for _, t := range s.waiting {
@@ -347,31 +406,41 @@ func (a *admission) handler(next http.Handler) http.Handler {
 	})
 }
 
-// waitExecution reads the request to its end first: Buildfarm doesn't answer before that, and a slot is for work.
-// The end of an Execute request has come already, where there are tenants (namespaces).
-func (a *admission) waitExecution(next http.Handler, w http.ResponseWriter, r *http.Request) {
+// wholeRequest reads the request to its end: Buildfarm doesn't answer before that, and a slot is for work. And
+// a stream that outlives its caller can't read from it. It returns nil if it has refused the call.
+func wholeRequest(w http.ResponseWriter, r *http.Request) *http.Request {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxPeek+1))
 	if err != nil {
 		refuse(w, r, "14", "the request could not be read", http.StatusBadRequest)
-		return
+		return nil
 	}
 	if len(body) > maxPeek {
 		refuseUnread(w, r, "8", fmt.Sprintf("the request is larger than %d bytes", maxPeek), http.StatusRequestEntityTooLarge)
-		return
+		return nil
 	}
 	whole := *r
 	whole.Body = io.NopCloser(bytes.NewReader(body))
-	r = &whole
+	return &whole
+}
+
+func (a *admission) waitExecution(next http.Handler, w http.ResponseWriter, r *http.Request) {
+	if r = wholeRequest(w, r); r == nil {
+		return
+	}
 	name := string(lengthField(peekMessage(r), 1)) // WaitExecutionRequest.name
 	if strings.HasPrefix(name, heldName) {
 		refuse(w, r, "5", "the call was still waiting for its turn", http.StatusNotFound)
 		return
 	}
-	defer a.leave(a.resume(tenantOf(r.Context()), "operation "+name))
-	next.ServeHTTP(&promptWriter{w, a.patience}, r)
+	t := a.resume(tenantOf(r.Context()), operationWork(name))
+	defer a.leave(t)
+	next.ServeHTTP(&promptWriter{w, a.patience}, withTicket(r, t))
 }
 
 func (a *admission) execute(next http.Handler, w http.ResponseWriter, r *http.Request) {
+	if r = wholeRequest(w, r); r == nil {
+		return
+	}
 	work := ""
 	request := peekMessage(r)
 	// ExecuteRequest.action_digest (6), and instance_name (1).
@@ -391,6 +460,7 @@ func (a *admission) execute(next http.Handler, w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	r = withTicket(r, t)
 	if h == nil {
 		next.ServeHTTP(w, r)
 		return
@@ -451,7 +521,7 @@ func (a *admission) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	slots, charged := a.slots*a.machines, a.charged
+	slots, charged, stranded := a.slots*a.machines, a.charged, a.stranded
 	a.mu.Unlock()
 	for _, m := range []struct {
 		name  string
@@ -459,6 +529,7 @@ func (a *admission) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	}{
 		{"grotz_execute_slots", int64(slots)},
 		{"grotz_execute_slots_taken", int64(charged)},
+		{"grotz_stranded_calls", int64(stranded)},
 		{"grotz_held_calls", a.held.Load()},
 	} {
 		fmt.Fprintf(w, "# TYPE %s gauge\n%s %d\n", m.name, m.name, m.value)

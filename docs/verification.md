@@ -20,7 +20,7 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 | [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers`, `NotBlamed` | as the code is, with one known flaw: `.lag-gone` ([#108](https://github.com/tinkworks/grotz/issues/108), 10) |
 | [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
 | [`R2Results`](verification/R2Results.tla) | an action's result in R2, its files there, and the days on which both go | `ServedHasFiles`, `KeptHasFiles`, `CheckedWhenServed` | as the code is ([#94](https://github.com/tinkworks/grotz/issues/94)) |
-| [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `CapKept`, `FewestFirst`, `TakeTurns`, `ShareServed`, `ShareAtOnce`, `EveryCallServed`, `HeldWakes` | in review ([#91](https://github.com/tinkworks/grotz/issues/91)) |
+| [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `NoMoreThanItsSlots`, `OneSlotPerAction`, `CapKept`, `FewestFirst`, `TakeTurns`, `ShareServed`, `ShareAtOnce`, `EveryCallServed`, `ResumedAnswered`, `HeldWakes` | as the code is, with the known limit `.relay` |
 | [`ExecutorLink`](verification/ExecutorLink.tla) | how an executor and the main machine agree on their image: the greeting on the private link, wake requests, a main machine that is replaced in place | `OneImage`, `OwnResults`, `OwnFiles`, `NotBlamed`, `WorkServed`, `UselessStops`, `StartEnds`, `AllDeployed` | as the code is ([#137](https://github.com/tinkworks/grotz/pull/137)): `proxy/private.go`, `proxy/forward.go`, `proxy/scale.go`, `start-executor.sh` |
 
 ## How it is laid out
@@ -211,37 +211,48 @@ action share a slot. A slot can be taken without any work behind it, for ever: b
 run, or by a client that keeps asking. So once a call has waited too long (30 s), each tenant gets its even share
 (the cap divided by the tenants that wait or have a slot, at least 1) above the cap, until a slot is free again.
 
+Buildfarm goes on with an action whose callers have all gone. So the proxy stays on the line in their place, and the
+action keeps its slot until it ends ([#106](https://github.com/tinkworks/grotz/issues/106)). A caller that comes back,
+with Execute or with WaitExecution, is matched to that slot.
+
+- `NoMoreThanItsSlots`: of no tenant are more actions at work than it has slots, whatever its callers do.
+  `OneSlotPerAction`: and no action takes two.
 - `NoIdleSlot`: no call is held while a slot is free, so a tenant alone gets every slot.
 - `OneSlotEach`: no slot is leaked, and forwarded calls for the same work have exactly one.
-- `CapKept`: an Execute call goes above the cap only if its tenant has no more than its even share with it.
-  WaitExecution always may.
+- `CapKept`: a call goes above the cap only if its tenant has no more than its even share with it.
 - `ShareServed`: nobody waits for ever with less than its even share, even if no other call ever ends.
   `ShareAtOnce`: after the first wait, what a tenant lacks it gets at once, and not one call for each wait.
 - `FewestFirst`, `TakeTurns`: the two halves of the rule for a free slot.
 - `EveryCallServed`: every held call is forwarded in the end or its client leaves, if no action is asked for without a
-  break for ever.
+  break for ever. Callers with WaitExecution, and the proxy's own calls, count there too: they now share the action's
+  slot instead of taking another, so they can hand it on for ever just as Execute calls can (`.relay`).
+- `ResumedAnswered`: a call that came back with WaitExecution is answered or its client leaves, if actions end. It
+  never waits for a slot, so it needs nothing from other callers.
 - `HeldWakes`: while calls are held, an executor wakes.
 
 | Config | What it shows |
 | --- | --- |
 | `.arrival` | The rule before: a tie went to the call that came first, so a tenant with many calls waiting got slot after slot |
 | `.fifo`, `.tie` | First in, first out isn't fair, and a tie that always goes the same way starves a tenant |
+| `.cancelled` | As it was: when a slot is free as soon as the caller leaves, a tenant has more actions at work than slots |
+| `.resume` | As it was: a call that broke off comes back with WaitExecution above the cap, as its slot went to another |
+| `.twice` | A WaitExecution must be matched with its action's slot, or the action takes two |
 | `.leak` | A call that leaves as it is let through must give its slot back |
 | `.nohandover` | A slot must go to another call for the same action when its owner ends |
 | `.nowake` | The scaler must count held calls, as Buildfarm's own queue stays empty |
 | `.overcap` | One slot too many with two machines is noticed |
 | `.stuck`, `.noshare` | Calls that never end don't keep others from their share; without the rule they do |
-| `.resume` | Known limit: a WaitExecution after a broken connection goes above the cap |
-| `.twice` | Known limit: an action takes two slots when one of its two callers comes back with WaitExecution |
 | `.relay` | Known limit: calls for one action that never stop keep its slot, and their own tenant's others wait |
 
-`.arrival`, `.fifo`, `.tie` and `.resume` leave the even share out, so that each shows only its own rule. `CapAlways`
-(nothing ever goes above the cap) was false before, through WaitExecution, and is now false by design too.
+`.arrival`, `.fifo`, `.tie` and `.resume` leave the even share out, so that each shows only its own rule.
 
-Not in it: time, so neither how long a call waits (any wait may be too long) nor how long an executor stays awake; the keepalives of held calls;
-what Buildfarm does with the calls above the cap, which join the end of its queue;
-a restart of the proxy or of Buildfarm; an executor that is asked to wake and never comes; how many slots a machine
-should have; more than two tenants. The quick configs have three or four calls, the slow ones five.
+Not in it: time, so neither how long a call waits (any wait may be too long) nor how long an executor stays awake;
+the keepalives of held calls; what Buildfarm does with the calls above the cap, which join the end of its queue; the
+time limit for a slot without a caller (65 minutes, longer than an action may run), after which an action counts as
+ended, so one that no machine can run is given up; a restart of the proxy or of Buildfarm, after which the proxy
+counts an action again only once somebody asks for it; an action that Buildfarm runs twice at the same time; an
+executor that is asked to wake and never comes; how many slots a machine should have; more than two tenants. The
+quick configs have three or four calls, the slow ones five.
 
 ## ExecutorLink
 
