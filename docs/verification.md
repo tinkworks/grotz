@@ -264,7 +264,8 @@ and whether it has the greeting, so either side can be from before it. Whatever 
 
 The last four are of a main machine that is replaced, or restarts during a build, finitely often. They assume of
 Buildfarm's worker that it gives up an action whose result it can't write, and that it ends if it doesn't reach Valkey
-as it starts (`.no-startends`). Nobody has tried the second. `proxy awake` takes a worker whose metrics it can't read for a busy one, without a limit.
+as it starts (`.no-startends`). Nobody has tried the second (#140). `WorkServed` also assumes that a start which the
+main machine lets in succeeds in the end: a worker that ends at each start serves nothing. `proxy awake` takes a worker whose metrics it can't read for a busy one, without a limit.
 
 | Config | Without the rule |
 | --- | --- |
@@ -279,6 +280,9 @@ as it starts (`.no-startends`). Nobody has tried the second. `proxy awake` takes
 | `.no-expires` | An executor that refused is never asked again, though it has been deployed since |
 
 `.two` and `.liveness-two` (slow) have two executors.
+
+No config shows that an executor must stop at once when it is refused, on the link or with a 409: without either stop
+everything above still holds, because an executor that gets no work stops when it has idled long enough. The stops save that time.
 
 Not in it: how long anything takes, such as work that waits up to 5 minutes for an executor that refused and was deployed right
 after; two deploys at a time, or one that stops half way and isn't run again (its executors stay refused); an executor
