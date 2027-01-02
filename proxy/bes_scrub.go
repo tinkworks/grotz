@@ -5,6 +5,7 @@ package main
 // that prints a secret in some other form has put it on the page, and so pages need a login.
 
 import (
+	"cmp"
 	"encoding/base64"
 	"regexp"
 	"slices"
@@ -110,7 +111,14 @@ var (
 )
 
 // scrubber removes secrets from a line.
-type scrubber struct{ exact *strings.Replacer }
+type scrubber struct {
+	exact *strings.Replacer
+	parts map[string]struct{} // each partSize bytes in a row of a known secret, in every form
+}
+
+// So much of a known secret in a row is removed even if the rest isn't there: a line can end within it, as
+// base64's do after 76 characters, and what comes before or after it changes the base64 of its ends.
+const partSize = 16
 
 func newScrubber(secrets []string) scrubber {
 	var forms []string
@@ -118,17 +126,53 @@ func newScrubber(secrets []string) scrubber {
 		if len(secret) < 8 {
 			continue
 		}
-		forms = append(forms, secret, strings.ToUpper(secret),
-			strings.TrimRight(base64.StdEncoding.EncodeToString([]byte(secret)), "="),
-			strings.TrimRight(base64.URLEncoding.EncodeToString([]byte(secret)), "="))
+		forms = append(forms, secret, strings.ToUpper(secret))
+		for _, encoding := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+			forms = append(forms, encoding.EncodeToString([]byte(secret)))
+			// Base64 takes 3 bytes at a time, so a secret looks different after each number of bytes before it.
+			for before := range 3 {
+				text := encoding.EncodeToString(append(make([]byte, before), secret...))
+				// Only the characters that hold nothing but the secret: the others depend on what is around it.
+				forms = append(forms, text[(before*8+5)/6:(before+len(secret))*8/6])
+			}
+		}
 	}
 	// The longest first: at one place, the first that fits is taken.
-	slices.SortFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	slices.SortFunc(forms, func(a, b string) int { return cmp.Or(len(b)-len(a), strings.Compare(a, b)) })
 	var pairs []string
+	parts := map[string]struct{}{}
 	for _, form := range slices.Compact(forms) {
 		pairs = append(pairs, form, removed)
+		for i := 0; i+partSize <= len(form); i++ {
+			parts[form[i:i+partSize]] = struct{}{}
+		}
 	}
-	return scrubber{strings.NewReplacer(pairs...)}
+	return scrubber{strings.NewReplacer(pairs...), parts}
+}
+
+// removeParts removes what is left of a known secret that isn't there as a whole.
+func (s *scrubber) removeParts(line string) string {
+	if len(s.parts) == 0 {
+		return line
+	}
+	var out strings.Builder
+	at := 0
+	for i := 0; i+partSize <= len(line); i++ {
+		if _, known := s.parts[line[i:i+partSize]]; !known {
+			continue
+		}
+		out.WriteString(line[at:i])
+		out.WriteString(removed)
+		at = i + partSize
+		for at < len(line) {
+			if _, known := s.parts[line[at+1-partSize:at+1]]; !known {
+				break
+			}
+			at++
+		}
+		i = at - 1
+	}
+	return out.String() + line[at:]
 }
 
 func (s *scrubber) line(line string) string {
@@ -156,7 +200,7 @@ func (s *scrubber) line(line string) string {
 				}
 				to = secret.end(&text, line[m[0]:from], from)
 			}
-			if from < 0 || to <= from || strings.HasPrefix(line[from:to], removed) ||
+			if from < 0 || to <= from || line[from:to] == removed ||
 				secret.digit && !strings.ContainsAny(line[from:to], "0123456789=") {
 				continue
 			}
@@ -167,7 +211,7 @@ func (s *scrubber) line(line string) string {
 		out.WriteString(line[at:])
 		line = out.String()
 	}
-	return line
+	return s.removeParts(line) // last: a hole in another secret would hide it from its pattern
 }
 
 // scrubbed is a line while one pattern goes over it.

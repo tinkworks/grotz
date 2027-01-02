@@ -100,7 +100,7 @@ type besConn struct {
 }
 
 func (g *besIngest) stream(w http.ResponseWriter, r *http.Request) {
-	conn := &besConn{tenant: tenantOf(r.Context()), secrets: append(slices.Clone(g.secrets), r.Header.Values(keyHeader)...)}
+	conn := &besConn{tenant: tenantOf(r.Context()), secrets: append(slices.Clone(g.secrets), r.Header.Get(keyHeader))} // the one that was checked
 	conn.kept = g.enter(conn.tenant)
 	defer g.leave(conn)
 
