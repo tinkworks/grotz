@@ -425,6 +425,13 @@ has done well for 10 minutes. What is just fast enough isn't stopped: then 1000 
 takes 100 s. A file that couldn't be read is missing for a minute. `grotz_store_lost_milliseconds_total` has
 the time lost.
 
+**An R2 that says it has files and doesn't** is left alone too. Bazel tries an action 6 times, and each try can find
+only one missing file more. So 3 files that R2 had promised in the last 30 s, and then didn't have or had wrong, stop
+all questions, and every file is missing at once. An answered question doesn't undo such a file, and only 20 good
+reads in a row do. One damaged file, however many read it, one that a lifecycle rule deletes, or one that R2 never
+promised stops nothing. R2 is asked again when one small object can be read as it was stored. If it breaks 2 more
+promises, the pauses get longer as above.
+
 **What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
 in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.
 It reads no file and asks R2 nothing but whether one small object is still there, which tells it if the

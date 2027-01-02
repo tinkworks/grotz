@@ -136,6 +136,7 @@ func TestStoreCorrupt(t *testing.T) {
 					wrong = wrong[:size-1]
 				}
 				server.set(d.key(), wrong)
+				clear(s.breaker.unkept) // each is the only one
 				s.present.add(d)
 				s.journal.add(d.hash, time.Time{})
 				got, err := readAll(s, d, 0)
