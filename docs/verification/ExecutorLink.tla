@@ -37,7 +37,7 @@ Rules == {
     "conflict",    \* a wake request from a main machine with another image is refused, and stops the executor
     "linkid",      \* a wake request names the greeting too, and not only the compiler
     "expires",     \* an executor that refused is asked again after a while
-    "startends" }  \* not grotz's but assumed: a worker that doesn't reach Valkey as it starts ends
+    "startends" }  \* a worker that doesn't reach Valkey as it starts ends, by itself or by start-executor.sh
 
 ASSUME Without \subseteq Rules
 ASSUME First \in Images

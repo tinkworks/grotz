@@ -87,4 +87,4 @@ ExecutorLink.tla	ExecutorLink.no-retry.cfg	invariant NotBlamed	silence means ano
 ExecutorLink.tla	ExecutorLink.no-conflict.cfg	property WorkServed	a wake request isn't refused: an executor from before the greeting stays awake
 ExecutorLink.tla	ExecutorLink.no-linkid.cfg	property WorkServed	the same, if the request names only the compiler
 ExecutorLink.tla	ExecutorLink.no-expires.cfg	property WorkServed	an executor that refused is never asked again
-ExecutorLink.tla	ExecutorLink.no-startends.cfg	property StartEnds	assumption: a worker that doesn't reach Valkey as it starts ends
+ExecutorLink.tla	ExecutorLink.no-startends.cfg	property StartEnds	a worker that doesn't reach Valkey as it starts waits for ever

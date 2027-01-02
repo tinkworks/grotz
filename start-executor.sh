@@ -122,6 +122,7 @@ env -i PATH="$PATH" LANG=C.UTF-8 setpriv --reuid buildfarm --regid buildfarm --c
   -jar /app/build_buildfarm/buildfarm-shard-worker_deploy.jar /etc/buildfarm-executor.yml \
   --prometheus_port=9090 &
 worker=$!
+worker_began=$SECONDS
 
 # On TERM (a stop or a deploy), end the worker and, if it ended in time, mark the cache whole. A
 # worker told to stop while it starts waits for ever, and has nothing to keep yet: until its metrics
@@ -147,6 +148,21 @@ stop() {
   exit 0
 }
 trap stop TERM INT
+# A worker that loses the main machine while it connects to Valkey ends by itself after about 40 s, but not always:
+# it can wait for ever, and `proxy awake` takes a worker without metrics for a busy one (#140). Its own port opens
+# when it has connected, before it lists its cache, so however long the list of a big cache takes, it isn't cut off.
+# From then on it needs no main machine to open its metrics.
+start_limit=100
+{
+  until (: < /dev/tcp/127.0.0.1/8982) 2> /dev/null; do
+    if ((SECONDS >= worker_began + start_limit)); then
+      echo "start-executor: the worker didn't connect to the main machine in $start_limit s; stopping" >&2
+      kill -TERM $$
+      break
+    fi
+    sleep 1
+  done
+} &
 # The worker ending by itself is a failure: no marker. `proxy awake` ending with 0 is the idle
 # stop, or the one for a main machine with another image.
 status=0
