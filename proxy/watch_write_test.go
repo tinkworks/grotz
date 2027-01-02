@@ -280,7 +280,7 @@ func TestQuietWritesCountEachOther(t *testing.T) {
 				cut++
 			}
 		}
-		return cut == 3
+		return cut == 2 // quietWrites has removed the record of b
 	})
 }
 
