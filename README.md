@@ -409,7 +409,7 @@ miss would wait for R2, and actions wait for one another: in a build of rust-bui
 the time with an R2 that takes 40 ms, and 7% with 80 ms. Each action that runs costs one PUT more, and each start one
 for every 1000 results. After 5 lookups in a row that took too long there are none for 30 s.
 
-**R2 can cost hits and a little time, not builds.** A file counts as present only if R2 said so in the last 30
+**R2 is meant to cost hits and a little time, not builds.** The limits of that are below. A file counts as present only if R2 said so in the last 30
 s, and if it can arrive, at the speed seen lately, in the minute that the worker has for all inputs of an
 action. A question has half a second, and a millisecond more for each file in it, up to 3 s. What isn't
 answered by then is missing, and Bazel uploads it. Every file from R2 is hashed before its last byte is given
@@ -426,11 +426,17 @@ takes 100 s. A file that couldn't be read is missing for a minute. `grotz_store_
 the time lost.
 
 **An R2 that says it has files and doesn't** is left alone too. Bazel tries an action 6 times, and each try can find
-only one missing file more. So 3 files that R2 had promised in the last 30 s, and then didn't have or had wrong, stop
-all questions, and every file is missing at once. An answered question doesn't undo such a file, and only 20 good
-reads in a row do. One damaged file, however many read it, one that a lifecycle rule deletes, or one that R2 never
-promised stops nothing. R2 is asked again when one small object can be read as it was stored. If it breaks 2 more
-promises, the pauses get longer as above.
+only one missing file more. grotz remembers for 30 minutes what a build was told is there. The third time in 90
+minutes that such a file is then gone or wrong, R2 isn't asked any more, and every file is missing at once. R2 is
+asked again when a small object can be read as it was stored and no build has missed a promised file for 3 s. Until
+the 90 minutes are over, each broken promise then stops it again, for longer each time, as above. Good reads of other
+files don't change that, because they don't help the action that fails.
+
+- What a good R2 loses by it: files that one question promised count once, however many are bad and however many
+  read them, and files that were never promised don't count. But three separate losses in 90 minutes, such as a wrong
+  `R2_EXPIRE_DAYS` or damaged objects found one by one, stop it for some seconds, and more of them for up to 10 minutes each time.
+- What can still fail a build: an action that waits in the queue for more than 30 minutes, a `--remote_retries` below 3,
+  and a `proxy store` that ends and with it forgets what it promised. A bucket that fails in several ways at once wasn't tried.
 
 **What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
 in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.

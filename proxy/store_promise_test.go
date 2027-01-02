@@ -5,13 +5,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +27,11 @@ import (
 // the next: it asks for all, uploads what is missing and begins. If one can't be read it begins again, 5 times,
 // with Bazel's pauses. It returns how many tries that took, or 0 if the build fails.
 func deepAction(s *store, inputs []digest) int {
+	return queuedAction(s, inputs, func() time.Duration { return 0 })
+}
+
+// queuedAction is deepAction with a wait in the queue between each question and the reads.
+func queuedAction(s *store, inputs []digest, queue func() time.Duration) int {
 	disk := map[digest]bool{}
 	for try := range 6 {
 		for i, missing := range s.missing(context.Background(), inputs) {
@@ -31,6 +39,7 @@ func deepAction(s *store, inputs []digest) int {
 				disk[inputs[i]] = true
 			}
 		}
+		time.Sleep(queue())
 		lost := false
 		for _, d := range inputs {
 			if disk[d] {
@@ -73,8 +82,9 @@ func liar(get func(w http.ResponseWriter, key string, size int) bool) func(http.
 	return func(w http.ResponseWriter, r *http.Request) bool {
 		key := strings.TrimPrefix(r.URL.Path, "/blobs/")
 		var size int
-		if _, name, ok := strings.Cut(path.Base(key), "-"); ok {
-			_, _ = fmt.Sscanf(name, "%d", &size)
+		// Not of the journal's object: its name ends at random, and that can be a number too.
+		if hash, name, _ := strings.Cut(path.Base(key), "-"); len(hash) == 2*sha256.Size {
+			size, _ = strconv.Atoi(name)
 		}
 		switch r.Method {
 		case http.MethodHead:
@@ -145,7 +155,7 @@ func TestStoreBrokenPromises(t *testing.T) {
 					if !test.closes && (opens != 1 || !s.breaker.isOpen()) {
 						t.Errorf("opened %d times, and is open: %v", opens, s.breaker.isOpen())
 					}
-					// 1, 4, 16 and 64 s, and a little more.
+					// 3 s, 4, 16 and 64 s, and a little more.
 					if test.closes && (opens < 3 || opens > 5) {
 						t.Errorf("opened %d times", opens)
 					}
@@ -174,6 +184,105 @@ func TestStoreEverySecondPromise(t *testing.T) {
 	})
 }
 
+// However long an action waits in the queue between the question and the reads, it passes.
+func TestStorePromisesInTheQueue(t *testing.T) {
+	always := func(d time.Duration) func() time.Duration { return func() time.Duration { return d } }
+	upTo := func(d time.Duration) func() time.Duration {
+		return func() time.Duration { return time.Duration(rand.Int64N(int64(d))) }
+	}
+	for _, queue := range []struct {
+		name string
+		wait func() time.Duration
+	}{
+		{"0 s", always(0)}, {"8 s", always(8 * time.Second)}, {"20 s", always(20 * time.Second)}, {"31 s", always(31 * time.Second)},
+		{"120 s", always(2 * time.Minute)}, {"up to 8 s", upTo(8 * time.Second)}, {"up to 5 min", upTo(5 * time.Minute)},
+	} {
+		for _, bucket := range []string{"has nothing", "all bytes wrong", "keeps what is new"} {
+			for _, parallel := range []int{1, 8, 32} {
+				t.Run(fmt.Sprintf("%s, %s, %d at once", queue.name, bucket, parallel), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						server, s := promiseStore(t)
+						server.hook(liar(func(w http.ResponseWriter, key string, size int) bool {
+							switch {
+							case bucket == "all bytes wrong":
+								return wrongBytes(w, key, size)
+							case bucket == "keeps what is new" && server.get(key) != nil:
+								return false
+							}
+							return notThere(w, key, size)
+						}))
+						var failed atomic.Int64
+						var wait sync.WaitGroup
+						for range parallel {
+							wait.Go(func() {
+								for range 30 {
+									if queuedAction(s, newBlobs(12), queue.wait) == 0 {
+										failed.Add(1)
+									}
+									time.Sleep(3 * time.Second)
+								}
+							})
+						}
+						wait.Wait()
+						if n := failed.Load(); n > 0 {
+							t.Errorf("%d of %d actions failed", n, 30*parallel)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// Good reads of other files, of the same action or of others, don't make up for a broken promise.
+func TestStoreGoodReadsBetween(t *testing.T) {
+	for _, readers := range []int{0, 4} {
+		t.Run(fmt.Sprintf("%d other readers", readers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server, s := promiseStore(t)
+				server.hook(liar(func(http.ResponseWriter, string, int) bool { return false }))
+				good := func() digest {
+					data, d := blob(100)
+					server.set(d.key(), data)
+					return d
+				}
+				stop := make(chan struct{})
+				var wait sync.WaitGroup
+				for range readers {
+					wait.Go(func() {
+						for {
+							select {
+							case <-stop:
+								return
+							case <-time.After(10 * time.Millisecond):
+								if d := good(); !s.missing(t.Context(), []digest{d})[0] {
+									_, _ = readAll(s, d, 0)
+								}
+							}
+						}
+					})
+				}
+				for i := range 20 {
+					var inputs []digest
+					for _, bad := range newBlobs(8) {
+						inputs = append(inputs, bad)
+						if readers == 0 {
+							for range 25 {
+								inputs = append(inputs, good())
+							}
+						}
+					}
+					if queuedAction(s, inputs, func() time.Duration { return time.Second }) == 0 {
+						t.Errorf("action %d failed", i)
+					}
+				}
+				close(stop)
+				wait.Wait()
+			})
+		})
+	}
+}
+
 // What can happen with a good bucket doesn't open the breaker.
 func TestStoreHonestBucket(t *testing.T) {
 	for name, test := range map[string]func(t *testing.T, server *bucketServer, s *store){
@@ -185,23 +294,22 @@ func TestStoreHonestBucket(t *testing.T) {
 			}
 			server.set(d.key(), nil)
 			for range 10 {
-				s.present.add(d) // asked again after the minute in which it is missing
-				s.bad.drop(d)
+				s.bad.drop(d) // after the minute in which it is missing
 				if _, err := readAll(s, d, 0); !errors.Is(err, errNoObject) {
 					t.Errorf("read: %v", err)
 				}
 			}
 		},
 		"one damaged, read by many": func(t *testing.T, server *bucketServer, s *store) {
-			for i, size := range []int{100, wholeBlob + 1, 101} {
+			for i, size := range []int{100, wholeBlob + 1} {
 				data, d := blob(size)
 				data[0] ^= 1
 				server.set(d.key(), data)
 				if s.missing(t.Context(), []digest{d})[0] {
 					t.Fatal("missing")
 				}
-				if i == 2 {
-					time.Sleep(s.present.life + time.Second) // it waited in the queue, and the promise counts no more
+				if i == 1 {
+					time.Sleep(promiseLife + time.Second) // so that it counts as not promised
 				}
 				var wait sync.WaitGroup
 				for range 100 {
@@ -215,16 +323,21 @@ func TestStoreHonestBucket(t *testing.T) {
 			}
 		},
 		"one damaged in 25": func(t *testing.T, server *bucketServer, s *store) {
+			var inputs []digest
 			for i := range 500 {
 				data, d := blob(100 + i)
 				if i%25 == 0 {
 					data[0] ^= 1
 				}
 				server.set(d.key(), data)
-				if s.missing(t.Context(), []digest{d})[0] {
-					t.Fatal("missing")
-				}
+				inputs = append(inputs, d)
+			}
+			s.missing(t.Context(), inputs)
+			for _, d := range inputs {
 				_, _ = readAll(s, d, 0)
+			}
+			if n := s.count.corrupt.Load(); n != 20 {
+				t.Errorf("%d corrupt", n)
 			}
 		},
 		"never promised": func(_ *testing.T, _ *bucketServer, s *store) {
@@ -236,7 +349,7 @@ func TestStoreHonestBucket(t *testing.T) {
 			digests := newBlobs(50)
 			server.hook(liar(notThere))
 			s.missing(t.Context(), digests)
-			time.Sleep(s.present.life + time.Second)
+			time.Sleep(promiseLife + time.Second)
 			for _, d := range digests {
 				_, _ = readAll(s, d, 0)
 			}
@@ -259,7 +372,7 @@ func breakPromises(t *testing.T, server *bucketServer, s *store) {
 	t.Helper()
 	server.hook(liar(notThere))
 	defer server.hook(nil)
-	for _, d := range newBlobs(brokenPromises) {
+	for _, d := range newBlobs(3) {
 		if s.breaker.isOpen() || s.missing(t.Context(), []digest{d})[0] { // a good HEAD before each
 			t.Fatal("open too early")
 		}
@@ -331,7 +444,20 @@ func TestStoreProbePromise(t *testing.T) {
 	})
 }
 
-// Broken promises aren't good reads: they don't end the longer pauses, nor does one alone make a new one.
+// breakOne has the bucket break one more promise.
+func breakOne(t *testing.T, server *bucketServer, s *store) {
+	t.Helper()
+	server.hook(liar(notThere))
+	defer server.hook(nil)
+	d := newBlobs(1)[0]
+	if s.missing(t.Context(), []digest{d})[0] {
+		t.Fatal("missing")
+	}
+	_, _ = readAll(s, d, 0)
+}
+
+// After it has opened, one broken promise opens it again, for longer, until the others are long ago. Answers
+// without a file aren't good reads.
 func TestBreakerAfterBrokenPromises(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server, s := promiseStore(t)
@@ -344,18 +470,146 @@ func TestBreakerAfterBrokenPromises(t *testing.T) {
 		if s.breaker.trusted() {
 			t.Error("trusted for answers without a file")
 		}
-		s.breaker.broken(newBlobs(1)[0])
-		if s.breaker.isOpen() {
-			t.Error("open after one")
-		}
-		s.breaker.broken(newBlobs(1)[0])
+		breakOne(t, server, s)
 		if !s.breaker.isOpen() {
-			t.Error("closed after two, when it had opened before")
+			t.Error("closed after one, when it had opened before")
 		}
 		began := time.Now()
 		soon(t, "closes", func() bool { return !s.breaker.isOpen() })
 		if took := time.Since(began); took < 4*time.Second {
 			t.Errorf("the second pause took %v", took)
+		}
+		time.Sleep(promiseMemory)
+		breakOne(t, server, s)
+		if s.breaker.isOpen() {
+			t.Error("open after one, when the others were long ago")
+		}
+	})
+}
+
+// It stays open until nothing promised was asked for in vain for a while: the action's next question would
+// find it closed otherwise, and be told the same as before.
+func TestBreakerStaysOpenWhilePromisesBreak(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, s := promiseStore(t)
+		late := newBlobs(5)
+		server.hook(liar(notThere))
+		s.missing(t.Context(), late)
+		breakPromises(t, server, s)
+		for _, d := range late { // actions that had waited in the queue
+			time.Sleep(quiet * 9 / 10)
+			if !s.breaker.isOpen() {
+				t.Fatal("closed")
+			}
+			_, _ = readAll(s, d, 0)
+		}
+		for _, d := range newBlobs(100) { // never promised
+			_, _ = readAll(s, d, 0)
+		}
+		time.Sleep(quiet * 9 / 10)
+		if !s.breaker.isOpen() {
+			t.Error("closed before Bazel's longest pause is over")
+		}
+		time.Sleep(quiet)
+		if s.breaker.isOpen() {
+			t.Error("still open")
+		}
+	})
+}
+
+// A promise that was forgotten because there were too many counts all the same.
+func TestStorePromisesForgotten(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, s := promiseStore(t)
+		s.told.most = 8
+		server.hook(liar(notThere))
+		first := newBlobs(3)
+		s.missing(t.Context(), first)
+		s.missing(t.Context(), newBlobs(8))
+		if _, ok := s.told.told[first[0]]; ok || len(s.told.told) > 8 {
+			t.Fatalf("nothing was forgotten, %d are remembered", len(s.told.told))
+		}
+		for _, d := range first {
+			_, _ = readAll(s, d, 0)
+		}
+		if !s.breaker.isOpen() {
+			t.Error("closed")
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		p := newPromises(time.Minute, 8)
+		for _, d := range newBlobs(8) {
+			p.add(d, 0)
+		}
+		time.Sleep(time.Minute + time.Second)
+		p.add(newBlobs(1)[0], 0)
+		if _, ok := p.get(newBlobs(1)[0]); ok || len(p.told) != 1 {
+			t.Errorf("what was too old counts as forgotten, and %d are remembered", len(p.told))
+		}
+	})
+}
+
+// A forgotten promise, too, is broken once, however many read the file at the same time.
+func TestStorePromiseForgottenReadByMany(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, s := promiseStore(t)
+		s.told.forgot = time.Now()
+		server.hook(liar(notThere))
+		d := newBlobs(1)[0]
+		var wait sync.WaitGroup
+		for range 100 {
+			wait.Go(func() { _, _ = readAll(s, d, 0) })
+		}
+		wait.Wait()
+		if s.breaker.isOpen() {
+			t.Error("open")
+		}
+	})
+}
+
+// After it has opened, an action that fails finds it open at its next question, also if the bucket needn't be asked
+// for the file, or if it opens for another reason.
+func TestBreakerDistrusts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, s := promiseStore(t)
+		breakPromises(t, server, s)
+		soon(t, "closes", func() bool { return !s.breaker.isOpen() })
+		d := newBlobs(1)[0]
+		s.told.add(d, 0)
+		s.bad.add(d)
+		if _, err := readAll(s, d, 0); err == nil || !s.breaker.isOpen() {
+			t.Errorf("closed after a file that is known to be bad: %v", err)
+		}
+		soon(t, "closes", func() bool { return !s.breaker.isOpen() })
+		s.breaker.mu.Lock()
+		s.breaker.rounds = 0 // as after a good stretch
+		s.breaker.mu.Unlock()
+		time.Sleep(quiet)
+		s.breaker.open(callGet, errSlow)
+		time.Sleep(quiet * 9 / 10)
+		if !s.breaker.isOpen() {
+			t.Error("closed before Bazel's longest pause is over")
+		}
+	})
+}
+
+// A GET that is answered with 404 ends a row of failures: the bucket works.
+func TestBreakerAnswerEndsRow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, s := promiseStore(t)
+		fail := func() {
+			for range breakerFailures - 1 {
+				s.breaker.fail(callGet, errSlow)
+			}
+		}
+		fail()
+		server.hook(nil)
+		if _, err := readAll(s, newBlobs(1)[0], 0); !errors.Is(err, errNoObject) {
+			t.Fatal(err)
+		}
+		fail()
+		if s.breaker.isOpen() {
+			t.Error("open")
 		}
 	})
 }

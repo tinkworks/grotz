@@ -452,8 +452,8 @@ class Liar(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def size(self):
-        end = self.path.rpartition("-")[2]
-        return int(end) if end.isdigit() else 59
+        name, _, size = self.path.rpartition("/")[2].partition("-")
+        return int(size) if len(name) == 64 else 59 # the journal: its name ends at random
     def do_HEAD(self): self.answer(200, self.size())
     def do_PUT(self):
         left = int(self.headers["Content-Length"])
