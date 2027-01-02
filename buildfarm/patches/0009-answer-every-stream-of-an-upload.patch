@@ -1,0 +1,1395 @@
+Every stream of an upload gets an answer (#87).
+
+Several streams can have one upload id: Bazel resumes an upload under its id when it has given up the stream
+before, and that can still be open here.
+
+- When the stream that has the write lets go of it, all that wait for it are woken, and not one. That one can
+  find the blob stored, or the write refused, and then it woke no other: the rest waited for ever, each with
+  a thread. Now each is answered with what is true by then: OK if the blob is stored, or ABORTED, which Bazel
+  tries again from where QueryWriteStatus says. Before, that was UNKNOWN, also for a compressed upload.
+- A stream that ends without finish_write gets an answer: an error if bytes are missing, or that of the write.
+- A write's future is completed without the write's lock. It answers all streams of the digest, and another
+  thread can hold one of them and wait for that lock.
+- A stream that starts the write again, from 0, takes it from the one before, as it did. That one now gets
+  ABORTED at its next write or its end. Before, it could have none left: its bytes counted as written when the
+  new stream had written as many, or its close did nothing as the write was reset just before it.
+- A stream that resumes a write takes it from one that has written nothing for 30 s. Before, it waited as long
+  as that one was open, which can be for ever if its connection was lost. Not from one that is writing, or that
+  has ended and whose digest is checked; and a stream that no other one wants to follow is never cut off. A
+  stream whose caller has left takes nothing.
+- Backport of Buildfarm's 0cf9cf50, "Drain inbound ByteStream data before completing committed writes", which
+  2.19.0 has: drop it at the upgrade. It is the change of responseObserver to a ServerCallStreamObserver, its
+  request(Integer.MAX_VALUE), and the tests committedUploadDrainsQueuedMessagesAndClientHalfClose,
+  invalidRequestDoesNotDrainInbound and commitActiveDrainsInboundBeforeOnCompleted. A write that another upload completes is answered early, and
+  nothing read what its client had already queued, nor its end: the call stayed half open.
+
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index 0d2d3e1..d5df3b8 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -93,6 +93,7 @@ import com.google.gson.Gson;
+ import com.google.protobuf.ByteString;
+ import io.grpc.Context;
+ import io.grpc.Deadline;
++import io.grpc.Status;
+ import io.grpc.StatusException;
+ import io.grpc.StatusRuntimeException;
+ import io.grpc.stub.ServerCallStreamObserver;
+@@ -206,6 +207,10 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+               });
+   private final LoadingCache<BlobWriteKey, Write> writes;
+ 
++  // How long a stream can keep a write that another one wants to resume without writing to it. Bazel
++  // waits at least 60 s for an answer, unless it is told otherwise.
++  @VisibleForTesting long silenceMillis = SECONDS.toMillis(30);
++
+   private final LoadingCache<Digest, SettableFuture<Long>> writesInProgress =
+       CacheBuilder.newBuilder()
+           .expireAfterAccess(1, HOURS)
+@@ -904,6 +909,9 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     private final Consumer<Boolean> onClosed;
+     private final long size;
+     private boolean closed = false;
++    private boolean takenOver = false;
++    private boolean writing = false;
++    private long lastWrite = System.nanoTime();
+ 
+     UniqueWriteOutputStream(CancellableOutputStream out, Consumer<Boolean> onClosed, long size) {
+       super(out);
+@@ -917,12 +925,55 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+       return out;
+     }
+ 
+-    @Override
+-    public void write(int b) throws IOException {
++    /**
++     * Takes the output from its stream, for another one that resumes the write, and returns 0. But
++     * not from one that wrote within the time or is writing, or that has ended and whose digest is
++     * checked: then it returns after how many milliseconds to look again.
++     */
++    synchronized long takeOver(long silenceMillis) {
++      if (closed || writing) {
++        return silenceMillis;
++      }
++      long left = silenceMillis - NANOSECONDS.toMillis(System.nanoTime() - lastWrite);
++      closed = takenOver = left <= 0;
++      return Math.max(left, 0);
++    }
++
++    /** Another stream starts the write again. What this one still does is refused. */
++    synchronized void revoke() {
++      if (!closed) {
++        closed = takenOver = true;
++      }
++    }
++
++    private synchronized void checkNotTakenOver() throws IOException {
++      if (takenOver) {
++        throw new IOException(
++            Status.ABORTED.withDescription("another stream took the write over").asException());
++      }
++    }
++
++    private synchronized void startWrite() throws IOException {
++      checkNotTakenOver();
+       if (closed) {
+         throw new IOException("write output stream is closed");
+       }
+-      super.write(b);
++      writing = true;
++    }
++
++    private synchronized void endWrite() {
++      writing = false;
++      lastWrite = System.nanoTime();
++    }
++
++    @Override
++    public void write(int b) throws IOException {
++      startWrite();
++      try {
++        super.write(b);
++      } finally {
++        endWrite();
++      }
+     }
+ 
+     @Override
+@@ -932,16 +983,21 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+ 
+     @Override
+     public void write(byte[] b, int off, int len) throws IOException {
+-      if (closed) {
+-        throw new IOException("write output stream is closed");
++      startWrite();
++      try {
++        super.write(b, off, len);
++      } finally {
++        endWrite();
+       }
+-      super.write(b, off, len);
+     }
+ 
+     @Override
+     public void close() throws IOException {
+-      // disallow any further writes
+-      closed = true;
++      synchronized (this) {
++        checkNotTakenOver();
++        // disallow any further writes
++        closed = true;
++      }
+       boolean failed = false;
+       try {
+         // we ignore closes below the complete size
+@@ -1005,11 +1061,20 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           @GuardedBy("this")
+           SettableFuture<Void> closedFuture = null;
+ 
++          // the stream that closedFuture is about
++          @GuardedBy("this")
++          UniqueWriteOutputStream holder = null;
++
+           @GuardedBy("this")
+           long fileCommittedSize = -1;
+ 
+           @Override
+           public synchronized void reset() {
++            if (holder != null && !future.isDone()) {
++              // Without this, the next stream's bytes would count as the holder's. With none left to
++              // write, that would close without an error, and never get an answer.
++              holder.revoke();
++            }
+             try {
+               if (out != null) {
+                 out.cancel();
+@@ -1104,15 +1169,44 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+           }
+ 
+           @Override
+-          public synchronized FeedbackOutputStream getOutput(
++          public FeedbackOutputStream getOutput(
+               long offset, long deadlineAfter, TimeUnit deadlineAfterUnits, Runnable onReadyHandler)
+               throws IOException {
++            // The future is completed without this write's monitor: that answers every stream that
++            // uploads this digest, and another thread can hold one of them and wait for this write.
++            FeedbackOutputStream output;
++            try {
++              output = openOutput(offset);
++            } catch (WriteCompleteException e) {
++              // The blob is stored, and its writer has yet to report it.
++              future.set(key.getDigest().getSize());
++              throw e;
++            }
++            if (output instanceof UniqueWriteOutputStream uniqueOut
++                && uniqueOut.getPath() == null) {
++              // this is a duplicate output stream and the write is complete
++              future.set(key.getDigest().getSize());
++            }
++            return output;
++          }
++
++          private synchronized FeedbackOutputStream openOutput(long offset) throws IOException {
+             // caller will be the exclusive owner of this write stream. all other requests
+             // will block until it is returned via a close.
+             if (closedFuture != null) {
+               try {
+                 while (!closedFuture.isDone()) {
+-                  wait();
++                  if (Context.current().isCancelled()) {
++                    throw Status.CANCELLED.asRuntimeException(); // nobody waits for this stream
++                  }
++                  // A client resumes a write when it has given up the stream before. If that is still
++                  // open here and silent, its connection is lost, and its end may come late or never.
++                  long left = holder.takeOver(silenceMillis);
++                  if (left > 0) {
++                    wait(left);
++                  } else {
++                    closedFuture.set(null);
++                  }
+                 }
+                 closedFuture.get();
+               } catch (ExecutionException e) {
+@@ -1125,17 +1219,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+               reset();
+             }
+             if (isComplete()) {
+-              if (!future.isDone()) {
+-                log.log(Level.WARNING, format("%s isComplete but has not completed future", key));
+-                future.set(key.getDigest().getSize());
+-              }
+               throw new WriteCompleteException();
+             }
+-            checkState(
+-                getCommittedSize() == offset,
+-                format(
+-                    "cannot position stream to %d, committed_size is %d",
+-                    offset, getCommittedSize()));
++            if (getCommittedSize() != offset) {
++              // The stream before wrote on, or was refused, and the write starts again. ABORTED, so
++              // that the client asks from where.
++              throw Status.ABORTED
++                  .withDescription(
++                      format(
++                          "cannot position stream to %d, committed_size is %d",
++                          offset, getCommittedSize()))
++                  .asRuntimeException();
++            }
+             SettableFuture<Void> outClosedFuture = SettableFuture.create();
+             Digest digest = key.getDigest();
+             UniqueWriteOutputStream uniqueOut =
+@@ -1152,17 +1247,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                     this::isComplete,
+                     isReset);
+             if (uniqueOut.getPath() == null) {
+-              // this is a duplicate output stream and the write is complete
+-              future.set(key.getDigest().getSize());
+               return uniqueOut;
+             } else {
++              holder = uniqueOut;
+               commitOpenState(uniqueOut.delegate(), outClosedFuture);
+               return writeOutputForCompressor(key.getCompressor(), uniqueOut);
+             }
+           }
+ 
+           private synchronized void syncNotify() {
+-            notify();
++            // All of them: the one that is woken can find the write complete, and then it takes no
++            // output whose release would wake the next.
++            notifyAll();
+           }
+ 
+           private synchronized void commitOpenState(
+@@ -1253,6 +1349,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     }
+     return new CancellableOutputStream(cancellableOut) {
+       final AtomicBoolean closed = new AtomicBoolean(false);
++      volatile boolean ended = false; // closed, and not cancelled
+ 
+       @Override
+       public void write(int b) throws IOException {
+@@ -1297,12 +1394,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+       @Override
+       public void close() throws IOException {
+         if (closed.compareAndSet(/* expected= */ false, /* update= */ true)) {
++          ended = true;
+           try {
+             out.close();
+             decrementReference(key);
+           } catch (IncompleteBlobException e) {
+             // ignore
+           }
++        } else if (!ended && !isComplete.getAsBoolean()) {
++          // Another stream started the write again just before this one, with all its bytes, closed
++          // it. They are gone, and without an error this stream would get no answer.
++          throw new IOException(
++              Status.ABORTED.withDescription("another stream reset the write").asException());
+         }
+       }
+ 
+diff --git a/src/main/java/build/buildfarm/common/services/ByteStreamService.java b/src/main/java/build/buildfarm/common/services/ByteStreamService.java
+index b427c14..4425c78 100644
+--- a/src/main/java/build/buildfarm/common/services/ByteStreamService.java
++++ b/src/main/java/build/buildfarm/common/services/ByteStreamService.java
+@@ -488,6 +488,6 @@ public class ByteStreamService extends ByteStreamImplBase {
+         deadlineAfter,
+         TimeUnit.SECONDS,
+         () -> serverCallStreamObserver.request(1),
+-        responseObserver);
++        serverCallStreamObserver);
+   }
+ }
+diff --git a/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java b/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
+index 049da37..af051dc 100644
+--- a/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
++++ b/src/main/java/build/buildfarm/common/services/WriteStreamObserver.java
+@@ -43,6 +43,7 @@ import com.google.protobuf.ByteString;
+ import io.grpc.Context;
+ import io.grpc.Context.CancellableContext;
+ import io.grpc.Status;
++import io.grpc.stub.ServerCallStreamObserver;
+ import io.grpc.stub.StreamObserver;
+ import io.prometheus.client.Histogram;
+ import java.io.IOException;
+@@ -66,11 +67,13 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+   private final long deadlineAfter;
+   private final TimeUnit deadlineAfterUnits;
+   private final Runnable requestNext;
+-  private final StreamObserver<WriteResponse> responseObserver;
++  private final ServerCallStreamObserver<WriteResponse> responseObserver;
+   private final CancellableContext withCancellation;
+ 
+   private boolean initialized = false;
+   private volatile boolean committed = false;
++  private boolean finished = false; // finish_write was received
++  private long receivedSize = 0; // where the last request ended
+   private String name = null;
+ 
+   @GuardedBy("this")
+@@ -93,7 +96,7 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+       long deadlineAfter,
+       TimeUnit deadlineAfterUnits,
+       Runnable requestNext,
+-      StreamObserver<WriteResponse> responseObserver) {
++      ServerCallStreamObserver<WriteResponse> responseObserver) {
+     this.instance = instance;
+     this.deadlineAfter = deadlineAfter;
+     this.deadlineAfterUnits = deadlineAfterUnits;
+@@ -195,6 +198,12 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+         log.log(
+             Level.FINEST, format("delivering committed_size for %s of %d", name, committedSize));
+         responseObserver.onNext(response);
++        // Before sending END_STREAM, we make as large a request as we can in order to drain the
++        // client's queued data. That way the client's END_STREAM makes it to us. If we don't do
++        // this, then the client's END_STREAM can get blocked behind queued data frames that will
++        // never send because we stopped accepting data. That can result in a half closed stream
++        // that leaks the off-heap byte buffers netty allocated for those data frames.
++        responseObserver.request(Integer.MAX_VALUE);
+         responseObserver.onCompleted();
+       } catch (Exception e) {
+         log.log(Level.SEVERE, format("error delivering committed_size to %s", name), e);
+@@ -295,6 +304,8 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+       if (isEntryLimitException) {
+         t = Status.OUT_OF_RANGE.withDescription(t.getMessage()).asException();
+       }
++      // We do not need to drain the client's data here because onError sends RST_STREAM, which
++      // hard closes the stream on both sides.
+       responseObserver.onError(t);
+       if (isEntryLimitException) {
+         RequestMetadata requestMetadata = TracingMetadataUtils.fromCurrentContext();
+@@ -323,6 +334,8 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+ 
+   @GuardedBy("this")
+   private void handleRequest(WriteRequest request) throws EntryLimitException {
++    finished |= request.getFinishWrite();
++    receivedSize = request.getWriteOffset() + request.getData().size();
+     String resourceName = request.getResourceName();
+     if (resourceName.isEmpty()) {
+       resourceName = name;
+@@ -446,7 +459,7 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+   private Throwable endsShort(long size) {
+     return INVALID_ARGUMENT
+         .withDescription(
+-            format("finish_write at %d of %d bytes for %s", size, expectedCommittedSize, name))
++            format("upload ended at %d of %d bytes for %s", size, expectedCommittedSize, name))
+         .asException();
+   }
+ 
+@@ -566,6 +579,18 @@ public class WriteStreamObserver implements StreamObserver<WriteRequest> {
+       // have no idea what the size was
+       responseObserver.onNext(WriteResponse.getDefaultInstance());
+       responseObserver.onCompleted();
++    } else if (!finished
++        && !committed
++        && exception.get() == null
++        && !withCancellation.isCancelled()
++        && !write.getFuture().isDone()) {
++      // The end of the stream without finish_write. Nothing more can come, so it is the same:
++      // otherwise nothing would ever finish this write or answer it.
++      if (compressor == Compressor.Value.IDENTITY && receivedSize < expectedCommittedSize) {
++        errorResponse(endsShort(receivedSize));
++      } else {
++        close();
++      }
+     }
+   }
+ }
+diff --git a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+index 8fb0b7c..ce183a0 100644
+--- a/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
++++ b/src/test/java/build/buildfarm/cas/cfc/CASFileCacheTest.java
+@@ -1672,6 +1672,174 @@ class CASFileCacheTest {
+     write.reset(); // ensure that the output stream is closed
+   }
+ 
++  @Test
++  public void everyWaiterForAnOutputIsWokenWhenTheWriteCompletes() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Write write = getWrite(DIGEST_UTIL.compute(content));
++    OutputStream out = write.getOutput(1, SECONDS, () -> {});
++    content.substring(0, 5).writeTo(out);
++    // the same upload, resumed by several streams while the first one still has the output
++    List<Future<FeedbackOutputStream>> waiters = new ArrayList<>();
++    for (int i = 0; i < 3; i++) {
++      waiters.add(resume(write, 5));
++    }
++
++    content.substring(5).writeTo(out);
++    out.close();
++
++    for (Future<FeedbackOutputStream> waiter : waiters) {
++      ExecutionException e = assertThrows(ExecutionException.class, () -> waiter.get(5, SECONDS));
++      assertThat(e).hasCauseThat().isInstanceOf(Write.WriteCompleteException.class);
++    }
++  }
++
++  /** Resumes a write in a thread of its own. Returns once that waits for the output. */
++  static Future<FeedbackOutputStream> resume(Write write, long offset) throws Exception {
++    SettableFuture<FeedbackOutputStream> output = SettableFuture.create();
++    Thread waiter =
++        new Thread(
++            Context.current()
++                .wrap(
++                    () -> {
++                      try {
++                        output.set(write.getOutput(offset, 1, SECONDS, () -> {}));
++                      } catch (Throwable t) {
++                        output.setException(t);
++                      }
++                    }));
++    waiter.setDaemon(true);
++    waiter.start();
++    while (!output.isDone()
++        && waiter.getState() != WAITING
++        && waiter.getState() != TIMED_WAITING) {
++      MILLISECONDS.sleep(1);
++    }
++    return output;
++  }
++
++  private static Status.Code failure(Future<?> future) {
++    ExecutionException e = assertThrows(ExecutionException.class, () -> future.get(5, SECONDS));
++    return Status.fromThrowable(e.getCause()).getCode();
++  }
++
++  @Test
++  public void everyWaiterForARefusedWriteStartsAgain() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Write write = getWrite(digest);
++    OutputStream out = write.getOutput(1, SECONDS, () -> {});
++    ByteString.copyFromUtf8("Hello, Wo").writeTo(out);
++    List<Future<FeedbackOutputStream>> waiters = new ArrayList<>();
++    for (int i = 0; i < 3; i++) {
++      waiters.add(resume(write, 9));
++    }
++
++    ByteString.copyFromUtf8("lf!").writeTo(out);
++    assertThrows(DigestMismatchException.class, out::close);
++
++    for (Future<FeedbackOutputStream> waiter : waiters) {
++      assertThat(failure(waiter)).isEqualTo(Status.Code.ABORTED);
++    }
++    assertThat(write.isComplete()).isFalse();
++    assertThat(write.getCommittedSize()).isEqualTo(0);
++    try (OutputStream again = write.getOutput(1, SECONDS, () -> {})) {
++      content.writeTo(again);
++    }
++    assertThat(write.isComplete()).isTrue();
++    assertThat(fileCache.contains(digest, /* result= */ null)).isTrue();
++  }
++
++  // A second stream starts the write again when the first one has all its bytes, and is about to close.
++  @Test
++  public void streamWhoseWriteIsResetAtItsEndIsToldSo() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Write write = getWrite(digest);
++    OutputStream first = write.getOutput(1, SECONDS, () -> {});
++    content.writeTo(first);
++    write.reset(); // as WriteStreamObserver does for an offset of 0
++    OutputStream second = write.getOutput(1, SECONDS, () -> {});
++
++    IOException e = assertThrows(IOException.class, first::close);
++    assertThat(Status.fromThrowable(e).getCode()).isEqualTo(Status.Code.ABORTED);
++    assertThat(fileCache.contains(digest, /* result= */ null)).isFalse();
++
++    // and the second one still has the write
++    content.writeTo(second);
++    second.close();
++    assertThat(write.isComplete()).isTrue();
++    assertThat(fileCache.contains(digest, /* result= */ null)).isTrue();
++  }
++
++  @Test
++  public void streamWhoseCallerLeftTakesNoWrite() throws Exception {
++    fileCache.silenceMillis = 0; // one whose caller is there would take it at once
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Write write = getWrite(DIGEST_UTIL.compute(content));
++    OutputStream out = write.getOutput(1, SECONDS, () -> {});
++    content.substring(0, 5).writeTo(out);
++    Context.CancellableContext caller = Context.current().withCancellation();
++    caller.cancel(null);
++    Future<FeedbackOutputStream> waiter = caller.call(() -> resume(write, 5));
++
++    assertThat(failure(waiter)).isEqualTo(Status.Code.CANCELLED);
++    content.substring(5).writeTo(out);
++    out.close();
++    assertThat(write.isComplete()).isTrue();
++  }
++
++  // A blob is stored before its writer reports it. An upload of it that comes in between completes its
++  // own write, and with that answers every stream of it. One of them can be in use by a thread that
++  // wants this write next: with the write's monitor held, neither would go on.
++  @Test
++  public void completionOfAStoredBlobIsReportedOutsideOfTheWrite() throws Exception {
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Write write = getWrite(digest);
++    CountDownLatch stored = new CountDownLatch(1);
++    CountDownLatch report = new CountDownLatch(1);
++    doAnswer(
++            invocation -> {
++              stored.countDown();
++              report.await();
++              return null;
++            })
++        .when(onPut)
++        .accept(digest);
++    AtomicBoolean writeWasFree = new AtomicBoolean(false);
++    write
++        .getFuture()
++        .addListener(
++            () -> {
++              Thread other = new Thread(write::getCommittedSize);
++              other.setDaemon(true);
++              other.start();
++              try {
++                other.join(500);
++              } catch (InterruptedException e) {
++                throw new RuntimeException(e);
++              }
++              writeWasFree.set(!other.isAlive());
++            },
++            directExecutor());
++    Future<?> put =
++        putService.submit(
++            () -> {
++              fileCache.put(new Blob(content, digest));
++              return null;
++            });
++    stored.await();
++    try {
++      assertThrows(
++          Write.WriteCompleteException.class, () -> write.getOutput(1, SECONDS, () -> {}));
++      assertThat(write.getFuture().isDone()).isTrue();
++      assertThat(writeWasFree.get()).isTrue();
++    } finally {
++      report.countDown();
++      put.get();
++    }
++  }
++
+   @Test
+   public void writeOutputFutureIsSerialized() throws Exception {
+     ByteString content = ByteString.copyFromUtf8("Hello, World");
+@@ -2687,7 +2855,7 @@ class CASFileCacheTest {
+                 writeStreamObserver.registerCallback();
+                 writeStreamObserver.ownStream(); // this thread will get the ownership of stream
+                 barrier.await(); // let both the threads get same write stream.
+-                while (write1.getState() != WAITING)
++                while (write1.getState() != WAITING && write1.getState() != TIMED_WAITING)
+                   ; // wait for first request to go in wait state
+                 writeStreamObserver.write(blob);
+                 writeStreamObserver.close();
+diff --git a/src/test/java/build/buildfarm/cas/cfc/SilentStreamTest.java b/src/test/java/build/buildfarm/cas/cfc/SilentStreamTest.java
+new file mode 100644
+index 0000000..fa38ee0
+--- /dev/null
++++ b/src/test/java/build/buildfarm/cas/cfc/SilentStreamTest.java
+@@ -0,0 +1,198 @@
++// Copyright 2027 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.cas.cfc;
++
++import static build.buildfarm.cas.cfc.CASFileCacheTest.resume;
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
++import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
++import static java.util.concurrent.Executors.newSingleThreadExecutor;
++import static java.util.concurrent.TimeUnit.MILLISECONDS;
++import static java.util.concurrent.TimeUnit.SECONDS;
++import static org.junit.Assert.assertThrows;
++
++import build.bazel.remote.execution.v2.Compressor;
++import build.bazel.remote.execution.v2.RequestMetadata;
++import build.buildfarm.common.DigestUtil;
++import build.buildfarm.common.DigestUtil.HashFunction;
++import build.buildfarm.common.Write;
++import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
++import build.buildfarm.common.io.FeedbackOutputStream;
++import build.buildfarm.v1test.Digest;
++import com.google.protobuf.ByteString;
++import io.grpc.Status;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.file.NoSuchFileException;
++import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Future;
++import java.util.function.Consumer;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/**
++ * Which stream keeps a write that another one resumes. These tests take time, so they aren't in
++ * CASFileCacheTest, whose tests run once for each kind of cache.
++ */
++@RunWith(JUnit4.class)
++public class SilentStreamTest {
++  private static final DigestUtil DIGEST_UTIL = new DigestUtil(HashFunction.SHA256);
++
++  @Rule public final TemporaryFolder folder = new TemporaryFolder();
++
++  private ExecutorService expireService;
++  private ExecutorService putService;
++  private volatile Consumer<Digest> onPut = put -> {};
++  private CASFileCache fileCache;
++
++  @Before
++  public void setUp() throws Exception {
++    expireService = newSingleThreadExecutor();
++    putService = newSingleThreadExecutor();
++    fileCache =
++        new DirectoryEntryCFC(
++            folder.getRoot().toPath().resolve("cache"),
++            /* maxSizeInBytes= */ 1 << 20,
++            /* maxEntrySizeInBytes= */ 1 << 20,
++            /* hexBucketLevels= */ 1,
++            expireService,
++            /* accessRecorder= */ directExecutor(),
++            new ConcurrentHashMap<>(),
++            new FixedBufferPool(4),
++            put -> onPut.accept(put),
++            /* onExpire= */ expired -> {},
++            /* delegate= */ null,
++            /* delegateSkipLoad= */ false,
++            (compressor, missing, offset) -> {
++              throw new NoSuchFileException(missing.getHash());
++            });
++    fileCache.initializeRootDirectory();
++  }
++
++  @After
++  public void tearDown() {
++    putService.shutdownNow();
++    expireService.shutdownNow();
++  }
++
++  private Write getWrite(ByteString content) throws Exception {
++    return fileCache.getWrite(
++        Compressor.Value.IDENTITY,
++        DIGEST_UTIL.compute(content),
++        UUID.randomUUID(),
++        RequestMetadata.getDefaultInstance());
++  }
++
++  @Test
++  public void silentStreamGivesItsWriteToOneThatResumesIt() throws Exception {
++    fileCache.silenceMillis = 200;
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Digest digest = DIGEST_UTIL.compute(content);
++    Write write = getWrite(content);
++    OutputStream silent = write.getOutput(1, SECONDS, () -> {});
++    content.substring(0, 5).writeTo(silent);
++
++    OutputStream out = resume(write, 5).get(5, SECONDS);
++
++    // whatever the silent one still does is refused, and changes nothing
++    IOException late =
++        assertThrows(IOException.class, () -> content.substring(5).writeTo(silent));
++    assertThat(Status.fromThrowable(late).getCode()).isEqualTo(Status.Code.ABORTED);
++    content.substring(5).writeTo(out);
++    assertThrows(IOException.class, silent::close);
++    assertThat(write.isComplete()).isFalse();
++    out.close();
++    assertThat(write.isComplete()).isTrue();
++    assertThat(fileCache.contains(digest, /* result= */ null)).isTrue();
++  }
++
++  @Test
++  public void slowStreamKeepsItsWrite() throws Exception {
++    fileCache.silenceMillis = 2000;
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Write write = getWrite(content);
++    OutputStream slow = write.getOutput(1, SECONDS, () -> {});
++    content.substring(0, 1).writeTo(slow);
++    Future<FeedbackOutputStream> waiter = resume(write, 1);
++
++    // in all longer than the limit, with a write well within it each time
++    for (int i = 1; i < content.size(); i++) {
++      MILLISECONDS.sleep(300);
++      content.substring(i, i + 1).writeTo(slow);
++      assertThat(waiter.isDone()).isFalse();
++    }
++    slow.close();
++
++    assertThat(write.isComplete()).isTrue();
++    ExecutionException e = assertThrows(ExecutionException.class, () -> waiter.get(5, SECONDS));
++    assertThat(e).hasCauseThat().isInstanceOf(Write.WriteCompleteException.class);
++  }
++
++  @Test
++  public void silentStreamKeepsAWriteThatNobodyElseWants() throws Exception {
++    fileCache.silenceMillis = 50;
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Write write = getWrite(content);
++    OutputStream out = write.getOutput(1, SECONDS, () -> {});
++    for (int i = 0; i < 3; i++) {
++      content.substring(i * 4, i * 4 + 4).writeTo(out);
++      assertThat(write.getCommittedSize()).isEqualTo(i * 4 + 4); // as QueryWriteStatus
++      MILLISECONDS.sleep(150);
++    }
++    out.close();
++    assertThat(write.isComplete()).isTrue();
++  }
++
++  // All bytes are there, and the last step takes longer than a stream may be silent.
++  @Test
++  public void streamThatFinishesKeepsItsWrite() throws Exception {
++    fileCache.silenceMillis = 50;
++    ByteString content = ByteString.copyFromUtf8("Hello, World");
++    Write write = getWrite(content);
++    OutputStream out = write.getOutput(1, SECONDS, () -> {});
++    content.writeTo(out);
++    CountDownLatch report = new CountDownLatch(1);
++    CountDownLatch stored = new CountDownLatch(1);
++    onPut =
++        put -> {
++          stored.countDown();
++          awaitUninterruptibly(report);
++        };
++    Future<?> close =
++        putService.submit(
++            () -> {
++              out.close();
++              return null;
++            });
++    stored.await();
++    Future<FeedbackOutputStream> waiter = resume(write, content.size());
++    MILLISECONDS.sleep(300);
++    assertThat(waiter.isDone()).isFalse();
++
++    report.countDown();
++    close.get(5, SECONDS);
++    ExecutionException e = assertThrows(ExecutionException.class, () -> waiter.get(5, SECONDS));
++    assertThat(e).hasCauseThat().isInstanceOf(Write.WriteCompleteException.class);
++  }
++}
+diff --git a/src/test/java/build/buildfarm/common/services/ByteStreamServiceTest.java b/src/test/java/build/buildfarm/common/services/ByteStreamServiceTest.java
+index 30b42b9..53f63a0 100644
+--- a/src/test/java/build/buildfarm/common/services/ByteStreamServiceTest.java
++++ b/src/test/java/build/buildfarm/common/services/ByteStreamServiceTest.java
+@@ -46,7 +46,13 @@ import com.google.common.hash.HashCode;
+ import com.google.common.util.concurrent.SettableFuture;
+ import com.google.protobuf.ByteString;
+ import io.grpc.Channel;
++import io.grpc.ForwardingServerCallListener;
++import io.grpc.ManagedChannel;
++import io.grpc.Metadata;
+ import io.grpc.Server;
++import io.grpc.ServerCall;
++import io.grpc.ServerCallHandler;
++import io.grpc.ServerInterceptor;
+ import io.grpc.Status;
+ import io.grpc.inprocess.InProcessChannelBuilder;
+ import io.grpc.inprocess.InProcessServerBuilder;
+@@ -56,6 +62,7 @@ import java.io.IOException;
+ import java.util.List;
+ import java.util.UUID;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.stream.Collectors;
+ import org.junit.After;
+ import org.junit.Before;
+@@ -95,6 +102,84 @@ public class ByteStreamServiceTest {
+     fakeServer.awaitTermination();
+   }
+ 
++  @Test(timeout = 10000)
++  public void committedUploadDrainsQueuedMessagesAndClientHalfClose() throws Exception {
++    AtomicInteger deliveredMessages = new AtomicInteger();
++    SettableFuture<Void> halfClosed = SettableFuture.create();
++    fakeServer.shutdownNow().awaitTermination();
++    fakeServer =
++        InProcessServerBuilder.forName(fakeServerName)
++            .addService(new ByteStreamService(instance))
++            .intercept(
++                new ServerInterceptor() {
++                  @Override
++                  public <Q, S> ServerCall.Listener<Q> interceptCall(
++                      ServerCall<Q, S> call, Metadata headers, ServerCallHandler<Q, S> next) {
++                    return new ForwardingServerCallListener.SimpleForwardingServerCallListener<Q>(
++                        next.startCall(call, headers)) {
++                      @Override
++                      public void onMessage(Q message) {
++                        deliveredMessages.incrementAndGet();
++                        super.onMessage(message);
++                      }
++
++                      @Override
++                      public void onHalfClose() {
++                        halfClosed.set(null);
++                        super.onHalfClose();
++                      }
++                    };
++                  }
++                })
++            .directExecutor()
++            .build()
++            .start();
++    ByteString content = ByteString.copyFromUtf8("abc");
++    Digest digest = DIGEST_UTIL.compute(content);
++    UUID uuid = UUID.randomUUID();
++    Write write = mock(Write.class);
++    FeedbackOutputStream output = mock(FeedbackOutputStream.class);
++    SettableFuture<Long> written = SettableFuture.create();
++    when(write.getFuture()).thenReturn(written);
++    when(write.getOutput(
++            any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
++        .thenReturn(output);
++    when(instance.getBlobWrite(
++            eq(Compressor.Value.IDENTITY), eq(digest), eq(uuid), any(RequestMetadata.class)))
++        .thenReturn(write);
++    String resourceName =
++        ByteStreamUploader.uploadResourceName(
++            null, uuid, HashCode.fromString(digest.getHash()), digest.getSize());
++    ManagedChannel channel =
++        InProcessChannelBuilder.forName(fakeServerName).directExecutor().build();
++    try {
++      FutureWriteResponseObserver response = new FutureWriteResponseObserver();
++      StreamObserver<WriteRequest> requests = ByteStreamGrpc.newStub(channel).write(response);
++      for (int offset = 0; offset < content.size(); offset++) {
++        requests.onNext(
++            WriteRequest.newBuilder()
++                .setResourceName(offset == 0 ? resourceName : "")
++                .setWriteOffset(offset)
++                .setData(content.substring(offset, offset + 1))
++                .setFinishWrite(offset == content.size() - 1)
++                .build());
++      }
++      requests.onCompleted();
++      // The output is not ready, so only the initial message has inbound credit.
++      assertThat(deliveredMessages.get()).isEqualTo(1);
++      assertThat(halfClosed.isDone()).isFalse();
++
++      // Simulate a concurrent upload committing the same blob before this client finishes.
++      written.set(digest.getSize());
++
++      assertThat(response.get().getCommittedSize()).isEqualTo(content.size());
++      halfClosed.get(5, TimeUnit.SECONDS);
++      assertThat(deliveredMessages.get()).isEqualTo(3);
++    } finally {
++      channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
++    }
++  }
++
+   @Test
+   public void uploadsCanResetInLine() throws Exception {
+     ByteString content = ByteString.copyFromUtf8("Hello, World!");
+diff --git a/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java b/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java
+index 3182f0b..b83e72a 100644
+--- a/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java
++++ b/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java
+@@ -54,6 +54,9 @@ import java.io.IOException;
+ import java.nio.file.Files;
+ import java.nio.file.NoSuchFileException;
+ import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
+ import java.util.Random;
+ import java.util.UUID;
+ import java.util.concurrent.ConcurrentHashMap;
+@@ -167,26 +170,34 @@ public class RefusedUploadTest {
+     return name(Compressor.Value.IDENTITY, UUID.randomUUID());
+   }
+ 
++  private static StreamObserver<WriteRequest> open(
++      ManagedChannel channel, SettableFuture<Status.Code> answer) {
++    return ByteStreamGrpc.newStub(channel)
++        .write(
++            new StreamObserver<>() {
++              @Override
++              public void onNext(WriteResponse response) {}
++
++              @Override
++              public void onError(Throwable t) {
++                answer.set(Status.fromThrowable(t).getCode());
++              }
++
++              @Override
++              public void onCompleted() {
++                answer.set(Status.Code.OK);
++              }
++            });
++  }
++
+   /** Uploads data, the last of it, from an offset. Returns how it was answered. */
+   private Status.Code upload(String name, long offset, ByteString data) throws Exception {
++    return startUpload(name, offset, data).get(10, SECONDS);
++  }
++
++  private SettableFuture<Status.Code> startUpload(String name, long offset, ByteString data) {
+     SettableFuture<Status.Code> answer = SettableFuture.create();
+-    StreamObserver<WriteRequest> requests =
+-        ByteStreamGrpc.newStub(channel)
+-            .write(
+-                new StreamObserver<>() {
+-                  @Override
+-                  public void onNext(WriteResponse response) {}
+-
+-                  @Override
+-                  public void onError(Throwable t) {
+-                    answer.set(Status.fromThrowable(t).getCode());
+-                  }
+-
+-                  @Override
+-                  public void onCompleted() {
+-                    answer.set(Status.Code.OK);
+-                  }
+-                });
++    StreamObserver<WriteRequest> requests = open(channel, answer);
+     requests.onNext(
+         WriteRequest.newBuilder()
+             .setResourceName(name)
+@@ -195,7 +206,7 @@ public class RefusedUploadTest {
+             .setFinishWrite(true)
+             .build());
+     requests.onCompleted();
+-    return answer.get(10, SECONDS);
++    return answer;
+   }
+ 
+   private QueryWriteStatusResponse query(String name) {
+@@ -258,7 +269,7 @@ public class RefusedUploadTest {
+     String name = name(Compressor.Value.ZSTD, UUID.randomUUID());
+     assertThat(upload(name, 0, zstd(wrong))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+ 
+-    assertThat(upload(name, SIZE, ByteString.EMPTY)).isNotEqualTo(Status.Code.OK);
++    assertThat(upload(name, SIZE, ByteString.EMPTY)).isEqualTo(Status.Code.ABORTED);
+     assertThat(isStored()).isFalse();
+     assertStartsAgain(name);
+ 
+@@ -288,25 +299,99 @@ public class RefusedUploadTest {
+ 
+   /** Uploads the first of a blob, and waits until the worker has it. */
+   private StreamObserver<WriteRequest> start(String name, ByteString data) throws Exception {
+-    StreamObserver<WriteRequest> requests =
+-        ByteStreamGrpc.newStub(channel)
+-            .write(
+-                new StreamObserver<>() {
+-                  @Override
+-                  public void onNext(WriteResponse response) {}
+-
+-                  @Override
+-                  public void onError(Throwable t) {}
+-
+-                  @Override
+-                  public void onCompleted() {}
+-                });
++    return start(name, data, SettableFuture.create());
++  }
++
++  private StreamObserver<WriteRequest> start(
++      String name, ByteString data, SettableFuture<Status.Code> answer) throws Exception {
++    StreamObserver<WriteRequest> requests = open(channel, answer);
+     requests.onNext(WriteRequest.newBuilder().setResourceName(name).setData(data).build());
+-    for (int i = 0; query(name).getCommittedSize() != data.size(); i++) {
++    awaitCommitted(name, data.size());
++    return requests;
++  }
++
++  private static long streamsThatWait() {
++    return Thread.getAllStackTraces().values().stream()
++        .filter(stack -> stack.length > 1 && stack[0].getMethodName().startsWith("wait"))
++        .filter(
++            stack ->
++                Arrays.stream(stack)
++                    .anyMatch(f -> f.getClassName().startsWith(CASFileCache.class.getName())))
++        .count();
++  }
++
++  // Three streams resume an upload whose first stream is still open. Each gets the answer that is true
++  // once that one has ended.
++  @Test
++  public void everyStreamOfAnUploadIsAnswered() throws Exception {
++    for (ByteString content : new ByteString[] {wrong, blob}) {
++      boolean right = content == blob;
++      String name = newName();
++      SettableFuture<Status.Code> first = SettableFuture.create();
++      StreamObserver<WriteRequest> requests = start(name, content.substring(0, 16384), first);
++      List<SettableFuture<Status.Code>> resumed = new ArrayList<>();
++      for (int i = 0; i < 3; i++) {
++        resumed.add(startUpload(name, 16384, blob.substring(16384)));
++      }
++      for (int i = 0; streamsThatWait() != 3; i++) {
++        assertWithMessage("waiting for the streams").that(i).isLessThan(500);
++        Thread.sleep(10);
++      }
++
++      requests.onNext(
++          WriteRequest.newBuilder()
++              .setWriteOffset(16384)
++              .setData(content.substring(16384))
++              .setFinishWrite(true)
++              .build());
++      requests.onCompleted();
++
++      assertThat(first.get(10, SECONDS))
++          .isEqualTo(right ? Status.Code.OK : Status.Code.INVALID_ARGUMENT);
++      for (SettableFuture<Status.Code> answer : resumed) {
++        assertThat(answer.get(10, SECONDS))
++            .isEqualTo(right ? Status.Code.OK : Status.Code.ABORTED);
++      }
++      assertThat(isStored()).isEqualTo(right);
++      if (!right) {
++        assertStartsAgain(name);
++      }
++    }
++  }
++
++  // A second stream starts an upload again and sends all of it, before the first one sends its rest. The
++  // worker then has these bytes, and doesn't write them again. But the first stream is not done.
++  @Test
++  public void streamWhoseUploadStartsAgainIsAnswered() throws Exception {
++    String name = newName();
++    List<SettableFuture<Status.Code>> answers =
++        List.of(SettableFuture.create(), SettableFuture.create());
++    WriteRequest part = WriteRequest.newBuilder().setResourceName(name).build();
++    StreamObserver<WriteRequest> first = open(workerChannel, answers.get(0));
++    first.onNext(part.toBuilder().setData(blob.substring(0, 16384)).build());
++    awaitCommitted(name, 16384);
++    StreamObserver<WriteRequest> second = open(workerChannel, answers.get(1));
++    second.onNext(part.toBuilder().setData(wrong).build());
++    awaitCommitted(name, SIZE);
++
++    first.onNext(
++        part.toBuilder()
++            .setWriteOffset(16384)
++            .setData(blob.substring(16384))
++            .setFinishWrite(true)
++            .build());
++
++    assertThat(answers.get(0).get(10, SECONDS)).isEqualTo(Status.Code.ABORTED);
++    second.onNext(part.toBuilder().setWriteOffset(SIZE).setFinishWrite(true).build());
++    assertThat(answers.get(1).get(10, SECONDS)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++    assertThat(isStored()).isFalse();
++  }
++
++  private void awaitCommitted(String name, long size) throws Exception {
++    for (int i = 0; query(name).getCommittedSize() != size; i++) {
+       assertWithMessage("waiting for the worker").that(i).isLessThan(500);
+       Thread.sleep(10);
+     }
+-    return requests;
+   }
+ 
+   // The worker can have all bytes of an upload whose digest it has not checked yet. The answer to a
+diff --git a/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java b/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
+index f8923c1..7ee9a7a 100644
+--- a/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
++++ b/src/test/java/build/buildfarm/common/services/WriteStreamObserverTest.java
+@@ -21,6 +21,7 @@ import static org.mockito.Mockito.any;
+ import static org.mockito.Mockito.atLeastOnce;
+ import static org.mockito.Mockito.doAnswer;
+ import static org.mockito.Mockito.eq;
++import static org.mockito.Mockito.inOrder;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.never;
+ import static org.mockito.Mockito.times;
+@@ -49,7 +50,7 @@ import com.google.protobuf.ByteString;
+ import io.grpc.Context;
+ import io.grpc.Context.CancellableContext;
+ import io.grpc.Status;
+-import io.grpc.stub.StreamObserver;
++import io.grpc.stub.ServerCallStreamObserver;
+ import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+ import java.util.UUID;
+@@ -61,6 +62,7 @@ import org.junit.Test;
+ import org.junit.runner.RunWith;
+ import org.junit.runners.JUnit4;
+ import org.mockito.ArgumentCaptor;
++import org.mockito.InOrder;
+ import org.mockito.stubbing.Answer;
+ 
+ @RunWith(JUnit4.class)
+@@ -71,7 +73,7 @@ public class WriteStreamObserverTest {
+   public void cancelledBeforeGetOutputIsSilent() throws Exception {
+     CancellableContext context = Context.current().withCancellation();
+     Instance instance = mock(Instance.class);
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+     ByteString cancelled = ByteString.copyFromUtf8("cancelled data");
+     Digest cancelledDigest = DIGEST_UTIL.compute(cancelled);
+     UUID uuid = UUID.randomUUID();
+@@ -124,7 +126,7 @@ public class WriteStreamObserverTest {
+   public void noErrorWhenContextCancelled() throws Exception {
+     CancellableContext context = Context.current().withCancellation();
+     Instance instance = mock(Instance.class);
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+     ByteString cancelled = ByteString.copyFromUtf8("cancelled data");
+     Digest cancelledDigest = DIGEST_UTIL.compute(cancelled);
+     UUID uuid = UUID.randomUUID();
+@@ -187,7 +189,7 @@ public class WriteStreamObserverTest {
+     when(write.getOutput(
+             any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
+         .thenReturn(outputStream);
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+ 
+     // Mark write complete on getCommittedSize() call.
+     doAnswer(
+@@ -215,11 +217,14 @@ public class WriteStreamObserverTest {
+             .setData(completed)
+             .setFinishWrite(true)
+             .build());
++    // A client may still have queued data after the server has committed the write.
++    observer.onNext(WriteRequest.newBuilder().setData(completed).build());
+     observer.onCompleted();
+ 
+     // verify that write is not called on already completed write
+     verify(outputStream, never()).write(completed.toByteArray());
+     verify(responseObserver, times(1)).onNext(any(WriteResponse.class));
++    verify(responseObserver, times(1)).request(Integer.MAX_VALUE);
+     verify(responseObserver, times(1)).onCompleted();
+     verify(responseObserver, never()).onError(any(Throwable.class));
+   }
+@@ -254,7 +259,7 @@ public class WriteStreamObserverTest {
+             .setBlob(BlobInformation.newBuilder().setDigest(completedDigest))
+             .setUuid(uuid.toString())
+             .build();
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+     WriteStreamObserver observer =
+         new WriteStreamObserver(instance, 1, SECONDS, () -> {}, responseObserver);
+     observer.onNext(
+@@ -274,10 +279,80 @@ public class WriteStreamObserverTest {
+     verify(write, times(1))
+         .getOutput(any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class));
+     verify(responseObserver, times(1)).onNext(any(WriteResponse.class));
++    verify(responseObserver, times(1)).request(Integer.MAX_VALUE);
+     verify(responseObserver, times(1)).onCompleted();
+     verifyNoMoreInteractions(responseObserver);
+   }
+ 
++  @Test
++  public void invalidRequestDoesNotDrainInbound() {
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
++    WriteStreamObserver observer =
++        new WriteStreamObserver(mock(Instance.class), 1, SECONDS, () -> {}, responseObserver);
++    observer.onNext(WriteRequest.getDefaultInstance());
++
++    verify(responseObserver).onError(any(Throwable.class));
++    verify(responseObserver, never()).request(Integer.MAX_VALUE);
++    verify(responseObserver, never()).onCompleted();
++  }
++
++  @Test
++  public void commitActiveDrainsInboundBeforeOnCompleted() throws Exception {
++    // Verifies that on commit, commitActive sends onNext, then requests Integer.MAX_VALUE
++    // inbound credit (so any in-flight DATA frames from the client get deframed and
++    // WINDOW_UPDATEs flow back), and only then sends onCompleted.
++    ByteString committed = ByteString.copyFromUtf8("committed data");
++    Digest committedDigest = DIGEST_UTIL.compute(committed);
++    UUID uuid = UUID.randomUUID();
++    Instance instance = mock(Instance.class);
++    Write write = mock(Write.class);
++    SettableFuture<Long> future = SettableFuture.create();
++    when(write.getFuture()).thenReturn(future);
++    when(write.isComplete()).thenAnswer((Answer<Boolean>) invocation -> future.isDone());
++    when(instance.getBlobWrite(
++            eq(Compressor.Value.IDENTITY),
++            eq(committedDigest),
++            eq(uuid),
++            any(RequestMetadata.class)))
++        .thenReturn(write);
++    FeedbackOutputStream outputStream = mock(FeedbackOutputStream.class);
++    when(write.getOutput(
++            any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
++        .thenReturn(outputStream);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
++
++    // Trip commit when getCommittedSize is queried during the first onNext.
++    doAnswer(
++            invocation -> {
++              long size = committedDigest.getSize();
++              future.set(size);
++              return size;
++            })
++        .when(write)
++        .getCommittedSize();
++
++    UploadBlobRequest uploadBlobRequest =
++        UploadBlobRequest.newBuilder()
++            .setBlob(BlobInformation.newBuilder().setDigest(committedDigest))
++            .setUuid(uuid.toString())
++            .build();
++    WriteStreamObserver observer =
++        new WriteStreamObserver(instance, 1, SECONDS, () -> {}, responseObserver);
++    observer.onNext(
++        WriteRequest.newBuilder()
++            .setResourceName(uploadResourceName(uploadBlobRequest))
++            .setData(committed)
++            .setFinishWrite(true)
++            .build());
++
++    // The drain credit must be issued BEFORE onCompleted — without it, no further
++    // WINDOW_UPDATEs flow to the client and its pendingWriteQueue stays stuck.
++    InOrder inOrder = inOrder(responseObserver);
++    inOrder.verify(responseObserver).onNext(any(WriteResponse.class));
++    inOrder.verify(responseObserver).request(Integer.MAX_VALUE);
++    inOrder.verify(responseObserver).onCompleted();
++  }
++
+   /**
+    * Sends two parts of a blob and returns how often the second asked for more. {@code isReady} gets
+    * the output's ready handler and answers its isReady().
+@@ -309,7 +384,7 @@ public class WriteStreamObserverTest {
+     AtomicInteger requests = new AtomicInteger();
+     WriteStreamObserver observer =
+         new WriteStreamObserver(
+-            instance, 1, SECONDS, requests::incrementAndGet, mock(StreamObserver.class));
++            instance, 1, SECONDS, requests::incrementAndGet, mock(ServerCallStreamObserver.class));
+     observer.onNext(
+         WriteRequest.newBuilder()
+             .setResourceName(
+@@ -367,7 +442,7 @@ public class WriteStreamObserverTest {
+       ByteString blob,
+       ByteString data,
+       SettableFuture<Long> future,
+-      StreamObserver<WriteResponse> responseObserver)
++      ServerCallStreamObserver<WriteResponse> responseObserver)
+       throws Exception {
+     Digest digest = DIGEST_UTIL.compute(blob);
+     UUID uuid = UUID.randomUUID();
+@@ -394,7 +469,7 @@ public class WriteStreamObserverTest {
+                 .build());
+   }
+ 
+-  private static Status.Code answeredError(StreamObserver<WriteResponse> responseObserver) {
++  private static Status.Code answeredError(ServerCallStreamObserver<WriteResponse> responseObserver) {
+     ArgumentCaptor<Throwable> error = ArgumentCaptor.forClass(Throwable.class);
+     verify(responseObserver, times(1)).onError(error.capture());
+     verifyNoMoreInteractions(responseObserver);
+@@ -404,18 +479,97 @@ public class WriteStreamObserverTest {
+   @Test
+   public void finishWriteBeforeTheEndOfTheBlobIsRefused() throws Exception {
+     ByteString blob = ByteString.copyFromUtf8("a file that got shorter");
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+ 
+     sendOnly(blob, blob.substring(0, 6), SettableFuture.create(), responseObserver);
+ 
+     assertThat(answeredError(responseObserver)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+   }
+ 
++  /** Sends the first bytes of "all of it", with finish_write or not, and then ends the stream. */
++  private static FeedbackOutputStream sendAndEnd(
++      int size,
++      boolean finishWrite,
++      SettableFuture<Long> future,
++      ServerCallStreamObserver<WriteResponse> responseObserver)
++      throws Exception {
++    ByteString blob = ByteString.copyFromUtf8("all of it");
++    Digest digest = DIGEST_UTIL.compute(blob);
++    UUID uuid = UUID.randomUUID();
++    Instance instance = mock(Instance.class);
++    Write write = mock(Write.class);
++    FeedbackOutputStream out = mock(FeedbackOutputStream.class);
++    when(write.getFuture()).thenReturn(future);
++    when(write.getOutput(
++            any(Long.class), any(Long.class), any(TimeUnit.class), any(Runnable.class)))
++        .thenReturn(out);
++    when(instance.getBlobWrite(
++            eq(Compressor.Value.IDENTITY), eq(digest), eq(uuid), any(RequestMetadata.class)))
++        .thenReturn(write);
++    WriteStreamObserver observer =
++        new WriteStreamObserver(instance, 1, SECONDS, () -> {}, responseObserver);
++    observer.onNext(
++        WriteRequest.newBuilder()
++            .setResourceName(
++                uploadResourceName(
++                    UploadBlobRequest.newBuilder()
++                        .setBlob(BlobInformation.newBuilder().setDigest(digest))
++                        .setUuid(uuid.toString())
++                        .build()))
++            .setData(blob.substring(0, size))
++            .setFinishWrite(finishWrite)
++            .build());
++    observer.onCompleted();
++    return out;
++  }
++
++  @Test
++  public void streamThatEndsShortWithoutFinishWriteIsRefused() throws Exception {
++    SettableFuture<Long> future = SettableFuture.create();
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
++
++    sendAndEnd(3, /* finishWrite= */ false, future, responseObserver);
++
++    assertThat(answeredError(responseObserver)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++    future.set(9L); // another upload of the blob: this one has its answer
++    verifyNoMoreInteractions(responseObserver);
++  }
++
++  @Test
++  public void streamThatEndsWithoutFinishWriteFinishesAWholeBlob() throws Exception {
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
++
++    FeedbackOutputStream out =
++        sendAndEnd(9, /* finishWrite= */ false, SettableFuture.create(), responseObserver);
++
++    verify(out, times(1)).close();
++    verifyNoInteractions(responseObserver);
++  }
++
++  @Test
++  public void streamThatEndsAfterFinishWriteWaitsForTheWrite() throws Exception {
++    SettableFuture<Long> future = SettableFuture.create();
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
++
++    FeedbackOutputStream out =
++        sendAndEnd(9, /* finishWrite= */ true, future, responseObserver);
++
++    verify(out, times(1)).close();
++
++    verifyNoInteractions(responseObserver);
++    future.set(9L);
++    verify(responseObserver, times(1))
++        .onNext(WriteResponse.newBuilder().setCommittedSize(9).build());
++    verify(responseObserver, times(1)).request(Integer.MAX_VALUE);
++    verify(responseObserver, times(1)).onCompleted();
++    verifyNoMoreInteractions(responseObserver);
++  }
++
+   @Test
+   public void writeCancelledBelowIsAnswered() throws Exception {
+     ByteString blob = ByteString.copyFromUtf8("the caller is still there");
+     SettableFuture<Long> future = SettableFuture.create();
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+ 
+     sendOnly(blob, blob, future, responseObserver);
+     verifyNoInteractions(responseObserver);
+@@ -444,7 +598,7 @@ public class WriteStreamObserverTest {
+     when(instance.getBlobWrite(
+             eq(Compressor.Value.ZSTD), eq(digest), eq(uuid), any(RequestMetadata.class)))
+         .thenReturn(write);
+-    StreamObserver<WriteResponse> responseObserver = mock(StreamObserver.class);
++    ServerCallStreamObserver<WriteResponse> responseObserver = mock(ServerCallStreamObserver.class);
+ 
+     new WriteStreamObserver(instance, 1, SECONDS, () -> {}, responseObserver)
+         .onNext(
