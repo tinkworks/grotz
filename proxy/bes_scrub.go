@@ -200,7 +200,7 @@ func (s *scrubber) line(line string) string {
 				}
 				to = secret.end(&text, line[m[0]:from], from)
 			}
-			if from < 0 || to <= from || strings.HasPrefix(line[from:to], removed) ||
+			if from < 0 || to <= from || line[from:to] == removed ||
 				secret.digit && !strings.ContainsAny(line[from:to], "0123456789=") {
 				continue
 			}

@@ -75,6 +75,17 @@ func TestPartsOfOwnKey(t *testing.T) {
 	}
 }
 
+// What stands beside the key in one value is as secret as before.
+func TestASecretBesideOwnKeyGoesToo(t *testing.T) {
+	scrub := newScrubber([]string{ownKey})
+	for before := range 3 {
+		value := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("u", before) + ownKey + ":hunter2-OTHER-password"))
+		if got := scrub.line("token=" + value + " end"); got != "token="+removed+" end" {
+			t.Errorf("%d bytes before: %q", before, got)
+		}
+	}
+}
+
 func BenchmarkScrubbingOwnKey(b *testing.B) {
 	scrub := newScrubber([]string{ownKey, strings.ToUpper(ownKey[:32])})
 	line := strings.Repeat("compiling //some/package:target in 3 steps; ", 300)
