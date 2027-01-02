@@ -3,9 +3,9 @@
 # that ends before the size its digest names. Bazel sends that when a file gets shorter after Bazel has
 # computed its digest: it then waits for --remote_timeout, reads the file again and sends the same, up to
 # 6 times. And once it has refused an upload for its digest, it answers OK to the next try under the same
-# name that starts at the end, though nothing is stored (#110). Then uploads that must still work: of one
-# digest at once, some of them cut off, and big ones cut off midway and resumed. Needs curl, GROTZ_KEY and a
-# container that runs the image.
+# name that starts at the end, though nothing is stored (#110). Of several streams that resume one upload, it
+# answers one. Then uploads that must still work: of one digest at once, some of them cut off, and big ones
+# cut off midway and resumed. Needs curl, GROTZ_KEY and a container that runs the image.
 #
 #   GROTZ_KEY=... test/stuck.sh grpc://localhost:8080
 set -euo pipefail
@@ -46,9 +46,10 @@ framed() {
 }
 # requests NAME FILE OFFSET: the WriteRequests that upload FILE from OFFSET, a multiple of $unit, in pieces
 # of $pieces units. As Bazel does, only the first has resource_name (field 1), and the last has
-# finish_write (3), whatever size NAME says. The others are write_offset (2) and data (10). From the end of
-# FILE, it is one request without data.
+# finish_write (3), whatever size NAME says, unless $finish is false. The others are write_offset (2) and
+# data (10). From the end of FILE, it is one request without data.
 pieces=1
+finish=true
 requests() {
   local name=$1 file=$2 offset=$3 end part message
   end=$(size "$file")
@@ -63,7 +64,7 @@ requests() {
     {
       if [[ -n $name ]]; then byte 10 && varint ${#name} && printf '%s' "$name"; fi
       byte 16 && varint "$offset"
-      if ((offset + $(size "$part") == end)); then byte 24 && byte 1; fi
+      if $finish && ((offset + $(size "$part") == end)); then byte 24 && byte 1; fi
       byte 82 && varint "$(size "$part")" && cat "$part"
     } > "$message"
     framed "$message"
@@ -78,13 +79,14 @@ name() {
   echo "uploads/${id:0:8}-${id:8:4}-${id:12:4}-${id:16:4}-${id:20}/blobs/$(sha256sum "$1" | cut -d' ' -f1)/${2:-$(size "$1")}"
 }
 # call METHOD REQUESTS ANSWER [CURL_OPTION...]: the answer into ANSWER, its headers and trailers into
-# ANSWER.status.
+# ANSWER.status. REQUESTS can be -: they are then sent as they come in, until that ends.
 call() {
-  local method=$1 requests=$2 answer=$3
+  local method=$1 answer=$3 body=(--data-binary "@$2")
+  if [[ $2 == - ]]; then body=(-X POST -T -); fi
   shift 3
   curl -sS --http2-prior-knowledge --max-time "$limit" -H "x-grotz-key: $GROTZ_KEY" \
     -H 'content-type: application/grpc' -H 'te: trailers' -H 'x-grotz-client: tinkworks/grotz/stuck-test' \
-    --data-binary "@$requests" -D "$answer.status" -o "$answer" "$@" \
+    "${body[@]}" -D "$answer.status" -o "$answer" "$@" \
     "$base/google.bytestream.ByteStream/$method"
 }
 status() { tr -d '\r' < "$1.status" | sed -n 's/^grpc-status: //p'; }
@@ -145,13 +147,29 @@ for length in 19758 20000; do
   want=$([[ $length == 20000 ]] && echo 0 || echo $invalid)
   upload "$length of 20000 bytes, compressed" "$want" "${name/blobs/compressed-blobs/zstd}" "$tmp/frame" 0
 done
+# A stream that ends without finish_write: nothing more can come, so it is the same.
+head -c 20000 /dev/urandom > "$tmp/whole" # the one before is stored now
+finish=false
+for length in 3000 19758 20000; do
+  head -c "$length" "$tmp/whole" > "$tmp/short"
+  name=$(name "$tmp/whole")
+  want=$([[ $length == 20000 ]] && echo 0 || echo $invalid)
+  upload "$length of 20000 bytes, without finish_write" "$want" "$name" "$tmp/short" 0
+done
+[[ $(committed "$name") == complete ]] || fail "all bytes without finish_write were answered but aren't there"
+finish=true
 echo "ok: an upload that ends short is refused at once"
 
 # A file that changed and kept its size is refused for its digest. Nothing of it is kept: whatever comes next
 # under its name can't be OK before the blob is stored, and starts again from 0.
 head -c 20000 /dev/urandom > "$tmp/whole" # the one before is stored now
-{ head -c 19999 "$tmp/whole" && printf '\n'; } > "$tmp/changed"
-if cmp -s "$tmp/whole" "$tmp/changed"; then printf 'x' | dd of="$tmp/changed" bs=1 seek=19999 conv=notrunc 2> /dev/null; fi
+# change: $tmp/whole with another last byte into $tmp/changed.
+change() {
+  local last=$(($(size "$tmp/whole") - 1))
+  { head -c "$last" "$tmp/whole" && printf '\n'; } > "$tmp/changed"
+  if cmp -s "$tmp/whole" "$tmp/changed"; then printf 'x' | dd of="$tmp/changed" bs=1 seek="$last" conv=notrunc 2> /dev/null; fi
+}
+change
 for offset in 20000 $unit; do
   name=$(name "$tmp/whole")
   upload "other bytes than the digest's" $invalid "$name" "$tmp/changed" 0
@@ -162,6 +180,43 @@ done
 upload "the right bytes under the name of a refused upload" 0 "$name" "$tmp/whole" 0
 [[ $(committed "$name") == complete ]] || fail "the right bytes were answered but aren't there"
 echo "ok: a refused upload is never OK until its blob is stored"
+
+# Three streams resume an upload whose first stream is still open. They wait for its end, and then each must
+# get its own answer: the first is refused, and they start again, or the blob is stored, and that is OK for all.
+head -c 60000 /dev/urandom > "$tmp/whole"
+change
+mkfifo "$tmp/pipe"
+for sent in changed whole; do
+  name=$(name "$tmp/whole")
+  requests "$name" "$tmp/$sent" 0 > "$tmp/requests"
+  call Write - "$tmp/first" < "$tmp/pipe" 2> "$tmp/first.error" &
+  first=$!
+  exec 3> "$tmp/pipe"
+  part=$((2 * unit + 300)) # two requests and some of the third
+  head -c $part "$tmp/requests" >&3
+  deadline=$((SECONDS + limit))
+  until [[ $(committed "$name") == $((2 * unit)) ]]; do
+    ((SECONDS < deadline)) || fail "the first stream's bytes didn't arrive"
+    sleep 0.1
+  done
+  want=$([[ $sent == whole ]] && echo 0 || echo $aborted)
+  streams=()
+  for i in 1 2 3; do
+    upload "stream $i that resumed an upload ($sent bytes)" "$want" "$name" "$tmp/whole" $((2 * unit)) 3>&- &
+    streams+=($!)
+  done
+  sleep 1 # until all of them wait
+  tail -c +$((part + 1)) "$tmp/requests" >&3
+  exec 3>&-
+  wait "$first" || fail "the first stream ($sent bytes): no answer: $(cat "$tmp/first.error")"
+  want=$([[ $sent == whole ]] && echo 0 || echo $invalid)
+  [[ $(status "$tmp/first") == "$want" ]] || fail "the first stream ($sent bytes): status $(status "$tmp/first"), not $want"
+  for pid in "${streams[@]}"; do wait "$pid" || fail "a stream that resumed an upload while another had it"; done
+  want=$([[ $sent == whole ]] && echo complete || echo 0)
+  kept=$(committed "$name")
+  [[ $kept == "$want" ]] || fail "after the streams of one upload ($sent bytes): $kept is kept of it, not $want"
+done
+echo "ok: every stream of one upload is answered"
 
 # One digest at once, under names of their own. Every other one is cut off after a moment.
 pieces=64
