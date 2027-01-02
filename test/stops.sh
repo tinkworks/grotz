@@ -52,6 +52,12 @@ starts_empty() {
   ready $((before + 1))
   [[ $(count 'the cache starts empty') == "$1" ]]
 }
+# noted TEXT: the last line of the list of starts has it.
+noted() {
+  local line
+  line=$(docker exec "$name" tail -n 1 /data/starts.log)
+  [[ $line == *" $1"* ]] || fail "the list of starts says: $line, not: $1"
+}
 # ends STATUS WHAT: waits until it ends by itself.
 ends() {
   for _ in {1..120}; do
@@ -90,6 +96,7 @@ for seconds in 0.1 0.2 0.5 1; do
 done
 [[ $(count '^start: ready') -lt 5 ]] || fail "no stop fell into the start"
 starts_empty 1 || fail "a stop during the start loses the cache"
+noted "cache=kept before=orderly stop"
 greeting_test
 grep -Eq 'processes?: .*[0-9]+ remote cache hit' "$log" || fail "a stop during the start: no cache hits"
 if grep -Eq 'processes?: (.* )?[0-9]+ remote[,.]' "$log"; then fail "a stop during the start: something ran again"; fi
@@ -97,6 +104,7 @@ echo "ok: a stop during the start"
 
 docker kill "$name" > /dev/null
 starts_empty 2 || fail "a cache that wasn't saved passes for a whole one"
+noted "cache=emptied before=crash"
 echo "ok: no stop at all"
 
 # A start that fails because of the cache must not fail again.
@@ -105,6 +113,7 @@ docker run --rm --volume "$name:/data" --entrypoint truncate "$image" --size=20 
 docker start "$name" > /dev/null
 ends 1 "a broken dump"
 starts_empty 3 || fail "a broken dump is kept"
+noted "cache=emptied before=Valkey didn't answer"
 echo "ok: a broken dump"
 
 stops "before the Buildfarm that doesn't start"
@@ -113,7 +122,17 @@ docker exec "$name" sh -c 'until pkill -KILL -x java; do sleep 0.01; done' || tr
 ends 1 "a Buildfarm that doesn't start"
 [[ $(count 'not ready after') == 1 ]] || fail "Buildfarm was killed too late"
 starts_empty 4 || fail "the cache of a Buildfarm that doesn't start is kept"
+noted "cache=emptied before=not ready after"
 echo "ok: a Buildfarm that doesn't start"
+
+docker exec "$name" pkill -KILL -x java || true
+ends 1 "a Buildfarm that is killed"
+again=$(($(count '^start: ready') + 1))
+docker start "$name" > /dev/null
+ready "$again"
+noted "cache=emptied before=Buildfarm's " # the worker wrote no list of its files
+[[ $(docker exec "$name" tail -n 1 /data/starts.log) == *" ended with 137"* ]] || fail "a Buildfarm that is killed: no status"
+echo "ok: a Buildfarm that is killed"
 remove
 
 run --volume "$name:/data" --env IDLE_MINUTES=1

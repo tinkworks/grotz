@@ -757,6 +757,16 @@ Without all four settings nothing changes. The owner does this once:
 
 Only one process gets these, `proxy results`, as a user of its own outside the proxy's network namespace.
 
+## How often it crashed
+
+`/data/starts.log` has a line for each start: whether the cache was kept or emptied, and how the machine ended
+before it. It stays over deploys. `crash, no word of why` means that the machine or its start script went away
+without a stop: the host, memory, or a kill.
+
+```bash
+fly ssh console --app "$app" -C "grep -v 'before=orderly stop' /data/starts.log"
+```
+
 ## When calls stand still
 
 The proxy watches every call but `Execute` and `WaitExecution`, which are silent while an action runs. It
