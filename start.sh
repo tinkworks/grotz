@@ -22,16 +22,28 @@ results_pid=${RESULTS_PID:-}
 # `proxy listen` started outside the namespace.
 delegate_fd=${DELEGATE_FD:-}
 store_pid=${STORE_PID:-}
+# PRIVATE_FDS is there when PRIVATE_PORTS is: the private link's open ports, "port=descriptor,..."
+# (proxy/private.go). Only `proxy serve` takes connections from them.
+private_fds=${PRIVATE_FDS:-}
 
 # Only `proxy serve` gets these two (below): every tenant's key can be derived from the first.
 export -n GROTZ_ROOT GROTZ_REVOKED
 
+# close_ports: closes the open ports, the public one and those of the private link.
+close_ports() {
+  local spec fd
+  exec {LISTENER_FD}>&-
+  for spec in ${private_fds//,/ }; do
+    fd=${spec#*=}
+    exec {fd}>&-
+  done
+}
 # run USER COMMAND...: with an empty environment (this one holds the key), without the open ports and
 # without the pipes to the history, the executors and the results.
 run() {
   local user=$1
   shift
-  exec {LISTENER_FD}>&-
+  close_ports
   if [[ -n $delegate_fd ]]; then exec {delegate_fd}>&-; fi
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
@@ -117,7 +129,7 @@ redis_pid=$!
 # server would forget its only worker.
 run_delegate() {
   set +e
-  exec {LISTENER_FD}>&-
+  close_ports
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
   if [[ -n $results_fd ]]; then exec {results_fd}>&-; fi
@@ -257,7 +269,7 @@ threads() {
 # last 20 files. Nothing in here may end the machine, so the `wait` below leaves it out.
 watch_threads() {
   set +e
-  exec {LISTENER_FD}>&-
+  close_ports
   if [[ -n $delegate_fd ]]; then exec {delegate_fd}>&-; fi
   if [[ -n $history_fd ]]; then exec {history_fd}>&-; fi
   if [[ -n $wake_fd ]]; then exec {wake_fd}>&-; fi
