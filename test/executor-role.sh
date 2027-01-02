@@ -82,7 +82,7 @@ idle_stops() {
     --env ROLE=executor --env MAIN_HOST="$idle_main" --env EXECUTOR_NAME="$idle" --env "GROTZ_KEY=$key" \
     --env MAIN_IMAGE_ID="$image_id" --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 \
     --env EXECUTOR_IDLE_MINUTES=1 "$image" > /dev/null
-  local known= text
+  local known='' text
   for _ in {1..120}; do
     known=$(docker exec "$idle_main" valkey-cli -h 127.0.0.1 hget Workers_execute "$idle:8982")
     if [[ -n $known ]]; then break; fi
