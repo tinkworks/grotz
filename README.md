@@ -990,7 +990,9 @@ until an action of the others ends. All calls with the old shared key are one te
 Known limits:
 
 - Nothing stops the actions of a cancelled build. The tenant's next build waits for them if they have its whole share.
-  A cancelled action that no machine can run keeps its slot, and the machine awake, for the whole 65 minutes.
+  A cancelled action that no machine can run keeps its slot, and the machine awake, for the whole 65 minutes. As it is
+  queued all that time, one more executor is woken every 30 s until all are awake. And `wait-idle.sh` gives up after
+  60 minutes, so a deploy that waits for the machine to sleep can fail.
 - After a restart the proxy doesn't know which actions Buildfarm still has. Each counts again once somebody asks for
   it, and until then more than the limit can be at work.
 - A call that breaks off while it is held goes to the back of its tenant's line.

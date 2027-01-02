@@ -20,7 +20,7 @@ downloads tlala's release once (version in `ci/tools.txt`, SHA-256 in `ci/tools.
 | [`TenantKeys`](verification/TenantKeys.tla) | `grotz tenant add`, `rotate-key` and `remove`, on two machines | `DeadStaysDead`, `RemovedStaysRemoved`, `KeyKept`, `SomebodyKnows`, `OwnMarkers`, `NotBlamed` | as the code is, with one known flaw: `.lag-gone` ([#108](https://github.com/tinkworks/grotz/issues/108), 10) |
 | [`R2Tier`](verification/R2Tier.tla) | the cache's second tier: disk, uploader, R2, and a client that builds | `TruthfulWhenSaid`, `StaysInR2`, `NothingCorrupt`, `Finishes` | in review ([#67](https://github.com/tinkworks/grotz/issues/67)) |
 | [`R2Results`](verification/R2Results.tla) | an action's result in R2, its files there, and the days on which both go | `ServedHasFiles`, `KeptHasFiles`, `CheckedWhenServed` | as the code is ([#94](https://github.com/tinkworks/grotz/issues/94)) |
-| [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `NoMoreThanItsSlots`, `OneSlotPerAction`, `CapKept`, `FewestFirst`, `TakeTurns`, `ShareServed`, `ShareAtOnce`, `EveryCallServed`, `HeldWakes` | as the code is, with the known limit `.relay` |
+| [`FairSlots`](verification/FairSlots.tla) | how the proxy shares the machine's slots among tenants, and when executors wake | `NoIdleSlot`, `OneSlotEach`, `NoMoreThanItsSlots`, `OneSlotPerAction`, `CapKept`, `FewestFirst`, `TakeTurns`, `ShareServed`, `ShareAtOnce`, `EveryCallServed`, `ResumedAnswered`, `HeldWakes` | as the code is, with the known limit `.relay` |
 | [`ExecutorLink`](verification/ExecutorLink.tla) | how an executor and the main machine agree on their image: the greeting on the private link, wake requests, a main machine that is replaced in place | `OneImage`, `OwnResults`, `OwnFiles`, `NotBlamed`, `WorkServed`, `UselessStops`, `StartEnds`, `AllDeployed` | as the code is ([#137](https://github.com/tinkworks/grotz/pull/137)): `proxy/private.go`, `proxy/forward.go`, `proxy/scale.go`, `start-executor.sh` |
 
 ## How it is laid out
@@ -224,7 +224,10 @@ with Execute or with WaitExecution, is matched to that slot.
   `ShareAtOnce`: after the first wait, what a tenant lacks it gets at once, and not one call for each wait.
 - `FewestFirst`, `TakeTurns`: the two halves of the rule for a free slot.
 - `EveryCallServed`: every held call is forwarded in the end or its client leaves, if no action is asked for without a
-  break for ever.
+  break for ever. Callers with WaitExecution, and the proxy's own calls, count there too: they now share the action's
+  slot instead of taking another, so they can hand it on for ever just as Execute calls can (`.relay`).
+- `ResumedAnswered`: a call that came back with WaitExecution is answered or its client leaves, if actions end. It
+  never waits for a slot, so it needs nothing from other callers.
 - `HeldWakes`: while calls are held, an executor wakes.
 
 | Config | What it shows |

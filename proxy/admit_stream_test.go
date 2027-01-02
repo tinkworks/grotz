@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -181,6 +183,83 @@ func TestWithoutFairACallEndsWithItsCaller(t *testing.T) {
 	got := within(t, "answer", rig.call(context.Background(), "WaitExecution", "a/a", waitRequest("quick")))
 	if got.err != nil || got.status("Grpc-Status") != "0" {
 		t.Errorf("status %q, %v", got.status("Grpc-Status"), got.err)
+	}
+}
+
+// The trailers come while the caller's side still works on the headers, or has gone.
+func TestAnswersThatEndAtOnce(t *testing.T) {
+	rig := rigWith(t, testAdmission(t, "1000"))
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case <-rig.started:
+			case <-rig.encoding:
+			case <-done:
+				return
+			}
+		}
+	}()
+	var callers sync.WaitGroup
+	for caller := range 16 {
+		callers.Go(func() {
+			for i := range 20 {
+				ctx, cancel := context.WithCancel(context.Background())
+				leaves := i%2 == 1
+				if leaves {
+					time.AfterFunc(time.Duration(rand.IntN(1000))*time.Microsecond, cancel)
+				}
+				digest := []string{"empty", "quick"}[i/2%2]
+				got := <-rig.call(ctx, "Execute", "a/a", grpcFrame(appendField(appendField(nil, 6, []byte(digest)), 1, fmt.Append(nil, caller, " ", i))))
+				cancel()
+				if !leaves && (got.err != nil || got.status("Grpc-Status") != "0") {
+					t.Errorf("%s: status %q, %v", digest, got.status("Grpc-Status"), got.err)
+				}
+				if !leaves && digest == "empty" && got.trailers.Get("Grpc-Message") != "nothing to say" {
+					t.Errorf("trailers %v", got.trailers)
+				}
+			}
+		})
+	}
+	callers.Wait()
+	until(t, "nothing is left", func() bool { return !rig.a.busy() && rig.open.Load() == 0 })
+	checkEmpty(t, rig.a)
+}
+
+// A deadline ends its caller's call, and not the stream that outlives it.
+func TestADeadlineIsTheCallersOwn(t *testing.T) {
+	for _, digest := range []string{"slow", "slow and silent"} {
+		rig := newFairRig(t)
+		rig.timeout = "300m"
+		got := within(t, "end", rig.call(context.Background(), "Execute", "a/a", executeRequest(digest)))
+		if got.err == nil && got.status("Grpc-Status") != "14" {
+			t.Errorf("%s: status %q", digest, got.status("Grpc-Status"))
+		}
+		if timeout := within(t, "call", rig.timeouts); timeout != "" {
+			t.Errorf("%s: Buildfarm ends the stream after %q", digest, timeout)
+		}
+		until(t, "the caller has gone", func() bool { return rig.open.Load() == 0 })
+		rig.check(t, digest, 1, 1)
+		rig.release <- struct{}{}
+		until(t, "the slot is free", func() bool { return !rig.a.busy() })
+		checkEmpty(t, rig.a)
+	}
+}
+
+func TestGrpcTimeout(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"1H": time.Hour, "2M": 2 * time.Minute, "30S": 30 * time.Second, "300m": 300 * time.Millisecond,
+		"5u": 5 * time.Microsecond, "99999999n": 99999999, "0S": 0,
+	} {
+		if got, ok := grpcTimeout(value); got != want || !ok {
+			t.Errorf("%q: %v, %v", value, got, ok)
+		}
+	}
+	for _, value := range []string{"", "S", "5", "5s", "-5S", "+5S", "99999999H", "123456789S"} {
+		if got, ok := grpcTimeout(value); ok {
+			t.Errorf("%q: %v", value, got)
+		}
 	}
 }
 

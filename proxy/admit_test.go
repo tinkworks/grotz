@@ -562,6 +562,8 @@ type fairRig struct {
 	tick     chan time.Time     // ends one such wait
 	overdue  chan time.Time     // ends a held call's wait for its turn
 	release  chan struct{}      // lets one "slow" action end
+	timeout  string             // the calls' grpc-timeout
+	timeouts chan string        // what of it reached Buildfarm
 	gone     chan string        // the digest of a slow action whose stream was given up
 	open     atomic.Int64       // the calls whose handler hasn't ended
 	started  chan string        // the digest of an Execute that reached Buildfarm
@@ -602,7 +604,7 @@ func newFairRig(t *testing.T) *fairRig { return rigWith(t, testAdmission(t, "1")
 func rigWith(t *testing.T, a *admission) *fairRig {
 	t.Helper()
 	rig := &fairRig{
-		a: a, gone: make(chan string, 100), waiting: make(chan time.Duration, 100), tick: make(chan time.Time),
+		a: a, gone: make(chan string, 100), timeouts: make(chan string, 1), waiting: make(chan time.Duration, 100), tick: make(chan time.Time),
 		overdue: make(chan time.Time),
 		release: make(chan struct{}), started: make(chan string, 100), encoding: make(chan string, 100),
 		watch: newWatcher(t.TempDir(), t.TempDir()), lines: &bufferCloser{},
@@ -627,6 +629,10 @@ func rigWith(t *testing.T, a *admission) *fairRig {
 			digest = strings.TrimPrefix(string(lengthField(body[5:], 1)), "shard/executions/")
 		}
 		rig.encoding <- r.Header.Get("Grpc-Accept-Encoding")
+		select {
+		case rig.timeouts <- r.Header.Get("Grpc-Timeout"):
+		default:
+		}
 		rig.started <- digest
 		w.Header().Set("Content-Type", "application/grpc")
 		switch digest {
@@ -634,6 +640,11 @@ func rigWith(t *testing.T, a *admission) *fairRig {
 			w.Header().Set("Grpc-Status", "9")
 			w.Header().Set("Grpc-Message", "an input is missing")
 			w.Header().Set("Grpc-Status-Details-Bin", "CAkSAWE")
+			return
+		case "empty": // headers, no message, and trailers
+			_ = http.NewResponseController(w).Flush()
+			w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
+			w.Header().Set(http.TrailerPrefix+"Grpc-Message", "nothing to say")
 			return
 		case "page":
 			w.Header().Set("Content-Type", "text/html")
@@ -725,6 +736,9 @@ func (rig *fairRig) call(ctx context.Context, method, tenant string, body []byte
 		r.Header.Set("Te", "trailers")
 		r.Header.Set("Grpc-Accept-Encoding", "gzip")
 		r.Header.Set("tenant", tenant)
+		if rig.timeout != "" {
+			r.Header.Set("Grpc-Timeout", rig.timeout)
+		}
 		response, err := rig.client.Do(r)
 		if err != nil {
 			out <- answer{err: err}

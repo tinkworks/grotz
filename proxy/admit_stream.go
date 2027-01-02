@@ -16,7 +16,10 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 type ticketKey struct{}
@@ -40,14 +43,28 @@ func (a *admission) transport(next http.RoundTripper) http.RoundTripper {
 	}
 	return roundTripper(func(r *http.Request) (*http.Response, error) {
 		t, ok := r.Context().Value(ticketKey{}).(*ticket)
-		if !ok || r.Context().Err() != nil { // gone before Buildfarm heard of it
+		if !ok {
 			return next.RoundTrip(r)
+		}
+		// The server ends the request's context when the caller goes, and also when the call is over.
+		caller, cancel := r.Context(), func() {}
+		if limit, ok := grpcTimeout(r.Header.Get("Grpc-Timeout")); ok {
+			caller, cancel = context.WithTimeout(caller, limit)
+		}
+		if err := caller.Err(); err != nil { // gone before Buildfarm heard of it
+			cancel()
+			return nil, err
 		}
 		ctx, hangUp := context.WithCancel(context.WithoutCancel(r.Context()))
 		a.connect(t, hangUp)
 		read, write := io.Pipe()
-		// The server ends this context when the caller goes, and also when the call is over.
-		context.AfterFunc(r.Context(), func() { read.CloseWithError(context.Canceled) })
+		context.AfterFunc(caller, func() {
+			cancel()
+			read.CloseWithError(caller.Err())
+		})
+		// A copy: whoever called this still has r. The caller's deadline is for the caller, not for the stream.
+		request := r.Clone(ctx)
+		request.Header.Del("Grpc-Timeout")
 		type answer struct {
 			response *http.Response
 			err      error
@@ -55,25 +72,59 @@ func (a *admission) transport(next http.RoundTripper) http.RoundTripper {
 		answered := make(chan answer, 1)
 		go func() {
 			defer hangUp()
-			response, err := next.RoundTrip(r.WithContext(ctx))
+			response, err := next.RoundTrip(request)
 			if err != nil {
 				a.disconnect(t)
 				answered <- answer{nil, err}
 				return
 			}
-			body := response.Body
-			defer body.Close()
-			response.Body = read
-			answered <- answer{response, nil}
-			a.follow(t, body, write)
+			defer response.Body.Close()
+			// A copy here too. The transport writes the trailers into its own response when follow reads the end,
+			// and the caller's side may be looking at them then.
+			passed := *response
+			passed.Header, passed.Trailer = response.Header.Clone(), response.Trailer.Clone()
+			passed.Body = &passedBody{PipeReader: read, passed: &passed, from: response}
+			answered <- answer{&passed, nil}
+			a.follow(t, response.Body, write)
 		}()
 		select {
 		case got := <-answered:
 			return got.response, got.err
-		case <-r.Context().Done():
-			return nil, r.Context().Err()
+		case <-caller.Done():
+			return nil, caller.Err()
 		}
 	})
+}
+
+// passedBody is the body of an answer on the caller's side. Its reader gets the trailers with the end, as from
+// http.Transport: follow closes the pipe only after the transport has written them.
+type passedBody struct {
+	*io.PipeReader
+	passed, from *http.Response
+}
+
+func (b *passedBody) Read(p []byte) (int, error) {
+	n, err := b.PipeReader.Read(p)
+	if err == io.EOF {
+		b.passed.Trailer = b.from.Trailer
+	}
+	return n, err
+}
+
+// grpcTimeout reads the header grpc-timeout: up to 8 digits and a unit. Without one that makes sense there is no limit.
+func grpcTimeout(value string) (time.Duration, bool) {
+	units := map[byte]time.Duration{'H': time.Hour, 'M': time.Minute, 'S': time.Second,
+		'm': time.Millisecond, 'u': time.Microsecond, 'n': time.Nanosecond}
+	if len(value) < 2 || len(value) > 9 {
+		return 0, false
+	}
+	last := len(value) - 1
+	n, err := strconv.ParseUint(value[:last], 10, 32)
+	unit := units[value[last]]
+	if err != nil || unit == 0 || n > uint64(math.MaxInt64/unit) {
+		return 0, false
+	}
+	return time.Duration(n) * unit, true
 }
 
 // follow reads an answer to its end, whether or not somebody still reads from write.

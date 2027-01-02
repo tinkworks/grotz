@@ -336,6 +336,10 @@ NoActionWithoutBreak ==
     \A a \in Actions : []<>(\A c \in InFlight(state, stranded) : Action(c) # a)
 EveryCallServed == NoActionWithoutBreak => NobodyWaitsForEver
 
+\* A call that came back with WaitExecution ends with its answer, or its client left. It needs no more than that
+\* actions end.
+ResumedAnswered == \A c \in Calls : state[c] = "resumed" ~> state[c] # "resumed"
+
 \* While calls are held, an executor wakes.
 HeldWakes == Executors > 0 => (held # <<>> ~> held = <<>> \/ awake > 1)
 
