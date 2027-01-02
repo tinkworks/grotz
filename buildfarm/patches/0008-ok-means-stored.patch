@@ -1,0 +1,456 @@
+An OK to an upload means that its blob is stored (#110).
+
+After an upload of other bytes than its digest's was refused (INVALID_ARGUMENT), the worker still said that
+it had all bytes, and a resume at the end was answered OK, though nothing was stored. A compressed one got
+no answer at all.
+
+- A write whose last step fails, for its digest or another reason, starts again: the worker deletes its file,
+  and QueryWriteStatus says 0 bytes, not complete. Before, the file also stayed, and the cache didn't count
+  it. A resume after that is ABORTED (a compressed one gets another error), which Bazel tries again, from the
+  0 it is told. It can't go on from all bytes and "not complete": its Chunker has no chunk left and throws.
+  And a name that stays refused would refuse the right bytes too.
+- A server that resumes a write at its end asks the worker, with a request that has finish_write and no data.
+  Before, it closed the stream without a request, and took the empty response to that for success. The worker
+  waits for a check that is under way, and answers with its result.
+
+diff --git a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+index fd7aece..b645148 100644
+--- a/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
++++ b/src/main/java/build/buildfarm/cas/cfc/CASFileCache.java
+@@ -928,13 +928,18 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+     public void close() throws IOException {
+       // disallow any further writes
+       closed = true;
++      boolean failed = false;
+       try {
+         // we ignore closes below the complete size
+         if (out.getWrittenForClose() >= size) {
++          failed = true;
+           super.close();
++          failed = false;
+         }
+       } finally {
+-        onClosed.accept(/* cancelled= */ false);
++        // All bytes were there and the blob wasn't stored: its digest was another, for one. Nothing
++        // can follow them, so the write starts again.
++        onClosed.accept(/* cancelled= */ failed);
+       }
+     }
+ 
+@@ -1075,9 +1080,13 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                 directExecutor());
+           }
+ 
+-          private synchronized void syncCancelled() {
+-            out = null;
+-            isReset = true;
++          private synchronized void syncCancelled(SettableFuture<Void> outClosedFuture) {
++            // not if the write was reset in the meantime, and has another output
++            if (closedFuture == outClosedFuture) {
++              out = null;
++              isReset = true;
++              fileCommittedSize = 0; // even if its file could not be deleted
++            }
+           }
+ 
+           @Override
+@@ -1122,7 +1131,7 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+                     UUID.fromString(key.getIdentifier()),
+                     cancelled -> {
+                       if (cancelled) {
+-                        syncCancelled();
++                        syncCancelled(outClosedFuture);
+                       }
+                       outClosedFuture.set(null);
+                     },
+@@ -2935,7 +2944,11 @@ public abstract class CASFileCache implements ContentAddressableStorage {
+         String fileName = writePath.getFileName().toString();
+         Digest actual = digestUtil.build(hash, countingOut.written());
+         if (!fileName.equals(getKey(actual, isExecutable) + "." + writeId)) {
+-          dischargeAndNotify(writeKey, blobSizeInBytes);
++          try {
++            Files.deleteIfExists(writePath);
++          } finally {
++            dischargeAndNotify(writeKey, blobSizeInBytes);
++          }
+           throw new DigestMismatchException(actual, expectedDigest);
+         }
+         try {
+diff --git a/src/main/java/build/buildfarm/common/grpc/StubWriteOutputStream.java b/src/main/java/build/buildfarm/common/grpc/StubWriteOutputStream.java
+index 7cf6ad4..76bca8b 100644
+--- a/src/main/java/build/buildfarm/common/grpc/StubWriteOutputStream.java
++++ b/src/main/java/build/buildfarm/common/grpc/StubWriteOutputStream.java
+@@ -166,8 +166,14 @@ public class StubWriteOutputStream extends FeedbackOutputStream implements Write
+     boolean cancelled = false;
+     try {
+       if (!checkComplete()) {
++        // Resumed at its end, a write has nothing left to send. It must say so: a stream without a
++        // request is answered with an empty response, which would count as success here, whether or
++        // not the other side has stored the blob.
++        boolean resumedAtEnd = offset == expectedSize && writtenBytes == 0 && bufferOffset == 0;
+         boolean finishWrite =
+-            expectedSize == COMPRESSED_EXPECTED_SIZE || expectedSize == UNLIMITED_EXPECTED_SIZE;
++            resumedAtEnd
++                || expectedSize == COMPRESSED_EXPECTED_SIZE
++                || expectedSize == UNLIMITED_EXPECTED_SIZE;
+         if (finishWrite || bufferOffset != 0) {
+           initiateWrite();
+           flushSome(finishWrite);
+diff --git a/src/test/java/build/buildfarm/common/services/BUILD b/src/test/java/build/buildfarm/common/services/BUILD
+index 34d7de9..3784018 100644
+--- a/src/test/java/build/buildfarm/common/services/BUILD
++++ b/src/test/java/build/buildfarm/common/services/BUILD
+@@ -8,6 +8,7 @@ java_test(
+     jvm_flags = ensure_accurate_metadata(),
+     test_class = "build.buildfarm.AllTests",
+     deps = [
++        "//src/main/java/build/buildfarm/cas",
+         "//src/main/java/build/buildfarm/common",
+         "//src/main/java/build/buildfarm/common/resources",
+         "//src/main/java/build/buildfarm/common/resources:resource_java_proto",
+@@ -16,6 +17,7 @@ java_test(
+         "//src/main/java/build/buildfarm/instance/stub",
+         "//src/main/protobuf/build/buildfarm/v1test:buildfarm_java_proto",
+         "//src/test/java/build/buildfarm:test_runner",
++        "@buildfarm_maven//:com_github_luben_zstd_jni",
+         "@buildfarm_maven//:com_google_guava_guava",
+         "@buildfarm_maven//:com_google_protobuf_protobuf_java",
+         "@buildfarm_maven//:com_google_truth_truth",
+diff --git a/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java b/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java
+new file mode 100644
+index 0000000..3182f0b
+--- /dev/null
++++ b/src/test/java/build/buildfarm/common/services/RefusedUploadTest.java
+@@ -0,0 +1,332 @@
++// Copyright 2027 The Buildfarm Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package build.buildfarm.common.services;
++
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.common.truth.Truth.assertWithMessage;
++import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
++import static java.util.concurrent.Executors.newSingleThreadExecutor;
++import static java.util.concurrent.TimeUnit.SECONDS;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++import build.bazel.remote.execution.v2.Compressor;
++import build.bazel.remote.execution.v2.RequestMetadata;
++import build.buildfarm.cas.cfc.CASFileCache;
++import build.buildfarm.cas.cfc.DirectoryEntryCFC;
++import build.buildfarm.common.DigestUtil;
++import build.buildfarm.common.DigestUtil.HashFunction;
++import build.buildfarm.common.ZstdDecompressingOutputStream.FixedBufferPool;
++import build.buildfarm.common.resources.BlobInformation;
++import build.buildfarm.common.resources.ResourceParser;
++import build.buildfarm.common.resources.UploadBlobRequest;
++import build.buildfarm.instance.Instance;
++import build.buildfarm.instance.stub.StubInstance;
++import build.buildfarm.v1test.Digest;
++import com.github.luben.zstd.Zstd;
++import com.google.bytestream.ByteStreamGrpc;
++import com.google.bytestream.ByteStreamProto.QueryWriteStatusRequest;
++import com.google.bytestream.ByteStreamProto.QueryWriteStatusResponse;
++import com.google.bytestream.ByteStreamProto.WriteRequest;
++import com.google.bytestream.ByteStreamProto.WriteResponse;
++import com.google.common.util.concurrent.SettableFuture;
++import com.google.protobuf.ByteString;
++import io.grpc.ManagedChannel;
++import io.grpc.Server;
++import io.grpc.Status;
++import io.grpc.inprocess.InProcessChannelBuilder;
++import io.grpc.inprocess.InProcessServerBuilder;
++import io.grpc.stub.StreamObserver;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
++import java.nio.file.Path;
++import java.util.Random;
++import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ExecutorService;
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Rule;
++import org.junit.Test;
++import org.junit.rules.TemporaryFolder;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/**
++ * Uploads through a server to a worker with a real cache, each over gRPC: an OK must mean that the
++ * blob is stored, whatever came before under the same upload id.
++ */
++@RunWith(JUnit4.class)
++public class RefusedUploadTest {
++  private static final DigestUtil DIGEST_UTIL = new DigestUtil(HashFunction.SHA256);
++  private static final int SIZE = 40000;
++
++  @Rule public final TemporaryFolder folder = new TemporaryFolder();
++
++  private final ByteString blob = randomBytes(1);
++  private final ByteString wrong = randomBytes(2);
++  private final Digest digest = DIGEST_UTIL.compute(blob);
++
++  private ExecutorService expireService;
++  private CASFileCache cache;
++  private Server worker;
++  private Server server;
++  private ManagedChannel workerChannel;
++  private ManagedChannel channel;
++
++  private static ByteString randomBytes(long seed) {
++    byte[] bytes = new byte[SIZE];
++    new Random(seed).nextBytes(bytes);
++    return ByteString.copyFrom(bytes);
++  }
++
++  private static Server serve(Instance instance) throws IOException {
++    return InProcessServerBuilder.forName(InProcessServerBuilder.generateName())
++        .addService(new ByteStreamService(instance))
++        .build()
++        .start();
++  }
++
++  private static ManagedChannel connect(Server to) {
++    String name = to.getListenSockets().get(0).toString();
++    return InProcessChannelBuilder.forName(name).build();
++  }
++
++  @Before
++  public void setUp() throws Exception {
++    expireService = newSingleThreadExecutor();
++    cache =
++        new DirectoryEntryCFC(
++            folder.getRoot().toPath().resolve("cache"),
++            /* maxSizeInBytes= */ 1 << 20,
++            /* maxEntrySizeInBytes= */ 1 << 20,
++            /* hexBucketLevels= */ 1,
++            expireService,
++            /* accessRecorder= */ directExecutor(),
++            new ConcurrentHashMap<>(),
++            new FixedBufferPool(4),
++            /* onPut= */ stored -> {},
++            /* onExpire= */ expired -> {},
++            /* delegate= */ null,
++            /* delegateSkipLoad= */ false,
++            (compressor, missing, offset) -> {
++              throw new NoSuchFileException(missing.getHash());
++            });
++    cache.initializeRootDirectory();
++    Instance workerInstance = mock(Instance.class);
++    when(workerInstance.getBlobWrite(
++            any(Compressor.Value.class),
++            any(Digest.class),
++            any(UUID.class),
++            any(RequestMetadata.class)))
++        .thenAnswer(
++            call ->
++                cache.getWrite(
++                    call.getArgument(0),
++                    call.getArgument(1),
++                    call.getArgument(2),
++                    call.getArgument(3)));
++    worker = serve(workerInstance);
++    workerChannel = connect(worker);
++    server = serve(new StubInstance("", workerChannel));
++    channel = connect(server);
++  }
++
++  @After
++  public void tearDown() throws Exception {
++    channel.shutdownNow();
++    server.shutdownNow().awaitTermination(5, SECONDS);
++    workerChannel.shutdownNow();
++    worker.shutdownNow().awaitTermination(5, SECONDS);
++    expireService.shutdownNow();
++  }
++
++  private String name(Compressor.Value compressor, UUID id) {
++    return ResourceParser.uploadResourceName(
++        UploadBlobRequest.newBuilder()
++            .setBlob(BlobInformation.newBuilder().setCompressor(compressor).setDigest(digest))
++            .setUuid(id.toString())
++            .build());
++  }
++
++  private String newName() {
++    return name(Compressor.Value.IDENTITY, UUID.randomUUID());
++  }
++
++  /** Uploads data, the last of it, from an offset. Returns how it was answered. */
++  private Status.Code upload(String name, long offset, ByteString data) throws Exception {
++    SettableFuture<Status.Code> answer = SettableFuture.create();
++    StreamObserver<WriteRequest> requests =
++        ByteStreamGrpc.newStub(channel)
++            .write(
++                new StreamObserver<>() {
++                  @Override
++                  public void onNext(WriteResponse response) {}
++
++                  @Override
++                  public void onError(Throwable t) {
++                    answer.set(Status.fromThrowable(t).getCode());
++                  }
++
++                  @Override
++                  public void onCompleted() {
++                    answer.set(Status.Code.OK);
++                  }
++                });
++    requests.onNext(
++        WriteRequest.newBuilder()
++            .setResourceName(name)
++            .setWriteOffset(offset)
++            .setData(data)
++            .setFinishWrite(true)
++            .build());
++    requests.onCompleted();
++    return answer.get(10, SECONDS);
++  }
++
++  private QueryWriteStatusResponse query(String name) {
++    return ByteStreamGrpc.newBlockingStub(channel)
++        .withDeadlineAfter(10, SECONDS)
++        .queryWriteStatus(QueryWriteStatusRequest.newBuilder().setResourceName(name).build());
++  }
++
++  private boolean isStored() throws Exception {
++    return cache.contains(digest, /* result= */ null);
++  }
++
++  private void assertStartsAgain(String name) {
++    QueryWriteStatusResponse status = query(name);
++    assertThat(status.getComplete()).isFalse();
++    assertThat(status.getCommittedSize()).isEqualTo(0);
++  }
++
++  @Test
++  public void refusedUploadResumedAtItsEndIsNotOk() throws Exception {
++    String name = newName();
++    assertThat(upload(name, 0, wrong)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++
++    Status.Code resumed = upload(name, SIZE, ByteString.EMPTY);
++
++    assertThat(isStored()).isFalse();
++    // one that Bazel tries again, after it has asked from where
++    assertThat(resumed).isEqualTo(Status.Code.ABORTED);
++  }
++
++  @Test
++  public void refusedUploadResumedMidwayIsNotOk() throws Exception {
++    for (int offset : new int[] {1, 16384, SIZE - 1}) {
++      String name = newName();
++      assertThat(upload(name, 0, wrong)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++
++      // the right bytes, but what they follow was wrong
++      assertWithMessage("from %s", offset)
++          .that(upload(name, offset, blob.substring(offset)))
++          .isEqualTo(Status.Code.ABORTED);
++      assertThat(isStored()).isFalse();
++    }
++  }
++
++  @Test
++  public void refusedUploadStartsAgain() throws Exception {
++    String name = newName();
++    assertThat(upload(name, 0, wrong)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++
++    assertStartsAgain(name);
++
++    assertThat(upload(name, 0, wrong)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++    assertThat(upload(name, 0, blob)).isEqualTo(Status.Code.OK);
++    assertThat(isStored()).isTrue();
++    assertThat(query(name).getComplete()).isTrue();
++  }
++
++  @Test
++  public void refusedCompressedUploadStartsAgain() throws Exception {
++    String name = name(Compressor.Value.ZSTD, UUID.randomUUID());
++    assertThat(upload(name, 0, zstd(wrong))).isEqualTo(Status.Code.INVALID_ARGUMENT);
++
++    assertThat(upload(name, SIZE, ByteString.EMPTY)).isNotEqualTo(Status.Code.OK);
++    assertThat(isStored()).isFalse();
++    assertStartsAgain(name);
++
++    assertThat(upload(name, 0, zstd(blob))).isEqualTo(Status.Code.OK);
++    assertThat(isStored()).isTrue();
++  }
++
++  private static ByteString zstd(ByteString content) {
++    return ByteString.copyFrom(Zstd.compress(content.toByteArray()));
++  }
++
++  @Test
++  public void refusedUploadLeavesOthersOfItsDigestAlone() throws Exception {
++    String refused = newName();
++    String good = newName();
++    StreamObserver<WriteRequest> cut = start(good, blob.substring(0, 16384));
++    assertThat(upload(refused, 0, wrong)).isEqualTo(Status.Code.INVALID_ARGUMENT);
++    cut.onError(Status.CANCELLED.asException());
++    assertThat(upload(refused, SIZE, ByteString.EMPTY)).isEqualTo(Status.Code.ABORTED);
++
++    assertThat(upload(good, 16384, blob.substring(16384))).isEqualTo(Status.Code.OK);
++
++    assertThat(isStored()).isTrue();
++    // now the blob is there, whoever uploaded it
++    assertThat(upload(refused, SIZE, ByteString.EMPTY)).isEqualTo(Status.Code.OK);
++  }
++
++  /** Uploads the first of a blob, and waits until the worker has it. */
++  private StreamObserver<WriteRequest> start(String name, ByteString data) throws Exception {
++    StreamObserver<WriteRequest> requests =
++        ByteStreamGrpc.newStub(channel)
++            .write(
++                new StreamObserver<>() {
++                  @Override
++                  public void onNext(WriteResponse response) {}
++
++                  @Override
++                  public void onError(Throwable t) {}
++
++                  @Override
++                  public void onCompleted() {}
++                });
++    requests.onNext(WriteRequest.newBuilder().setResourceName(name).setData(data).build());
++    for (int i = 0; query(name).getCommittedSize() != data.size(); i++) {
++      assertWithMessage("waiting for the worker").that(i).isLessThan(500);
++      Thread.sleep(10);
++    }
++    return requests;
++  }
++
++  // The worker can have all bytes of an upload whose digest it has not checked yet. The answer to a
++  // resume at the end is then that of the check.
++  @Test
++  public void uploadResumedAtItsEndIsChecked() throws Exception {
++    for (ByteString content : new ByteString[] {wrong, blob}) {
++      UUID id = UUID.randomUUID();
++      String key = CASFileCache.getKey(digest, false);
++      Path path = cache.getPath(digest, key).resolveSibling(key + "." + id);
++      Files.write(path, content.toByteArray());
++      String name = name(Compressor.Value.IDENTITY, id);
++      assertThat(query(name).getCommittedSize()).isEqualTo(SIZE);
++
++      Status.Code resumed = upload(name, SIZE, ByteString.EMPTY);
++
++      boolean right = content == blob;
++      assertThat(isStored()).isEqualTo(right);
++      assertThat(resumed).isEqualTo(right ? Status.Code.OK : Status.Code.INVALID_ARGUMENT);
++      assertThat(Files.exists(path)).isFalse();
++    }
++  }
++}
