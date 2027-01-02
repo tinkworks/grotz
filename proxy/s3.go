@@ -39,6 +39,8 @@ type s3Bucket struct {
 type s3Object struct {
 	Size     int64 // of the whole object, or of the rest in a Get from an offset
 	Modified time.Time
+	Packed   string // what PutPacked was told
+	ETag     string // another one: the object was replaced
 }
 
 // errNoObject: the server answered, and the object isn't there.
@@ -86,11 +88,18 @@ func (b *s3Bucket) open() error {
 
 // Put stores size bytes of body. sum is their SHA-256, which the server checks.
 func (b *s3Bucket) Put(ctx context.Context, key string, body io.Reader, size int64, sum [sha256.Size]byte) error {
-	return b.put(ctx, key, body, size, hex.EncodeToString(sum[:]), sum)
+	return b.put(ctx, key, body, size, hex.EncodeToString(sum[:]), sum, "")
 }
 
+// PutPacked is Put with a mark that Get and Head return. size and sum are those of body.
+func (b *s3Bucket) PutPacked(ctx context.Context, key string, body io.Reader, size int64, sum [sha256.Size]byte, mark string) error {
+	return b.put(ctx, key, body, size, hex.EncodeToString(sum[:]), sum, mark)
+}
+
+const packedHeader = "X-Amz-Meta-Grotz-Packed"
+
 // put is Put with the signed hash and the checksum apart, so that test/r2-live.sh can send a wrong one.
-func (b *s3Bucket) put(ctx context.Context, key string, body io.Reader, size int64, payload string, checksum [sha256.Size]byte) error {
+func (b *s3Bucket) put(ctx context.Context, key string, body io.Reader, size int64, payload string, checksum [sha256.Size]byte, mark string) error {
 	request, err := b.request(ctx, http.MethodPut, key)
 	if err != nil {
 		return err
@@ -99,6 +108,9 @@ func (b *s3Bucket) put(ctx context.Context, key string, body io.Reader, size int
 	request.Body = io.NopCloser(body)
 	request.ContentLength = size
 	request.Header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(checksum[:]))
+	if mark != "" {
+		request.Header.Set(packedHeader, mark)
+	}
 	response, err := b.do(request, payload)
 	if err != nil {
 		return err
@@ -198,7 +210,8 @@ func (b *s3Bucket) List(ctx context.Context, prefix, part string) (names []strin
 
 func describe(response *http.Response) s3Object {
 	modified, _ := http.ParseTime(response.Header.Get("Last-Modified"))
-	return s3Object{Size: response.ContentLength, Modified: modified}
+	return s3Object{Size: response.ContentLength, Modified: modified,
+		Packed: response.Header.Get(packedHeader), ETag: response.Header.Get("ETag")}
 }
 
 func (b *s3Bucket) request(ctx context.Context, method, key string) (*http.Request, error) {

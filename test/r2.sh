@@ -196,6 +196,13 @@ during() {
   echo "ok: $1, $((SECONDS - start)) s"
 }
 
+# text: one more file, and its action, of text that shrinks. The others don't.
+text() {
+  head -c 6000000 /dev/urandom | od -An -v -tx1 > r2/text
+  # shellcheck disable=SC2016 # for make
+  echo 'genrule(name = "usetext", srcs = ["text"], outs = ["outtext"], cmd = "cat $< $< > $@", tags = ["manual"])' >> r2/BUILD.bazel
+}
+
 # The tier does what it is for.
 works() {
   start --env R2_BUCKET # one setting isn't all
@@ -227,9 +234,10 @@ works() {
   echo "ok: the key and the socket are kept apart"
 
   files 1 2 9
+  text
   remote clean
   remote test //... || fail "the first build"
-  remote build //r2:use1 //r2:use2 //r2:use9 || fail "the first build of files"
+  remote build //r2:use1 //r2:use2 //r2:use9 //r2:usetext || fail "the first build of files"
   copied "the first build"
   [[ $(metric 'grotz_store_uploads_total{result="ok"}') -gt 20 ]] || fail "hardly anything was copied"
   [[ $(metric 'grotz_store_uploads_total{result="corrupt"}') == 0 ]] || fail "files that change while they are copied"
@@ -240,13 +248,19 @@ works() {
     in_bucket "test -s /bucket/blobs/cas/$(sha "r2/in$n")-$((n * 1000000))" || fail "in$n isn't in the bucket"
   done
   echo "ok: a build fills the bucket"
+  text=$(sha r2/text)
+  length=$(($(wc -c < r2/text)))
+  packed=$(in_bucket "stat -c %s /bucket/blobs/cas/$text-$length")
+  [[ $packed -lt $((length * 2 / 3)) ]] || fail "$length bytes of text take $packed in the bucket"
+  [[ $(in_bucket "gzip -dc < /bucket/blobs/cas/$text-$length | sha256sum | cut -c1-64") == "$text" ]] || fail "the text isn't in its object"
+  echo "ok: $length bytes of text take $packed in the bucket"
 
   docker kill "$name" > /dev/null
   start "${with_bucket[@]}"
   remote clean
   remote test //... || fail "a build after the loss of the volume"
   [[ $(ran) == 0 ]] || fail "after the loss of the volume $(ran) actions ran again"
-  remote build //r2:use1 //r2:use2 //r2:use9 || fail "a build of files after the loss of the volume"
+  remote build //r2:use1 //r2:use2 //r2:use9 //r2:usetext || fail "a build of files after the loss of the volume"
   [[ $(ran) == 0 ]] || fail "after the loss of the volume $(ran) actions with files ran again"
   [[ $(restored) -gt 10 ]] || fail "only $(restored) results came from the bucket"
   echo "ok: after the loss of the volume the same build is all hits, $(restored) results from the bucket"
@@ -267,6 +281,9 @@ works() {
   start "${with_bucket[@]}"
   remote clean
   remote test --noremote_accept_cached //... || fail "a build after the loss of the volume, without results"
+  before=$(metric grotz_store_read_bytes_total)
+  remote build --noremote_accept_cached //r2:usetext || fail "a build of a packed file after the loss of the volume"
+  [[ $(($(metric grotz_store_read_bytes_total) - before)) -ge $length ]] || fail "the packed file didn't come from the bucket"
   remote build --noremote_accept_cached //r2:use1 //r2:use2 //r2:use9 || fail "a build of files after the loss of the volume"
   [[ $(metric 'grotz_store_reads_total{result="hit"}') -gt 10 ]] || fail "hardly anything came from the bucket"
   [[ $(metric 'grotz_store_reads_total{result="corrupt"}') -ge 1 ]] || fail "the changed blob wasn't noticed"

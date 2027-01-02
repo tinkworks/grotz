@@ -383,7 +383,7 @@ that is still in the cache again after half the time. With a wrong number, or no
 file that the rule deletes before it is read; Bazel then has to upload it again.
 
 - `proxy store` runs outside the network namespace, as its own user, and is the only process with the
-  bucket's key. It copies new files, 16 at once and at most 64 MB a second together.
+  bucket's key. It copies new files, 16 at once and at most 64 MB a second together, and packs the large ones.
 - `proxy delegate` runs inside it, without the key, and is Buildfarm's read-only storage behind the cache. Only
   its user can reach the store's socket for files, and only `proxy serve` the one for results. It is started again when it ends. If the store ends, its blobs are
   missing until the next start.
@@ -432,6 +432,21 @@ reads in a row do. One damaged file, however many read it, one that a lifecycle 
 promised stops nothing. R2 is asked again when one small object can be read as it was stored. If it breaks 2 more
 promises, the pauses get longer as above.
 
+**Files of 1 MB and more are packed** with gzip, level 1, if that takes off a tenth. Half a megabyte of each is tried
+first. Rust's libraries and test binaries shrink to about 30%. Two files are packed at once, at the lowest priority,
+each on one thread and in memory: a PUT needs the packed length and hash first. That is up to 256 MB for each, and what
+would be larger is sent as it is. Reading and packing count in the 64 MB a second too. Small files don't wait for large
+ones, and new large files go before old ones. What is being packed when a stop's 12 s are over is left for the next
+start.
+
+A packed object has the same name, and the metadata `grotz-packed` with both sizes, so one HEAD is still enough. The
+hash is that of the unpacked file, and unpacking stops one byte after the length that the file must have. Every read
+starts at the file's beginning, as before, for the hash. If the connection breaks, it goes on inside the packed
+object, and nothing comes twice. The speeds and limits above count the bytes that R2 sends, not those that come out.
+Unpacking takes one thread for each read, at 240 MB a second on an Apple M3, so only an R2 that sends one file faster
+than that would be quicker without. An earlier grotz takes a packed object for one of the wrong size, and copies the
+file again.
+
 **What was copied is remembered** in `/data/store/uploaded`, 14 bytes for each file. So a start compares the names
 in the cache with that list, and copies what was dropped (the queue holds 65,536 files) or cut off by a stop.
 It reads no file and asks R2 nothing but whether one small object is still there, which tells it if the
@@ -447,7 +462,7 @@ every half of that time, and each copy costs a PUT and its bytes: with 30 days, 
 $9 a month. `grotz_store_upload_size_bytes` counts them by size.
 
 The counters are at `/metrics/store`, with the key as for the others below: reads (`hit`, `miss`, `error`,
-`corrupt`), uploads, drops, the queue, bytes, how long calls take, and `grotz_store_breaker_open`, 1 while R2
+`corrupt`), uploads, drops, the queue, bytes (`grotz_store_upload_sent_bytes_total` counts them packed), how long calls take, and `grotz_store_breaker_open`, 1 while R2
 isn't asked. `grotz_store_results_asked_total` has the lookups of results, and `grotz_results_restored_total` in
 `/metrics/proxy` those that became a hit.
 

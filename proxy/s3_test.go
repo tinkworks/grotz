@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -27,13 +28,14 @@ type bucketServer struct {
 	*httptest.Server
 	mu      sync.Mutex
 	objects map[string][]byte
-	calls   map[string]int // by method
+	marks   map[string]string // of packed objects
+	calls   map[string]int    // by method
 	before  func(w http.ResponseWriter, r *http.Request) bool
 }
 
 func newBucketServer(t *testing.T) (*bucketServer, *s3Bucket) {
 	t.Helper()
-	b := &bucketServer{objects: map[string][]byte{}, calls: map[string]int{}}
+	b := &bucketServer{objects: map[string][]byte{}, marks: map[string]string{}, calls: map[string]int{}}
 	b.Server = httptest.NewTestServer(t, b)
 	bucket := &s3Bucket{Endpoint: "http://bucket", Bucket: "blobs", KeyID: "id", SecretKey: "secret", Region: "auto"}
 	if err := bucket.open(); err != nil {
@@ -87,7 +89,7 @@ func (b *bucketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, "<Error><Code>BadDigest</Code></Error>")
 			return
 		}
-		b.set(key, body)
+		b.setMarked(key, body, r.Header.Get(packedHeader))
 	case http.MethodDelete:
 		b.set(key, nil)
 		w.WriteHeader(http.StatusNoContent)
@@ -96,6 +98,11 @@ func (b *bucketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if data == nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
+		}
+		etag := sha256.Sum256(data)
+		w.Header().Set("ETag", `"`+hex.EncodeToString(etag[:8])+`"`)
+		if mark := b.mark(key); mark != "" {
+			w.Header().Set(packedHeader, mark)
 		}
 		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
 		if from, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes="); ok {
@@ -141,12 +148,22 @@ func (b *bucketServer) get(key string) []byte {
 	return b.objects[key]
 }
 
-func (b *bucketServer) set(key string, data []byte) {
+func (b *bucketServer) mark(key string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.marks[key]
+}
+
+func (b *bucketServer) set(key string, data []byte) { b.setMarked(key, data, "") }
+
+func (b *bucketServer) setMarked(key string, data []byte, mark string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if data == nil {
 		delete(b.objects, key)
+		delete(b.marks, key)
 	} else {
+		b.marks[key] = mark
 		b.objects[key] = data
 	}
 }
@@ -293,7 +310,7 @@ func TestLiveBucket(t *testing.T) {
 	})
 	store := func(key string, data []byte, payload string, checksum [32]byte) error {
 		stored = append(stored, key) // before the PUT: one that fails may have stored it
-		return b.put(ctx, key, bytes.NewReader(data), int64(len(data)), payload, checksum)
+		return b.put(ctx, key, bytes.NewReader(data), int64(len(data)), payload, checksum, "")
 	}
 
 	if _, err := b.Head(ctx, prefix+"nothing"); !errors.Is(err, errNoObject) {
@@ -352,6 +369,32 @@ func TestLiveBucket(t *testing.T) {
 		t.Errorf("a right x-amz-checksum-sha256 is refused: %v", err)
 	} else {
 		t.Log("a right x-amz-checksum-sha256 is accepted")
+	}
+	// A packed object must come back with its mark, and as it was sent, whatever it looks like.
+	var zipped bytes.Buffer
+	w := gzip.NewWriter(&zipped)
+	_, _ = w.Write(bytes.Repeat([]byte("a line of text\n"), 100_000))
+	_ = w.Close()
+	key, mark := prefix+"packed", packMark(int64(zipped.Len()), 1_500_000)
+	stored = append(stored, key)
+	if err := b.PutPacked(ctx, key, bytes.NewReader(zipped.Bytes()), int64(zipped.Len()), sha256.Sum256(zipped.Bytes()), mark); err != nil {
+		t.Errorf("a packed object: %v", err)
+	}
+	head, err := b.Head(ctx, key)
+	if err != nil || head.Packed != mark || head.Size != int64(zipped.Len()) {
+		t.Errorf("Head of a packed object: %+v, %v", head, err)
+	}
+	for _, offset := range []int{0, 100} {
+		body, object, err := b.Get(ctx, key, int64(offset))
+		if err != nil {
+			t.Errorf("Get of a packed object from %d: %v", offset, err)
+			continue
+		}
+		got, err := io.ReadAll(body)
+		body.Close()
+		if err != nil || object.Packed != mark || object.ETag != head.ETag || !bytes.Equal(got, zipped.Bytes()[offset:]) {
+			t.Errorf("Get of a packed object from %d: %+v, %d bytes, %v", offset, object, len(got), err)
+		}
 	}
 	for _, c := range []struct {
 		name, payload string

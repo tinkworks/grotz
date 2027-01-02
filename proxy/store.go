@@ -274,6 +274,8 @@ type store struct {
 
 	queue   chan file // new files
 	repair  chan file // what a scan found
+	big     chan file // large ones, of both, for packFiles
+	bigOld  chan file
 	scan    chan struct{}
 	pace    pacer
 	mu      sync.Mutex
@@ -312,6 +314,8 @@ func newStore(bucket *s3Bucket, dir, journalPath string) *store {
 		large:   make(chan struct{}, 32),  // at most 128 MiB
 		queue:   make(chan file, queueSize),
 		repair:  make(chan file),
+		big:     make(chan file, queueSize),
+		bigOld:  make(chan file, queueSize),
 		scan:    make(chan struct{}, 1),
 		pace:    pacer{rate: uploadRate},
 		copying: map[[sha256.Size]byte]bool{},
@@ -331,6 +335,9 @@ func (s *store) start() {
 	for range uploaders {
 		go s.copyFiles()
 	}
+	for range packers {
+		go s.packFiles()
+	}
 	if s.results != nil {
 		s.results.start()
 	}
@@ -343,18 +350,21 @@ func (s *store) stop(limit time.Duration) {
 	quiet := 0
 	for time.Now().Before(deadline) && !s.breaker.isOpen() && quiet < 4 {
 		// Twice in a row, because the kernel may still be telling about the last files.
-		if len(s.queue) == 0 && s.active.Load() == 0 && s.results.idle() {
+		if s.waiting() == 0 && s.active.Load() == 0 && s.results.idle() {
 			quiet++
 		} else {
 			quiet = 0
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	left := len(s.queue) + int(s.active.Load())
+	left := s.waiting() + int(s.active.Load())
 	s.cancel()
 	s.journal.close()
 	log.Printf("store: stopped, %d files copied, %d left for the next start", s.count.uploaded.Load(), left)
 }
+
+// waiting is how many files nobody copies yet.
+func (s *store) waiting() int { return len(s.queue) + len(s.big) + len(s.bigOld) }
 
 // --- Questions and reads
 
@@ -412,12 +422,12 @@ func (s *store) missing(ctx context.Context, digests []digest) []bool {
 					return
 				}
 				d := digests[rest[n]]
-				found, known := s.head(ctx, d)
+				object, found, known := s.head(ctx, d)
 				<-s.heads
 				if known {
 					asked.Add(1)
 				}
-				if found && !s.meter.promise(d.size) {
+				if found && !s.meter.promise(object.Size) { // the bytes that must arrive
 					s.present.drop(d) // or the next question would call it present
 					found = false
 				}
@@ -436,7 +446,7 @@ func (s *store) missing(ctx context.Context, digests []digest) []bool {
 }
 
 // head asks for one blob. known is false if there was no answer.
-func (s *store) head(ctx context.Context, d digest) (found, known bool) {
+func (s *store) head(ctx context.Context, d digest) (object s3Object, found, known bool) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.headLimit)
 	defer cancel()
@@ -450,26 +460,29 @@ func (s *store) head(ctx context.Context, d digest) (found, known bool) {
 		s.breaker.ok(callHead)
 		s.count.headTime.observe(took)
 		s.forgetCopy(d)
-		return false, true
+		return object, false, true
 	case ctx.Err() != nil && took < s.headLimit*9/10:
-		return false, false // the whole question ran out of time, or the caller left: says nothing of R2
+		return object, false, false // the whole question ran out of time, or the caller left: says nothing of R2
 	default:
 		s.breaker.fail(callHead, err)
-		return false, false
+		return object, false, false
 	}
 	s.breaker.ok(callHead)
 	s.count.headTime.observe(took)
-	if object.Size >= 0 && object.Size != d.size {
+	if !object.holds(d) {
 		s.journal.forget(d.hash) // so that its file replaces it
-		return false, true
+		return object, false, true
 	}
 	// Not for long enough to be read.
 	if s.expireDays > 0 && !object.Modified.IsZero() && time.Since(object.Modified) > time.Duration(s.expireDays-1)*24*time.Hour {
-		return false, true
+		return object, false, true
+	}
+	if object.Size < 0 {
+		object.Size = d.size
 	}
 	s.present.add(d)
 	s.journal.add(d.hash, object.Modified)
-	return true, true
+	return object, true, true
 }
 
 // forgetCopy is for a blob that the bucket doesn't have: if it was copied once, its file is copied again.
@@ -490,6 +503,7 @@ func (s *store) forgetCopy(d digest) {
 var errCorrupt = errors.New("the bytes don't have the hash they are stored under")
 var errSlow = errors.New("the bucket sends too slowly")
 var errLeft = errors.New("the caller left")
+var errReplaced = errors.New("another copy replaced the object while it was read")
 
 // open returns a blob from an offset on. The reader never gives out the last byte of a blob whose hash is
 // wrong; of one that is held whole, not even the first. An error is a miss.
@@ -659,6 +673,10 @@ type verified struct {
 	err  error
 }
 
+func newVerified(src io.Reader, d digest) *verified {
+	return &verified{src: src, hash: sha256.New(), want: d.hash, left: d.size}
+}
+
 func (v *verified) Read(p []byte) (int, error) {
 	if v.err != nil {
 		return 0, v.err
@@ -691,6 +709,11 @@ type resumed struct {
 	d    digest
 	at   int64
 	used int // tries
+	// Of the object, which at counts in too. From the first answer on; the ones after it must be of the same object.
+	total  int64
+	packed bool
+	etag   string
+	failed error // what Read ended with
 	// A HEAD or a PUT had just said that it is there.
 	promised bool
 	body     io.ReadCloser
@@ -708,7 +731,23 @@ func (s *store) source(ctx context.Context, d digest) *resumed {
 }
 
 func (r *resumed) verified() *verified {
-	return &verified{src: r, hash: sha256.New(), want: r.d.hash, left: r.d.size}
+	return newVerified(&unpacked{from: r, left: r.d.size}, r.d)
+}
+
+// accept looks at the first answer, or at one to a Range.
+func (r *resumed) accept(object s3Object) error {
+	switch {
+	case r.total > 0 && ((object.Packed != "") != r.packed || object.ETag != r.etag && object.ETag != "" && r.etag != ""):
+		return errReplaced
+	case r.total > 0 && object.Size >= 0 && object.Size != r.total-r.at, r.total == 0 && !object.holds(r.d):
+		return errCorrupt
+	case r.total == 0:
+		r.total, r.packed, r.etag = r.d.size, object.Packed != "", object.ETag
+		if r.packed {
+			r.total = object.Size
+		}
+	}
+	return nil
 }
 
 // limit is for one wait for the bucket, and took notes what came of it.
@@ -738,9 +777,10 @@ func (r *resumed) connect() error {
 		waiting.end(0)
 		idle.Stop()
 		r.took(began, 0)
-		if err == nil && object.Size >= 0 && object.Size != r.d.size-r.at {
-			body.Close()
-			err = errCorrupt
+		if err == nil {
+			if err = r.accept(object); err != nil {
+				body.Close()
+			}
 		}
 		if err == nil {
 			r.s.count.getTime.observe(time.Since(began))
@@ -748,7 +788,7 @@ func (r *resumed) connect() error {
 			return nil
 		}
 		cancel()
-		if errors.Is(err, errCorrupt) || errors.Is(err, errNoObject) {
+		if errors.Is(err, errCorrupt) || errors.Is(err, errNoObject) || errors.Is(err, errReplaced) {
 			r.s.breaker.answered(callGet)
 			return err
 		}
@@ -774,6 +814,7 @@ func (r *resumed) Read(p []byte) (int, error) {
 	for {
 		if r.body == nil {
 			if err := r.connect(); err != nil {
+				r.failed = err
 				return 0, err
 			}
 		}
@@ -791,7 +832,7 @@ func (r *resumed) Read(p []byte) (int, error) {
 			if n > 0 || err == nil {
 				return n, nil // an error comes again with the next read
 			}
-			if r.at == r.d.size {
+			if r.at == r.total {
 				return 0, io.EOF
 			}
 			if r.tooSlow() {
@@ -800,6 +841,7 @@ func (r *resumed) Read(p []byte) (int, error) {
 		}
 		r.Close()
 		if !r.again(err) {
+			r.failed = err
 			return 0, err
 		}
 	}
@@ -958,25 +1000,27 @@ func (s *store) copyFiles() {
 			return
 		}
 		var f file
+		big := s.big
 		select {
 		case f = <-s.queue:
 		default:
 			select {
 			case f = <-s.queue:
 			case f = <-s.repair:
+				big = s.bigOld
 			case <-s.ctx.Done():
 				return
 			}
 		}
 		s.active.Add(1)
-		s.copyOnce(f)
+		s.copyOnce(f, big)
 		s.active.Add(-1)
 	}
 }
 
 // copyOnce copies a file unless its blob is there or on its way: a blob can have two files, HASH and
-// HASH_exec.
-func (s *store) copyOnce(f file) {
+// HASH_exec. A large one only goes into big, or is packed and copied if that is nil.
+func (s *store) copyOnce(f file, big chan<- file) {
 	s.mu.Lock()
 	if s.copying[f.hash] || s.journal.has(f.hash, s.expireDays) {
 		s.mu.Unlock()
@@ -989,10 +1033,10 @@ func (s *store) copyOnce(f file) {
 		delete(s.copying, f.hash)
 		s.mu.Unlock()
 	}()
-	err := s.copyFile(f)
+	err := s.copyFile(f, big == nil)
 	if errors.Is(err, fs.ErrNotExist) {
 		f.exec = !f.exec // the other one may still be there
-		err = s.copyFile(f)
+		err = s.copyFile(f, big == nil)
 	}
 	switch {
 	case err == nil:
@@ -1003,6 +1047,13 @@ func (s *store) copyOnce(f file) {
 		log.Printf("store: the cache's file %s doesn't have its hash and is not copied", f.name())
 	case errors.Is(err, errSkip):
 		s.count.skipped.Add(1)
+	case errors.Is(err, errLarge):
+		select {
+		case big <- f:
+		default:
+			s.count.dropped.Add(1)
+			s.wantScan()
+		}
 	default:
 		s.count.uploadErrors.Add(1)
 		s.wantScan()
@@ -1011,7 +1062,7 @@ func (s *store) copyOnce(f file) {
 
 var errSkip = errors.New("not a file to copy")
 
-func (s *store) copyFile(f file) error {
+func (s *store) copyFile(f file, large bool) error {
 	// Once open, it can be read to its end even if the worker evicts it meanwhile.
 	in, err := os.OpenFile(filepath.Join(s.dir, f.name()), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -1026,15 +1077,28 @@ func (s *store) copyFile(f file) error {
 		return errSkip
 	}
 	d := digest{f.hash, info.Size()}
+	content := func() io.Reader { return newVerified(io.NewSectionReader(in, 0, d.size), d) }
+	size, sum, mark := d.size, d.hash, ""
+	if d.size >= packFrom {
+		if !large {
+			return errLarge
+		}
+		packed, err := s.pack(in, d)
+		if err != nil {
+			return err
+		}
+		if packed != nil {
+			content, size, sum, mark = packed.reader, packed.size, packed.sum, packMark(packed.size, d.size)
+		}
+	}
 	for try := 1; ; try++ {
 		began := time.Now()
 		ctx, cancel := context.WithCancel(s.ctx)
 		idle := time.AfterFunc(4*s.idleLimit, cancel) // a PUT also waits for the bucket to store it
 		// The last bytes go out only if the hash is right, so a wrong file never becomes an object.
 		// A reader of its own for each try: net/http can still be reading the last one.
-		body := &pacedReader{s: s, ctx: ctx, idle: idle, r: &verified{
-			src: io.NewSectionReader(in, 0, d.size), hash: sha256.New(), want: d.hash, left: d.size}}
-		err = s.bucket.Put(ctx, d.key(), body, d.size, d.hash)
+		body := &pacedReader{s: s, ctx: ctx, idle: idle, r: content()}
+		err = s.bucket.PutPacked(ctx, d.key(), body, size, sum, mark)
 		idle.Stop()
 		cancel()
 		switch {
@@ -1045,6 +1109,7 @@ func (s *store) copyFile(f file) error {
 			s.journal.add(d.hash, time.Time{})
 			s.count.uploaded.Add(1)
 			s.count.uploadBytes.Add(d.size)
+			s.count.sentBytes.Add(size)
 			s.count.sizes.observe(float64(d.size))
 			s.count.putTime.observe(time.Since(began))
 			return nil
@@ -2000,6 +2065,7 @@ type storeCounters struct {
 	present, missing, unasked                    atomic.Int64
 	hits, misses, readErrors, corrupt, readBytes atomic.Int64
 	uploaded, uploadErrors, uploadBytes          atomic.Int64
+	sentBytes                                    atomic.Int64 // of uploadBytes, after packing
 	dropped, gone, skipped, corruptFiles, scans  atomic.Int64
 	headTime, getTime, putTime                   timeHistogram
 	sizes                                        sizeHistogram
@@ -2066,8 +2132,9 @@ func (s *store) writeMetrics(w io.Writer) {
 		{"grotz_store_uploads_total", `{result="corrupt"}`, "counter", c.corruptFiles.Load()},
 		{"grotz_store_uploads_total", `{result="skipped"}`, "counter", c.skipped.Load()},
 		{"grotz_store_upload_bytes_total", "", "counter", c.uploadBytes.Load()},
+		{"grotz_store_upload_sent_bytes_total", "", "counter", c.sentBytes.Load()},
 		{"grotz_store_upload_drops_total", "", "counter", c.dropped.Load()},
-		{"grotz_store_upload_queue", "", "gauge", int64(len(s.queue)) + s.active.Load()},
+		{"grotz_store_upload_queue", "", "gauge", int64(s.waiting()) + s.active.Load()},
 		{"grotz_store_scans_total", "", "counter", c.scans.Load()},
 		{"grotz_store_breaker_open", "", "gauge", open},
 		{"grotz_store_lost_milliseconds_total", "", "counter", s.meter.total.Load()},

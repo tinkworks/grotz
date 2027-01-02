@@ -652,7 +652,7 @@ func (s *store) waits(ctx context.Context, d digest, offer bool) bool {
 	if s.breaker.isOpen() {
 		return true
 	}
-	found, known := s.head(ctx, d)
+	_, found, known := s.head(ctx, d)
 	return !found && !known
 }
 

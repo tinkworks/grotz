@@ -52,6 +52,9 @@ func startWithoutWatch(s *store) {
 	for range uploaders {
 		go s.copyFiles()
 	}
+	for range packers {
+		go s.packFiles()
+	}
 }
 
 // patient is for a test that has to use the machine's clock, because it needs the watcher: no limit of the
@@ -153,7 +156,7 @@ func TestStoreCorrupt(t *testing.T) {
 					t.Errorf("%d bytes, %s: would not be copied again", size, change)
 				}
 				putFile(t, s, data, hex.EncodeToString(d.hash[:]))
-				s.copyOnce(file{hash: d.hash})
+				s.copyOnce(file{hash: d.hash}, nil)
 				if got, err := readAll(s, d, 0); err != nil || !bytes.Equal(got, data) || s.missing(context.Background(), []digest{d})[0] {
 					t.Errorf("%d bytes, %s: copied again, and then %v", size, change, err)
 				}
@@ -352,6 +355,9 @@ func trickle(server *bucketServer, rate int) {
 		data := server.get(strings.TrimPrefix(r.URL.Path, "/blobs/"))
 		if r.Method != http.MethodGet || data == nil {
 			return true
+		}
+		if mark := server.mark(strings.TrimPrefix(r.URL.Path, "/blobs/")); mark != "" {
+			w.Header().Set(packedHeader, mark)
 		}
 		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 		began := time.Now()
@@ -775,7 +781,7 @@ func TestStoreGoodBucket(t *testing.T) {
 					case <-done:
 						return
 					default:
-						_ = s.copyFile(file{hash: d.hash})
+						_ = s.copyFile(file{hash: d.hash}, true)
 					}
 				}
 			})
@@ -1014,7 +1020,7 @@ func TestStoreWrongSize(t *testing.T) {
 		s := newTestStore(t, bucket)
 		data, d := blob(1000)
 		putFile(t, s, data, hex.EncodeToString(d.hash[:])+"_exec")
-		s.copyOnce(file{hash: d.hash})
+		s.copyOnce(file{hash: d.hash}, nil)
 		s.present.drop(d)
 		wrong := digest{d.hash, 999}
 		if !s.missing(context.Background(), []digest{wrong})[0] {
@@ -1030,7 +1036,7 @@ func TestStoreWrongSize(t *testing.T) {
 		if !s.missing(context.Background(), []digest{d})[0] || s.journal.has(d.hash, 0) {
 			t.Error("an object of the wrong size stays")
 		}
-		s.copyOnce(file{hash: d.hash})
+		s.copyOnce(file{hash: d.hash}, nil)
 		if !bytes.Equal(server.get(d.key()), data) || s.missing(context.Background(), []digest{d})[0] {
 			t.Error("it wasn't replaced")
 		}
@@ -1221,7 +1227,7 @@ func TestStoreEvicted(t *testing.T) {
 		server, bucket := newBucketServer(t)
 		s := newTestStore(t, bucket)
 		_, gone := blob(10)
-		s.copyOnce(file{hash: gone.hash})
+		s.copyOnce(file{hash: gone.hash}, nil)
 		if s.count.gone.Load() != 1 || s.count.uploadErrors.Load() != 0 {
 			t.Errorf("gone = %d, errors = %d", s.count.gone.Load(), s.count.uploadErrors.Load())
 		}
@@ -1232,7 +1238,7 @@ func TestStoreEvicted(t *testing.T) {
 			_ = os.Remove(path)
 			return true
 		})
-		s.copyOnce(file{hash: d.hash})
+		s.copyOnce(file{hash: d.hash}, nil)
 		if !bytes.Equal(server.get(d.key()), data) {
 			t.Error("not copied whole")
 		}
@@ -1404,7 +1410,7 @@ func TestStoreMetrics(t *testing.T) {
 		}
 		up, u := blob(3000)
 		putFile(t, s, up, hex.EncodeToString(u.hash[:]))
-		s.copyOnce(file{hash: u.hash})
+		s.copyOnce(file{hash: u.hash}, nil)
 		var out strings.Builder
 		s.writeMetrics(&out)
 		for _, line := range []string{

@@ -88,7 +88,7 @@ func TestResultWaitsForItsFiles(t *testing.T) {
 			if !r.idle() {
 				t.Error("a stop would wait for a result that waits for its files")
 			}
-			s.copyOnce(file{hash: d.hash})
+			s.copyOnce(file{hash: d.hash}, nil)
 		}
 		time.Sleep(time.Second)
 		if got := r.look(context.Background(), key); !bytes.Equal(got, result) {
