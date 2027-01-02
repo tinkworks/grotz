@@ -2,9 +2,10 @@
 # Uploads that go wrong, each of which must get an answer (#87). Buildfarm 2.18.1 never answers an upload
 # that ends before the size its digest names. Bazel sends that when a file gets shorter after Bazel has
 # computed its digest: it then waits for --remote_timeout, reads the file again and sends the same, up to
-# 6 times. Nor does it answer one whose write was cancelled inside Buildfarm. Then uploads that must still
-# work: of one digest at once, some of them cut off, and big ones cut off midway and resumed. Needs curl,
-# GROTZ_KEY and a container that runs the image.
+# 6 times. And once it has refused an upload for its digest, it answers OK to the next try under the same
+# name that starts at the end, though nothing is stored (#110). Then uploads that must still work: of one
+# digest at once, some of them cut off, and big ones cut off midway and resumed. Needs curl, GROTZ_KEY and a
+# container that runs the image.
 #
 #   GROTZ_KEY=... test/stuck.sh grpc://localhost:8080
 set -euo pipefail
@@ -45,13 +46,18 @@ framed() {
 }
 # requests NAME FILE OFFSET: the WriteRequests that upload FILE from OFFSET, a multiple of $unit, in pieces
 # of $pieces units. As Bazel does, only the first has resource_name (field 1), and the last has
-# finish_write (3), whatever size NAME says. The others are write_offset (2) and data (10).
+# finish_write (3), whatever size NAME says. The others are write_offset (2) and data (10). From the end of
+# FILE, it is one request without data.
 pieces=1
 requests() {
   local name=$1 file=$2 offset=$3 end part message
   end=$(size "$file")
   part=$(mktemp "$tmp/part.XXXXXX")
   message=$(mktemp "$tmp/message.XXXXXX")
+  if ((offset == end)); then
+    { byte 10 && varint ${#name} && printf '%s' "$name" && byte 16 && varint "$offset" && byte 24 && byte 1; } > "$message"
+    framed "$message"
+  fi
   while ((offset < end)); do
     dd if="$file" of="$part" bs=$unit skip=$((offset / unit)) count=$pieces 2> /dev/null
     {
@@ -112,6 +118,7 @@ committed() {
 }
 
 invalid=3 # INVALID_ARGUMENT, which Bazel doesn't try again
+aborted=10 # ABORTED, which it does, after QueryWriteStatus has said from where
 
 # A file that got shorter: with less than one piece, and with more, as in the records of #87. There the
 # first piece was kept, and each retry sent the rest and waited again.
@@ -140,15 +147,21 @@ for length in 19758 20000; do
 done
 echo "ok: an upload that ends short is refused at once"
 
-# A file that changed and kept its size is refused for its digest. That leaves a write that has all its
-# bytes and never completes; the server cancels one that is resumed before its end.
+# A file that changed and kept its size is refused for its digest. Nothing of it is kept: whatever comes next
+# under its name can't be OK before the blob is stored, and starts again from 0.
 head -c 20000 /dev/urandom > "$tmp/whole" # the one before is stored now
 { head -c 19999 "$tmp/whole" && printf '\n'; } > "$tmp/changed"
 if cmp -s "$tmp/whole" "$tmp/changed"; then printf 'x' | dd of="$tmp/changed" bs=1 seek=19999 conv=notrunc 2> /dev/null; fi
-name=$(name "$tmp/whole")
-upload "other bytes than the digest's" $invalid "$name" "$tmp/changed" 0
-upload "a resumed write that is cancelled inside" 1 "$name" "$tmp/changed" $unit
-echo "ok: an upload whose write is cancelled inside Buildfarm is answered"
+for offset in 20000 $unit; do
+  name=$(name "$tmp/whole")
+  upload "other bytes than the digest's" $invalid "$name" "$tmp/changed" 0
+  upload "a refused upload, resumed at $offset" $aborted "$name" "$tmp/whole" "$offset"
+  kept=$(committed "$name")
+  [[ $kept == 0 ]] || fail "a refused upload, resumed at $offset: $kept is kept of it, not 0"
+done
+upload "the right bytes under the name of a refused upload" 0 "$name" "$tmp/whole" 0
+[[ $(committed "$name") == complete ]] || fail "the right bytes were answered but aren't there"
+echo "ok: a refused upload is never OK until its blob is stored"
 
 # One digest at once, under names of their own. Every other one is cut off after a moment.
 pieces=64
