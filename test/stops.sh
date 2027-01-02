@@ -133,6 +133,15 @@ ready "$again"
 noted "cache=emptied before=Buildfarm's " # the worker wrote no list of its files
 [[ $(docker exec "$name" tail -n 1 /data/starts.log) == *" ended with 137"* ]] || fail "a Buildfarm that is killed: no status"
 echo "ok: a Buildfarm that is killed"
+
+# As on a volume so full that it takes a new file but no words.
+docker kill "$name" > /dev/null
+docker run --rm --volume "$name:/data" --entrypoint truncate "$image" --size=0 /data/last-end
+again=$(($(count '^start: ready') + 1))
+docker start "$name" > /dev/null
+ready "$again"
+noted "cache=emptied before=an end that couldn't write down why"
+echo "ok: an end that couldn't write down why"
 remove
 
 run --volume "$name:/data" --env IDLE_MINUTES=1

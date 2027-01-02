@@ -48,32 +48,43 @@ redis() { timeout 60 valkey-cli -h 127.0.0.1 "$@"; }
 #   results would pass for new ones.
 # - If a start failed, the cache may be why, and the next start would fail too.
 # So the marker goes before anything uses the cache, and only an orderly stop puts it back.
-trap 'note_end "stopped while it started"; exit 0' TERM INT
-image=$(cat /etc/image-id)
+#
 # One line for each start: when, what became of the cache, and how the machine ended before it (#146). An end that
 # left no word is a crash, of the machine or of this script. Neither file may ever keep the machine from starting.
 starts=/data/starts.log
 last_end=/data/last-end
+noted=
 note_end() { { echo "$1" > "$last_end"; } 2> /dev/null || true; }
 note_start() {
   { echo "$(date -u +%FT%TZ) cache=$1 before=$2" >> "$starts"; } 2> /dev/null || true
+  noted=yes
+  rm -f "$last_end" || true
   if [[ $(wc -l < "$starts" 2> /dev/null || echo 0) -gt 2000 ]]; then
     { tail -n 1000 "$starts" > "$starts.new" && mv "$starts.new" "$starts"; } 2> /dev/null || true
   fi
-  rm -f "$last_end" || true
+  sync -f /data || true
 }
+# Until the line is written nothing has changed, and the next start finds the same.
+trap 'if [[ -n $noted ]]; then note_end "stopped while it started"; fi; exit 0' TERM INT
+image=$(cat /etc/image-id)
 mark_clean() { echo "$image" > /data/clean && sync -f /data; }
 whole=
-before=$(cat "$last_end" 2> /dev/null || true)
-if [[ -z $before ]]; then
-  if [[ -f /data/clean ]]; then before="orderly stop"
-  elif [[ -f $starts ]]; then before="crash, no word of why"
-  else before="nothing known"; fi
-fi
-if [[ -f /data/clean && $(cat /data/clean) != "$image" ]]; then before+=", and another image"; fi
-if [[ -f /data/clean && $(cat /data/clean) == "$image" ]]; then
-  whole=yes
-  trap 'mark_clean || true; exit 0' TERM INT # until Buildfarm runs, nothing changes the cache
+before=
+if [[ -f /data/clean && $(cat /data/clean) == "$image" ]]; then whole=yes; fi
+if [[ -e $last_end ]]; then
+  before=$(cat "$last_end" 2> /dev/null || true)
+  # A full volume takes the file and not the words.
+  before=${before:-"an end that couldn't write down why"}
+elif [[ -f /data/clean ]]; then before="orderly stop"
+elif [[ -f $starts ]]; then before="crash, no word of why"
+else before="nothing known"; fi
+if [[ -f /data/clean && -z $whole ]]; then before+=", and another image"; fi
+# Before the cache is emptied, which takes a while: a stop in that time must not hide what came before.
+if [[ -n $whole ]]; then note_start kept "$before"; else note_start emptied "$before"; fi
+echo "start: before this: $before"
+if [[ -n $whole ]]; then
+  # Until Buildfarm runs, nothing changes the cache.
+  trap 'mark_clean || note_end "a stop that couldn'"'"'t save the cache"; exit 0' TERM INT
 fi
 rm -f /data/clean
 sync -f /data
@@ -81,8 +92,6 @@ if [[ -z $whole ]]; then
   echo "start: no orderly stop by this image before this, so the cache starts empty"
   rm -rf /data/redis /data/worker
 fi
-if [[ -n $whole ]]; then note_start kept "$before"; else note_start emptied "$before"; fi
-echo "start: before this: $before"
 # What interrupted actions left.
 rm -rf /data/worker/shard
 install -d -o redis -g redis -m 700 /data/redis
