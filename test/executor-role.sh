@@ -17,15 +17,24 @@ small=grotz-role-small
 # The executor's /data is a volume, as on Fly, so that its cache can outlive a stop.
 volume=grotz-role-executor-data
 old=grotz-role-old-data
+# A second pair, for the case that only waits (idle_stops).
+idle_main=grotz-role-idle-main
+idle=grotz-role-idle
+idle_volume=grotz-role-idle-data
+idle_case=
 port=8091
 work=$(mktemp -d)
 project=$(cd "$(dirname "$0")/project" && pwd)
 key=$(openssl rand -hex 32)
 
 cleanup() {
-  for c in "$small" "$executor" "$main"; do docker rm --force "$c" > /dev/null 2>&1 || true; done
+  if [[ -n $idle_case ]]; then
+    kill "$idle_case" 2> /dev/null || true
+    wait "$idle_case" 2> /dev/null || true
+  fi
+  for c in "$small" "$executor" "$main" "$idle" "$idle_main"; do docker rm --force "$c" > /dev/null 2>&1 || true; done
   docker network rm "$net" > /dev/null 2>&1 || true
-  docker volume rm "$volume" "$old" > /dev/null 2>&1 || true
+  docker volume rm "$volume" "$old" "$idle_volume" > /dev/null 2>&1 || true
   for base in "$work"/base*; do
     if [[ -d $base ]]; then (cd "$project" && bazel --output_base="$base" shutdown) > /dev/null 2>&1 || true; fi
   done
@@ -59,6 +68,46 @@ docker run --detach --name "$main" --privileged --network "$net" --tmpfs /data:s
   --publish "127.0.0.1:$port:8080" --stop-timeout 120 "$image" > /dev/null
 log "$main" '^start: ready'
 image_id=$(docker exec "$main" sha256sum /etc/image-id | cut -d' ' -f1)
+
+# With nothing to do, an executor stops itself in order, so that its machine stops. That takes a minute, the
+# least that the proxy allows (proxy/idle.go), so it runs beside the other cases, with a main machine of its own.
+# Both have another image id than the image, as after a deploy, so the minute also shows that such a pair stays
+# together.
+idle_stops() {
+  docker exec "$main" cat /etc/image-id > "$work/idle-image-id"
+  echo another >> "$work/idle-image-id"
+  docker create --name "$idle_main" --privileged --network "$net" --tmpfs /data:size=1g \
+    --env "GROTZ_KEY=$key" \
+    --env PRIVATE_PORTS=8980,8981,6379 --env PRIVATE_ALLOW="$subnet" --env PRIVATE_BIND=0.0.0.0 \
+    --stop-timeout 120 "$image" > /dev/null
+  docker cp --quiet "$work/idle-image-id" "$idle_main:/etc/image-id"
+  docker start "$idle_main" > /dev/null
+  log "$idle_main" '^start: ready'
+  docker volume rm "$idle_volume" > /dev/null 2>&1 || true
+  docker create --name "$idle" --privileged --network "$net" --mount "type=volume,src=$idle_volume,dst=/data" \
+    --env ROLE=executor --env MAIN_HOST="$idle_main" --env EXECUTOR_NAME="$idle" --env "GROTZ_KEY=$key" \
+    --env MAIN_IMAGE_ID="$(docker exec "$idle_main" sha256sum /etc/image-id | cut -d' ' -f1)" --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 \
+    --env EXECUTOR_IDLE_MINUTES=1 "$image" > /dev/null
+  docker cp --quiet "$work/idle-image-id" "$idle:/etc/image-id"
+  docker start "$idle" > /dev/null
+  local known='' text
+  for _ in {1..120}; do
+    known=$(docker exec "$idle_main" valkey-cli -h 127.0.0.1 hget Workers_execute "$idle:8982" || true)
+    if [[ -n $known ]]; then break; fi
+    sleep 0.5
+  done
+  [[ -n $known ]] || fail "the executor that is to be idle did not register"
+  [[ $(timeout 240 docker wait "$idle") == 0 ]] ||
+    { docker logs "$idle" 2>&1 | tail -20 >&2; fail "the idle executor did not stop by itself with 0"; }
+  text=$(docker logs "$idle" 2>&1)
+  if ! grep -q 'idle for 1m0s' <<< "$text" || ! grep -q 'stopped, cache kept' <<< "$text"; then
+    tail -20 <<< "$text" >&2
+    fail "the idle executor did not stop in order"
+  fi
+}
+idle_stops > "$work/idle.log" 2>&1 &
+idle_case=$!
+
 # The executor: no cache of its own that matters, and it reaches the main machine by name.
 docker volume rm "$volume" > /dev/null 2>&1 || true
 docker run --detach --name "$executor" --privileged --network "$net" --mount "type=volume,src=$volume,dst=/data" \
@@ -225,14 +274,12 @@ grep -q 'forward: the main machine has another image' <<< "$(docker logs "$execu
   fail "the executor stopped, but not for the main machine's image"
 [[ -z $(registered) ]] || fail "an executor on another image reached the main machine's Valkey"
 
-# Deployed on that image too, it works for that machine. With nothing to do, it stops itself in order, so that
-# the machine stops.
+# Deployed on that image too, it works for that machine.
 docker rm --force "$executor" > /dev/null
 docker create --name "$executor" --privileged --network "$net" --mount "type=volume,src=$volume,dst=/data" \
   --env ROLE=executor --env MAIN_HOST="$main" --env EXECUTOR_NAME="$executor" --env "GROTZ_KEY=$key" \
   --env MAIN_IMAGE_ID="$(docker exec "$main" sha256sum /etc/image-id | cut -d' ' -f1)" \
-  --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 \
-  --env EXECUTOR_IDLE_MINUTES=1 "$image" > /dev/null
+  --env CACHE_BYTES=268435456 --env EXEC_SPACE_BYTES=268435456 "$image" > /dev/null
 docker cp --quiet "$work/image-id" "$executor:/etc/image-id"
 docker start "$executor" > /dev/null
 for _ in {1..120}; do
@@ -240,12 +287,15 @@ for _ in {1..120}; do
   sleep 0.5
 done
 [[ -n $(registered) ]] || fail "the executor with the new image did not register"
-[[ $(timeout 240 docker wait "$executor") == 0 ]] ||
-  { docker logs "$executor" 2>&1 | tail -20 >&2; fail "the idle executor did not stop by itself with 0"; }
-idle_log=$(docker logs "$executor" 2>&1)
-if ! grep -q 'idle for 1m0s' <<< "$idle_log" || ! grep -q 'stopped, cache kept' <<< "$idle_log"; then
-  tail -20 <<< "$idle_log" >&2
-  fail "the idle executor did not stop in order"
+
+if ! wait "$idle_case"; then
+  idle_case=
+  cat "$work/idle.log" >&2
+  fail "the case of the idle executor failed"
 fi
+idle_case=
+# The executor that was deployed on the replaced main machine's image is still at work.
+[[ $(docker inspect --format '{{.State.Running}}' "$executor") == true ]] ||
+  { docker logs "$executor" 2>&1 | tail -20 >&2; fail "the executor with the new image did not stay"; }
 
 echo "ok: executor registered, old image and small disk refused, actions ran and wrote through, results kept without the executor, its cache kept across an orderly stop, woken with the key only, stopped for another image that woke it or that it connected to, refused a main machine's volume, waited for the main machine while it restarted ($more errors), stopped itself when idle"
