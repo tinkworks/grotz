@@ -60,8 +60,9 @@ func checkEmpty(t *testing.T, a *admission) {
 	t.Helper()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.charged != 0 || a.held.Load() != 0 || len(a.shares) != 0 || len(a.working) != 0 {
-		t.Errorf("left behind: %d slots, %d held, %d shares, %d works", a.charged, a.held.Load(), len(a.shares), len(a.working))
+	if a.charged != 0 || a.held.Load() != 0 || len(a.shares) != 0 || len(a.working) != 0 || len(a.names) != 0 || a.stranded != 0 {
+		t.Errorf("left behind: %d slots, %d held, %d shares, %d works, %d names, %d stranded",
+			a.charged, a.held.Load(), len(a.shares), len(a.working), len(a.names), a.stranded)
 	}
 }
 
@@ -75,8 +76,8 @@ func TestFairIsOffUnlessSetTo1(t *testing.T) {
 		a.setMachines(3)
 		a.close()
 		a.serveMetrics(nil, nil)
-		next := http.NewServeMux()
-		if a.handler(next) != http.Handler(next) {
+		next, transport := http.NewServeMux(), &http.Transport{}
+		if a.handler(next) != http.Handler(next) || a.transport(transport) != http.RoundTripper(transport) || a.busy() {
 			t.Error("the calls don't go straight through")
 		}
 	}
@@ -561,6 +562,8 @@ type fairRig struct {
 	tick     chan time.Time     // ends one such wait
 	overdue  chan time.Time     // ends a held call's wait for its turn
 	release  chan struct{}      // lets one "slow" action end
+	gone     chan string        // the digest of a slow action whose stream was given up
+	open     atomic.Int64       // the calls whose handler hasn't ended
 	started  chan string        // the digest of an Execute that reached Buildfarm
 	encoding chan string        // its grpc-accept-encoding
 	watch    *watcher
@@ -577,9 +580,15 @@ func (*bufferCloser) Close() error { return nil }
 
 func executeRequest(digest string) []byte { return grpcFrame(appendField(nil, 6, []byte(digest))) }
 
+func waitRequest(digest string) []byte {
+	return grpcFrame(appendField(nil, 1, []byte("shard/executions/"+digest)))
+}
+
 // realOperation is Buildfarm's, done if result isn't nil.
-func realOperation(result []byte) []byte {
-	operation := appendField(nil, 1, []byte("shard/executions/1"))
+func realOperation(result []byte) []byte { return operationOf("1", result) }
+
+func operationOf(digest string, result []byte) []byte {
+	operation := appendField(nil, 1, []byte("shard/executions/"+digest))
 	if result != nil {
 		operation = append(operation, 3<<3, 1)
 		operation = appendField(operation, 5, appendField(nil, 2, result))
@@ -587,27 +596,36 @@ func realOperation(result []byte) []byte {
 	return grpcFrame(operation)
 }
 
-func newFairRig(t *testing.T) *fairRig {
+func newFairRig(t *testing.T) *fairRig { return rigWith(t, testAdmission(t, "1")) }
+
+// rigWith makes one with this admission, or none.
+func rigWith(t *testing.T, a *admission) *fairRig {
 	t.Helper()
 	rig := &fairRig{
-		a: testAdmission(t, "1"), waiting: make(chan time.Duration, 100), tick: make(chan time.Time),
+		a: a, gone: make(chan string, 100), waiting: make(chan time.Duration, 100), tick: make(chan time.Time),
 		overdue: make(chan time.Time),
 		release: make(chan struct{}), started: make(chan string, 100), encoding: make(chan string, 100),
 		watch: newWatcher(t.TempDir(), t.TempDir()), lines: &bufferCloser{},
 	}
-	rig.a.now = func() time.Time { return time.Unix(1000, rig.clock.Load()) }
-	rig.a.after = func(d time.Duration) <-chan time.Time {
-		if d == turnPatience {
-			return rig.overdue
+	if a != nil {
+		a.now = func() time.Time { return time.Unix(1000, rig.clock.Load()) }
+		a.after = func(d time.Duration) <-chan time.Time {
+			if d == turnPatience {
+				return rig.overdue
+			}
+			rig.waiting <- d
+			return rig.tick
 		}
-		rig.waiting <- d
-		return rig.tick
 	}
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
+	over := make(chan struct{}) // the test: a stream without a caller would keep the server
 	buildfarm := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		digest := string(lengthField(body[5:], 6))
+		if digest == "" { // WaitExecution
+			digest = strings.TrimPrefix(string(lengthField(body[5:], 1)), "shard/executions/")
+		}
 		rig.encoding <- r.Header.Get("Grpc-Accept-Encoding")
 		rig.started <- digest
 		w.Header().Set("Content-Type", "application/grpc")
@@ -623,33 +641,39 @@ func newFairRig(t *testing.T) *fairRig {
 			_, _ = io.WriteString(w, "<html>")
 			return
 		}
-		_, _ = w.Write(realOperation(nil))
-		_ = http.NewResponseController(w).Flush()
-		switch digest {
-		case "cut":
-			panic(http.ErrAbortHandler)
-		case "large":
-			_, _ = w.Write(grpcFrame(make([]byte, 16<<20))) // more than all the buffers on the way
-		case "slow":
+		if digest != "slow and silent" {
+			_, _ = w.Write(operationOf(digest, nil))
+			_ = http.NewResponseController(w).Flush()
+		}
+		if strings.HasPrefix(digest, "slow") {
 			select {
 			case <-rig.release:
 			case <-r.Context().Done():
+				rig.gone <- digest
+				return
+			case <-over:
 				return
 			}
 		}
-		_, _ = w.Write(realOperation([]byte("result of " + digest)))
+		switch digest {
+		case "cut", "slow and cut":
+			panic(http.ErrAbortHandler)
+		case "large":
+			_, _ = w.Write(grpcFrame(make([]byte, 16<<20))) // more than all the buffers on the way
+		}
+		_, _ = w.Write(operationOf(digest, []byte("result of "+digest)))
 		w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
 	}))
 	buildfarm.Config.Protocols = protocols
 	buildfarm.Start()
-	t.Cleanup(buildfarm.Close)
+	t.Cleanup(func() { close(over); buildfarm.Close() })
 	target, err := url.Parse(buildfarm.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	forward := &httputil.ReverseProxy{ // as in serve
 		Rewrite:   func(r *httputil.ProxyRequest) { r.SetURL(target) },
-		Transport: &http.Transport{Protocols: protocols, DisableCompression: true},
+		Transport: a.transport(&http.Transport{Protocols: protocols, DisableCompression: true}),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			refuse(w, r, "14", "buildfarm did not answer", http.StatusBadGateway)
 		},
@@ -659,10 +683,12 @@ func newFairRig(t *testing.T) *fairRig {
 	calls := limits.wrap(rig.a.handler(forward)) // as in serve
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { rig.rec.serve(calls, w, r) })
 	rig.server = newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rig.open.Add(1)
+		defer rig.open.Add(-1)
 		r = r.WithContext(withTenant(r.Context(), r.Header.Get("tenant")))
 		rig.watch.serve(next, w, r)
 	}))
-	rig.server.RegisterOnShutdown(rig.a.close)
+	rig.server.RegisterOnShutdown(a.close)
 	front := httptest.NewUnstartedServer(nil)
 	rig.url = "http://" + front.Listener.Addr().String()
 	go func() { _ = rig.server.Serve(front.Listener) }()
